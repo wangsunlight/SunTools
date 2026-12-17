@@ -1,0 +1,30 @@
+name = "SunTools"
+outDir = "./dist"
+identifier = "dev.suntools.app"
+version = "0.1.0"
+description = "Cross-platform pure-Rust (GPUI) productivity launcher and developer/office tool platform"
+longDescription = "SunTools is a fast, local-first, GPU-accelerated productivity launcher and extensible tool platform written in Rust with GPUI. Includes smart search with Chinese pinyin matching, app launcher, JSON toolkit, screenshot & pin with annotations, crypto/encoding (including SM3/SM4), fast file search, inline calculator, and timestamp tools."
+homepage = "https://github.com/suntools-dev/SunTools"
+license = "Apache-2.0"
+authors = ["SunTools Contributors"]
+icons = ["assets/icon.png"]
+formats = ["nsis", "wix", "app", "dmg"]
+beforePackagingCommand = "cargo build --release -p suntools-app"
+
+[[binaries]]
+path = "target/release/suntools"
+main = true
+
+[macos]
+minimumSystemVersion = "12.0"
+infoPlistPath = "assets/macos-info.plist"
+frameworks = []
+dmg = { windowSize = { width = 600, height = 400 } }
+
+[nsis]
+displayLanguageSelector = true
+installMode = "currentUser"
+languages = ["SimpChinese", "English"]
+
+[wix]
+language = ["en-US", "zh-CN"]

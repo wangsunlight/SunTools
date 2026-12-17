@@ -1,0 +1,23 @@
+[package]
+name = "suntools-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Windows and macOS native OS integration layer for SunTools"
+
+[dependencies]
+anyhow.workspace = true
+directories.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+plist.workspace = true

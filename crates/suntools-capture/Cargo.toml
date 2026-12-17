@@ -1,0 +1,16 @@
+[package]
+name = "suntools-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform screen capture, BGRA conversion, and tiny-skia annotation synthesis for SunTools"
+
+[dependencies]
+anyhow.workspace = true
+ab_glyph.workspace = true
+image.workspace = true
+tiny-skia.workspace = true
+xcap.workspace = true
+serde.workspace = true
