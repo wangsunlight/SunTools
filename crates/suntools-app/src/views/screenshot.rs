@@ -1,7 +1,7 @@
 use crate::state::{copy_image_to_clipboard, copy_text_to_clipboard, rgba_to_render_image};
 use crate::ui::{
-    FONT_MONO, OVERLAY_EDGE_PAD, Palette, RADIUS_CHIP, RADIUS_ITEM, RADIUS_PANEL, SPACE_1, SPACE_2,
-    TEXT_SM, TEXT_XS, floating_shadow, place_below_or_flip, place_following_cursor,
+    OVERLAY_EDGE_PAD, Palette, RADIUS_CHIP, RADIUS_ITEM, RADIUS_PANEL, SPACE_1, SPACE_2, TEXT_SM,
+    TEXT_XS, floating_shadow, font_mono, place_below_or_flip, place_following_cursor,
 };
 use crate::window_manager;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -63,12 +63,21 @@ struct PendingText {
     _sub: Subscription,
 }
 
+struct ScanPopup {
+    title: &'static str,
+    content: String,
+    is_url: bool,
+}
+
 pub struct ScreenshotOverlayView {
     monitor: CapturedMonitor,
+    display_id: Option<DisplayId>,
+    display_origin: (f32, f32),
     render_image: Arc<RenderImage>,
     focus_handle: FocusHandle,
     view_size: (f32, f32),
     cursor: Point2D,
+    hover_snap: Option<Rect2D>,
     selection: Option<Rect2D>,
     tool: DrawTool,
     color: ColorRgba,
@@ -76,13 +85,21 @@ pub struct ScreenshotOverlayView {
     stack: AnnotationStack,
     drag: DragState,
     pending_text: Option<PendingText>,
+    scan_popup: Option<ScanPopup>,
+    ocr_busy: bool,
     toast: Option<String>,
     loupe_flip_x: bool,
     loupe_flip_y: bool,
 }
 
 impl ScreenshotOverlayView {
-    pub fn new(monitor: CapturedMonitor, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        monitor: CapturedMonitor,
+        display_id: Option<DisplayId>,
+        display_origin: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let render_image = rgba_to_render_image(&monitor.rgba);
         let focus_handle = cx.focus_handle();
         let vb = window.viewport_size();
@@ -94,6 +111,8 @@ impl ScreenshotOverlayView {
 
         Self {
             monitor,
+            display_id,
+            display_origin,
             render_image,
             focus_handle,
             view_size,
@@ -101,6 +120,7 @@ impl ScreenshotOverlayView {
                 x: view_size.0 * 0.5,
                 y: view_size.1 * 0.5,
             },
+            hover_snap: None,
             selection: None,
             tool: DrawTool::Select,
             color: ColorRgba::RED,
@@ -108,10 +128,32 @@ impl ScreenshotOverlayView {
             stack: AnnotationStack::new(),
             drag: DragState::None,
             pending_text: None,
+            scan_popup: None,
+            ocr_busy: false,
             toast: None,
             loupe_flip_x: false,
             loupe_flip_y: false,
         }
+    }
+
+    fn find_snap_rect(&self, p: Point2D) -> Option<Rect2D> {
+        let (vw, vh) = self.view_size;
+        if vw <= 1.0 || vh <= 1.0 {
+            return None;
+        }
+        let nx = p.x / vw;
+        let ny = p.y / vh;
+        for r in &self.monitor.snap_rects {
+            if nx >= r.x && nx <= r.x + r.w && ny >= r.y && ny <= r.y + r.h {
+                return Some(Rect2D {
+                    x: r.x * vw,
+                    y: r.y * vh,
+                    w: r.w * vw,
+                    h: r.h * vh,
+                });
+            }
+        }
+        None
     }
 
     fn scales(&self) -> (f32, f32) {
@@ -175,12 +217,12 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_pending_text(cx);
+        self.commit_pending_text(window, cx);
         self.cursor = p;
 
         if self.tool == DrawTool::Select {
             if click_count >= 2 && self.selection.is_some() {
-                self.finish_copy(cx);
+                self.finish_copy(window, cx);
                 return;
             }
             if let (Some(sel), Some(handle)) = (self.selection, self.hit_test_handle(p)) {
@@ -218,11 +260,12 @@ impl ScreenshotOverlayView {
             }
             DrawTool::Text => {
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入文字…"));
-                let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
-                        this.commit_pending_text(cx);
-                    }
-                });
+                let sub =
+                    cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+                        if matches!(ev, InputEvent::PressEnter { .. }) {
+                            this.commit_pending_text(window, cx);
+                        }
+                    });
                 input.update(cx, |s, cx| s.focus(window, cx));
                 self.pending_text = Some(PendingText {
                     pos: p,
@@ -315,7 +358,13 @@ impl ScreenshotOverlayView {
         let clamped = Point2D { x: px_c, y: py_c };
 
         match &mut self.drag {
-            DragState::None => {}
+            DragState::None => {
+                if self.selection.is_none() {
+                    self.hover_snap = self.find_snap_rect(clamped);
+                } else {
+                    self.hover_snap = None;
+                }
+            }
             DragState::NewSelection { start } => {
                 self.selection = Some(
                     Rect2D {
@@ -415,18 +464,19 @@ impl ScreenshotOverlayView {
     fn on_pointer_up(&mut self, cx: &mut Context<Self>) {
         let prev = std::mem::replace(&mut self.drag, DragState::None);
         match prev {
-            DragState::NewSelection { .. } => {
+            DragState::NewSelection { start } => {
                 if let Some(sel) = self.selection
                     && (sel.w < 4.0 || sel.h < 4.0)
                 {
-                    // Tiny click selects full monitor for convenience.
-                    self.selection = Some(Rect2D {
+                    // Single click snaps to the hovered window if available, else selects full monitor (V03-05).
+                    self.selection = self.find_snap_rect(start).or(Some(Rect2D {
                         x: 0.0,
                         y: 0.0,
                         w: self.view_size.0,
                         h: self.view_size.1,
-                    });
+                    }));
                 }
+                self.hover_snap = None;
             }
             DragState::Drawing { current, .. } => {
                 let keep = match &current.kind {
@@ -448,7 +498,7 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
-    fn commit_pending_text(&mut self, cx: &mut Context<Self>) {
+    fn commit_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pt) = self.pending_text.take() {
             let content = pt.input.read(cx).value().trim().to_string();
             if !content.is_empty() {
@@ -462,6 +512,7 @@ impl ScreenshotOverlayView {
                     stroke_width: self.stroke_width,
                 });
             }
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -479,38 +530,117 @@ impl ScreenshotOverlayView {
         Some((img, sel.normalized()))
     }
 
-    fn finish_copy(&mut self, cx: &mut Context<Self>) {
-        self.commit_pending_text(cx);
+    fn finish_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_pending_text(window, cx);
         if let Some((img, _)) = self.render_final_crop()
             && let Err(err) = copy_image_to_clipboard(&img)
         {
             tracing::error!("copy screenshot failed: {err:#}");
         }
-        window_manager::close_all_screenshots(cx);
+        window_manager::close_screenshots_from(window, cx);
     }
 
-    fn finish_pin(&mut self, cx: &mut Context<Self>) {
-        self.commit_pending_text(cx);
-        if let Some((img, sel)) = self.render_final_crop() {
-            window_manager::close_all_screenshots(cx);
-            window_manager::open_pin_window(img, sel.w, sel.h, cx);
-        } else {
-            window_manager::close_all_screenshots(cx);
+    fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_pending_text(window, cx);
+        let rendered = self.render_final_crop();
+        let origin_base = self.display_origin;
+        let display_id = self.display_id;
+        window_manager::close_screenshots_from(window, cx);
+        if let Some((img, sel)) = rendered {
+            let exact_origin = Some((origin_base.0 + sel.x, origin_base.1 + sel.y));
+            cx.defer(move |cx| {
+                window_manager::open_pin_window_at(img, sel.w, sel.h, exact_origin, display_id, cx);
+            });
         }
     }
 
-    fn finish_save(&mut self, cx: &mut Context<Self>) {
-        self.commit_pending_text(cx);
+    fn run_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.ocr_busy {
+            return;
+        }
         let Some((img, _)) = self.render_final_crop() else {
-            window_manager::close_all_screenshots(cx);
             return;
         };
-        window_manager::close_all_screenshots(cx);
+        self.ocr_busy = true;
+        self.toast = Some("正在离线识别文字…".into());
+        cx.notify();
+        let w = img.width();
+        let h = img.height();
+        let raw = img.into_raw();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { suntools_platform::recognize_text(&raw, w, h) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.ocr_busy = false;
+                match res {
+                    Ok(text) if !text.trim().is_empty() => {
+                        let _ = copy_text_to_clipboard(&text);
+                        this.scan_popup = Some(ScanPopup {
+                            title: "OCR 识别结果（已自动复制）",
+                            is_url: text.trim().starts_with("http://")
+                                || text.trim().starts_with("https://"),
+                            content: text,
+                        });
+                        this.toast = None;
+                    }
+                    Ok(_) => {
+                        this.toast = Some("未在选区中识别到文字".into());
+                    }
+                    Err(err) => {
+                        this.toast = Some(format!("OCR 失败：{err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_qr_scan(&mut self, cx: &mut Context<Self>) {
+        let Some((img, _)) = self.render_final_crop() else {
+            return;
+        };
+        if let Some(content) = suntools_capture::decode_qr(&img) {
+            let _ = copy_text_to_clipboard(&content);
+            let is_url = (content.starts_with("http://") || content.starts_with("https://"))
+                && !content.contains(char::is_whitespace);
+            self.scan_popup = Some(ScanPopup {
+                title: "二维码识别结果（已自动复制）",
+                content,
+                is_url,
+            });
+            self.toast = None;
+        } else {
+            self.toast = Some("未在选区中检测到二维码".into());
+        }
+        cx.notify();
+    }
+
+    fn nudge_selection(&mut self, dx: f32, dy: f32) {
+        let (vw, vh) = self.view_size;
+        if let Some(ref mut r) = self.selection {
+            let mut n = r.normalized();
+            n.x = (n.x + dx).clamp(0.0, (vw - n.w).max(0.0));
+            n.y = (n.y + dy).clamp(0.0, (vh - n.h).max(0.0));
+            *r = n;
+        }
+    }
+
+    fn finish_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_pending_text(window, cx);
+        let rendered = self.render_final_crop();
+        window_manager::close_screenshots_from(window, cx);
+        let Some((img, _)) = rendered else {
+            return;
+        };
         let default_name = format!(
             "SunTools_{}.png",
             chrono::Local::now().format("%Y%m%d_%H%M%S")
         );
         std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
             let path = rfd::FileDialog::new()
                 .set_file_name(&default_name)
                 .add_filter("PNG Image", &["png"])
@@ -617,9 +747,9 @@ fn paint_annotation(ann: &Annotation, window: &mut Window) {
                 while x < r.x + r.w {
                     let cw = cell.min(r.x + r.w - x);
                     let shade = if (row + col) % 2 == 0 {
-                        Hsla::from(rgb(0x18181B)).opacity(0.68)
+                        Hsla::from(rgb(0x1C1C1E)).opacity(0.68)
                     } else {
-                        Hsla::from(rgb(0x52525B)).opacity(0.62)
+                        Hsla::from(rgb(0x48484A)).opacity(0.62)
                     };
                     window.paint_quad(fill(
                         Bounds::new(point(px(x), px(y)), size(px(cw), px(ch))),
@@ -688,7 +818,12 @@ impl Render for ScreenshotOverlayView {
             && matches!(self.drag, DragState::None)
             && self.pending_text.is_none();
         let toolbar_pos =
-            selection.map(|r| place_below_or_flip((r.x, r.y, r.w, r.h), (584.0, 40.0), (vw, vh)));
+            selection.map(|r| place_below_or_flip((r.x, r.y, r.w, r.h), (664.0, 40.0), (vw, vh)));
+        let hover_snap = if selection.is_none() {
+            self.hover_snap
+        } else {
+            None
+        };
 
         // Text and badge overlays.
         let text_nodes: Vec<AnyElement> = all_annotations
@@ -743,22 +878,34 @@ impl Render for ScreenshotOverlayView {
             .size_full()
             .overflow_hidden()
             .cursor_crosshair()
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 if key == "escape" {
-                    if this.pending_text.is_some() {
+                    if this.scan_popup.is_some() {
+                        this.scan_popup = None;
+                        cx.notify();
+                    } else if this.pending_text.is_some() {
                         this.pending_text = None;
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     } else {
-                        window_manager::close_all_screenshots(cx);
+                        window_manager::close_screenshots_from(window, cx);
                     }
                     cx.stop_propagation();
                 } else if key == "enter" && this.pending_text.is_none() {
-                    this.finish_copy(cx);
+                    this.finish_copy(window, cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.modifiers.secondary(cx) && key.eq_ignore_ascii_case("s") {
+                    this.finish_save(window, cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.modifiers.secondary(cx)
+                    && (key.eq_ignore_ascii_case("t") || key.eq_ignore_ascii_case("p"))
+                {
+                    this.finish_pin(window, cx);
                     cx.stop_propagation();
                 } else if key.eq_ignore_ascii_case("c") && this.pending_text.is_none() {
                     if ev.keystroke.modifiers.secondary(cx) && this.selection.is_some() {
-                        this.finish_copy(cx);
+                        this.finish_copy(window, cx);
                     } else {
                         let _ = copy_text_to_clipboard(&hex_for_key);
                         this.toast = Some(format!("已复制色值 {hex_for_key}"));
@@ -773,6 +920,66 @@ impl Render for ScreenshotOverlayView {
                     }
                     cx.notify();
                     cx.stop_propagation();
+                } else if this.pending_text.is_none()
+                    && this.selection.is_some()
+                    && !ev.keystroke.modifiers.secondary(cx)
+                {
+                    let step = if ev.keystroke.modifiers.shift { 10.0 } else { 1.0 };
+                    match key {
+                        "left" => {
+                            this.nudge_selection(-step, 0.0);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        "right" => {
+                            this.nudge_selection(step, 0.0);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        "up" => {
+                            this.nudge_selection(0.0, -step);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        "down" => {
+                            this.nudge_selection(0.0, step);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        "1" | "v" => {
+                            this.tool = DrawTool::Select;
+                            cx.notify();
+                        }
+                        "2" | "r" => {
+                            this.tool = DrawTool::Rect;
+                            cx.notify();
+                        }
+                        "3" | "e" => {
+                            this.tool = DrawTool::Ellipse;
+                            cx.notify();
+                        }
+                        "4" | "a" => {
+                            this.tool = DrawTool::Arrow;
+                            cx.notify();
+                        }
+                        "5" | "b" => {
+                            this.tool = DrawTool::Brush;
+                            cx.notify();
+                        }
+                        "6" | "m" => {
+                            this.tool = DrawTool::Mosaic;
+                            cx.notify();
+                        }
+                        "7" | "t" => {
+                            this.tool = DrawTool::Text;
+                            cx.notify();
+                        }
+                        "8" | "n" => {
+                            this.tool = DrawTool::Badge;
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
                 }
             }))
             .on_mouse_down(
@@ -791,8 +998,8 @@ impl Render for ScreenshotOverlayView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|_, _, _, cx| {
-                    window_manager::close_all_screenshots(cx);
+                cx.listener(|_, _, window, cx| {
+                    window_manager::close_screenshots_from(window, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -857,8 +1064,8 @@ impl Render for ScreenshotOverlayView {
                                 paint_annotation(ann, window);
                             }
 
-                            // Crisp amber-gold selection border
-                            let accent: Hsla = rgb(0xF59E0B).into();
+                            // Crisp Apple System Blue selection border
+                            let accent: Hsla = rgb(0x0A84FF).into();
                             let mut pb = PathBuilder::stroke(px(1.5));
                             pb.move_to(point(px(r.x), px(r.y)));
                             pb.line_to(point(px(r.x + r.w), px(r.y)));
@@ -895,6 +1102,23 @@ impl Render for ScreenshotOverlayView {
                                 Bounds::new(point(px(0.), px(0.)), size(px(w), px(h))),
                                 dim,
                             ));
+                            // Auto window-snap highlight rectangle (V03-05)
+                            if let Some(sr) = hover_snap {
+                                let accent: Hsla = rgb(0x38BDF8).into();
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(sr.x), px(sr.y)), size(px(sr.w), px(sr.h))),
+                                    accent.opacity(0.08),
+                                ));
+                                let mut pb = PathBuilder::stroke(px(2.0));
+                                pb.move_to(point(px(sr.x), px(sr.y)));
+                                pb.line_to(point(px(sr.x + sr.w), px(sr.y)));
+                                pb.line_to(point(px(sr.x + sr.w), px(sr.y + sr.h)));
+                                pb.line_to(point(px(sr.x), px(sr.y + sr.h)));
+                                pb.close();
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, accent);
+                                }
+                            }
                         }
 
                         // Pixel magnifier loupe positioned with 24px hysteresis (Tip 026)
@@ -938,7 +1162,7 @@ impl Render for ScreenshotOverlayView {
                             cb.line_to(point(px(cxp), px(cyp + cell)));
                             cb.close();
                             if let Ok(path) = cb.build() {
-                                window.paint_path(path, rgb(0xF59E0B));
+                                window.paint_path(path, rgb(0x0A84FF));
                             }
                         }
                     },
@@ -964,7 +1188,7 @@ impl Render for ScreenshotOverlayView {
                         .py(px(2.))
                         .text_color(dark_p.text)
                         .text_size(px(TEXT_XS))
-                        .font_family(FONT_MONO)
+                        .font_family(font_mono())
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1009,7 +1233,7 @@ impl Render for ScreenshotOverlayView {
                         .bg(dark_p.surface_raised.opacity(0.92))
                         .text_color(dark_p.text)
                         .text_size(px(TEXT_XS))
-                        .font_family(FONT_MONO)
+                        .font_family(font_mono())
                         .child(format!("{pw} × {ph}")),
                 )
             })
@@ -1036,6 +1260,7 @@ impl Render for ScreenshotOverlayView {
                         .border_color(dark_p.brand)
                         .shadow(floating_shadow(&dark_p))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(Input::new(&pt.input).small()),
                 )
             })
@@ -1066,6 +1291,7 @@ impl Render for ScreenshotOverlayView {
                         .text_color(dark_p.text)
                         .shadow(floating_shadow(&dark_p))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(Self::tool_btn("t-sel", LucideIcon::MousePointer2, "调整选区", self.tool == DrawTool::Select).on_click(cx.listener(|t, _, _, cx| { t.tool = DrawTool::Select; cx.notify(); })))
                         .child(Self::tool_btn("t-rect", LucideIcon::Square, "矩形", self.tool == DrawTool::Rect).on_click(cx.listener(|t, _, _, cx| { t.tool = DrawTool::Rect; cx.notify(); })))
                         .child(Self::tool_btn("t-ell", LucideIcon::Circle, "椭圆", self.tool == DrawTool::Ellipse).on_click(cx.listener(|t, _, _, cx| { t.tool = DrawTool::Ellipse; cx.notify(); })))
@@ -1074,7 +1300,7 @@ impl Render for ScreenshotOverlayView {
                         .child(Self::tool_btn("t-mos", LucideIcon::Grid3x3, "马赛克打码", self.tool == DrawTool::Mosaic).on_click(cx.listener(|t, _, _, cx| { t.tool = DrawTool::Mosaic; cx.notify(); })))
                         .child(Self::tool_btn("t-txt", LucideIcon::Type, "文字", self.tool == DrawTool::Text).on_click(cx.listener(|t, _, _, cx| { t.tool = DrawTool::Text; cx.notify(); })))
                         .child(Self::tool_btn("t-num", LucideIcon::Hash, "序号标注", self.tool == DrawTool::Badge).on_click(cx.listener(|t, _, _, cx| { t.tool = DrawTool::Badge; cx.notify(); })))
-                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(rgb(0x3F3F46)))
+                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(dark_p.border))
                         .children(colors.into_iter().map(|(cid, col)| {
                             let active = self.color == col;
                             div()
@@ -1084,9 +1310,9 @@ impl Render for ScreenshotOverlayView {
                                 .bg(rgb(col.to_u32_rgb()))
                                 .border_2()
                                 .border_color(if active {
-                                    rgb(0xF59E0B)
+                                    Hsla::from(rgb(0xFFFFFF))
                                 } else {
-                                    rgb(0x27272A)
+                                    dark_p.border_strong
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |t, _, _, cx| {
@@ -1094,18 +1320,109 @@ impl Render for ScreenshotOverlayView {
                                     cx.notify();
                                 }))
                         }))
-                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(rgb(0x3F3F46)))
+                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(dark_p.border))
                         .child(Button::new("t-undo").xsmall().ghost().icon(LucideIcon::Undo2).tooltip("撤销").on_click(cx.listener(|t, _, _, cx| { t.stack.undo(); cx.notify(); })))
                         .child(Button::new("t-redo").xsmall().ghost().icon(LucideIcon::Redo2).tooltip("重做").on_click(cx.listener(|t, _, _, cx| { t.stack.redo(); cx.notify(); })))
-                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(rgb(0x3F3F46)))
-                        .child(Button::new("t-pin").xsmall().ghost().icon(LucideIcon::Pin).tooltip("贴图到屏幕").on_click(cx.listener(|t, _, _, cx| t.finish_pin(cx))))
-                        .child(Button::new("t-save").xsmall().ghost().icon(LucideIcon::Download).tooltip("保存图片").on_click(cx.listener(|t, _, _, cx| t.finish_save(cx))))
-                        .child(Button::new("t-ok").xsmall().primary().icon(LucideIcon::Check).tooltip("复制 (Enter)").on_click(cx.listener(|t, _, _, cx| t.finish_copy(cx))))
-                        .child(Button::new("t-no").xsmall().ghost().icon(LucideIcon::X).tooltip("取消 (Esc)").on_click(|_, _, cx| window_manager::close_all_screenshots(cx))),
+                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(dark_p.border))
+                        .child(Button::new("t-ocr").xsmall().ghost().icon(LucideIcon::ScanText).tooltip("离线 OCR 识别文字").on_click(cx.listener(|t, _, _, cx| t.run_ocr(cx))))
+                        .child(Button::new("t-qr").xsmall().ghost().icon(LucideIcon::ScanQrCode).tooltip("识别二维码").on_click(cx.listener(|t, _, _, cx| t.run_qr_scan(cx))))
+                        .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(dark_p.border))
+                        .child(Button::new("t-pin").xsmall().ghost().icon(LucideIcon::Pin).tooltip("原地贴图 (Ctrl+T / P)").on_click(cx.listener(|t, _, w, cx| t.finish_pin(w, cx))))
+                        .child(Button::new("t-save").xsmall().ghost().icon(LucideIcon::Download).tooltip("保存图片 (Ctrl+S)").on_click(cx.listener(|t, _, w, cx| t.finish_save(w, cx))))
+                        .child(Button::new("t-ok").xsmall().primary().icon(LucideIcon::Check).tooltip("复制 (Enter)").on_click(cx.listener(|t, _, w, cx| t.finish_copy(w, cx))))
+                        .child(Button::new("t-no").xsmall().ghost().icon(LucideIcon::X).tooltip("取消 (Esc)").on_click(|_, w, cx| window_manager::close_screenshots_from(w, cx))),
+                )
+            })
+            // OCR / QR scan result floating card (V03-07, V03-09)
+            .when_some(self.scan_popup.as_ref(), |el, pop| {
+                let cp_txt = pop.content.clone();
+                let open_url = pop.is_url.then(|| pop.content.trim().to_string());
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(64.))
+                        .right(px(24.))
+                        .w(px(380.))
+                        .max_h(px(340.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_2))
+                        .p(px(12.))
+                        .rounded(px(RADIUS_PANEL))
+                        .bg(dark_p.surface_raised.opacity(0.97))
+                        .border_1()
+                        .border_color(dark_p.border_strong)
+                        .text_color(dark_p.text)
+                        .shadow(floating_shadow(&dark_p))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(pop.title),
+                                )
+                                .child(
+                                    Button::new("pop-close")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(LucideIcon::X)
+                                        .on_click(cx.listener(|t, _, _, cx| {
+                                            t.scan_popup = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("pop-text-scroll")
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .p(px(8.))
+                                .rounded(px(6.))
+                                .bg(dark_p.field_bg)
+                                .font_family(font_mono())
+                                .text_size(px(TEXT_XS))
+                                .child(pop.content.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .when_some(open_url, |el, url| {
+                                    el.child(
+                                        Button::new("pop-open")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("打开链接")
+                                            .on_click(move |_, w, cx| {
+                                                let _ = suntools_platform::open_target(&url);
+                                                window_manager::close_screenshots_from(w, cx);
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("pop-copy")
+                                        .xsmall()
+                                        .primary()
+                                        .label("复制并关闭")
+                                        .on_click(move |_, w, cx| {
+                                            let _ = copy_text_to_clipboard(&cp_txt);
+                                            window_manager::close_screenshots_from(w, cx);
+                                        }),
+                                ),
+                        ),
                 )
             })
             // Hint pill when no selection yet
-            .when(selection.is_none(), |el| {
+            .when(selection.is_none() || self.toast.is_some(), |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1128,7 +1445,7 @@ impl Render for ScreenshotOverlayView {
                                 .child(
                                     self.toast
                                         .clone()
-                                        .unwrap_or_else(|| "拖拽框选 · C 复制色值 · Esc 取消".into()),
+                                        .unwrap_or_else(|| "单击吸附窗口或拖拽框选 · C 取色 · 1–8 切工具 · Esc 取消".into()),
                                 ),
                         ),
                 )

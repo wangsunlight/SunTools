@@ -80,14 +80,27 @@ pub struct FileSearchStatus {
 pub struct FileSearchEngine {
     db: Database,
     roots: RwLock<Vec<PathBuf>>,
+    extra_ignored: Arc<RwLock<Vec<String>>>,
     use_everything: AtomicBool,
+    max_results: AtomicUsize,
     indexing: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    watcher_stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl FileSearchEngine {
     pub fn new(db: Database, roots: Vec<PathBuf>, use_everything: bool) -> Arc<Self> {
+        Self::with_options(db, roots, Vec::new(), use_everything, 30)
+    }
+
+    pub fn with_options(
+        db: Database,
+        roots: Vec<PathBuf>,
+        extra_ignored: Vec<String>,
+        use_everything: bool,
+        max_results: usize,
+    ) -> Arc<Self> {
         let initial_count = db
             .lock()
             .query_row("SELECT COUNT(*) FROM file_index", [], |r| {
@@ -98,15 +111,32 @@ impl FileSearchEngine {
         Arc::new(Self {
             db,
             roots: RwLock::new(roots),
+            extra_ignored: Arc::new(RwLock::new(extra_ignored)),
             use_everything: AtomicBool::new(use_everything),
+            max_results: AtomicUsize::new(max_results.clamp(5, 200)),
             indexing: Arc::new(AtomicBool::new(false)),
             indexed_count: Arc::new(AtomicUsize::new(initial_count)),
             watcher: Mutex::new(None),
+            watcher_stop: Mutex::new(None),
         })
     }
 
     pub fn set_use_everything(&self, enabled: bool) {
         self.use_everything.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_max_results(&self, max_results: usize) {
+        self.max_results
+            .store(max_results.clamp(5, 200), Ordering::Relaxed);
+    }
+
+    pub fn max_results(&self) -> usize {
+        self.max_results.load(Ordering::Relaxed)
+    }
+
+    pub fn set_extra_ignored(self: &Arc<Self>, ignored: Vec<String>) {
+        *self.extra_ignored.write().unwrap() = ignored;
+        self.start_background_index();
     }
 
     pub fn set_roots(self: &Arc<Self>, roots: Vec<PathBuf>) {
@@ -131,7 +161,29 @@ impl FileSearchEngine {
         }
     }
 
-    /// Starts full background scan + incremental filesystem watcher (mainly for Windows / fallback).
+    /// Starts the incremental filesystem watcher immediately; only performs a full scan
+    /// when the index is currently empty (first run), keeping restarts instant.
+    pub fn start_watcher_or_initial_index(self: &Arc<Self>) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        if self.indexed_count.load(Ordering::Relaxed) == 0 {
+            self.start_background_index();
+            return;
+        }
+        let engine = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("suntools-file-watcher".into())
+            .spawn(move || {
+                let roots = engine.roots.read().unwrap().clone();
+                if let Err(err) = engine.start_watcher(&roots) {
+                    tracing::warn!("file watcher start failed: {err:#}");
+                }
+            })
+            .ok();
+    }
+
+    /// Forces a full background scan + incremental filesystem watcher (mainly for Windows / fallback).
     pub fn start_background_index(self: &Arc<Self>) {
         if cfg!(target_os = "macos") {
             return;
@@ -156,6 +208,17 @@ impl FileSearchEngine {
     }
 
     pub fn rebuild_index(&self, roots: &[PathBuf]) -> Result<usize> {
+        if roots.is_empty() {
+            let _ = self.db.lock().execute("DELETE FROM file_index", []);
+            self.indexed_count.store(0, Ordering::Relaxed);
+            return Ok(0);
+        }
+        let scan_gen = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(1)
+            .max(1);
+        let extra_ignored = Arc::clone(&self.extra_ignored);
         let mut batch: Vec<FileEntry> = Vec::with_capacity(512);
         let mut total = 0usize;
         const MAX_INDEX_FILES: usize = 150_000;
@@ -164,17 +227,27 @@ impl FileSearchEngine {
             if !root.exists() {
                 continue;
             }
+            let extra_ref = Arc::clone(&extra_ignored);
             let walker = WalkBuilder::new(root)
                 .hidden(true)
                 .git_ignore(true)
                 .git_global(false)
                 .git_exclude(false)
                 .max_depth(Some(8))
-                .filter_entry(|e| {
+                .filter_entry(move |e| {
                     if e.file_type().is_some_and(|ft| ft.is_dir())
                         && let Some(name) = e.file_name().to_str()
                     {
-                        return !IGNORED_DIRS.iter().any(|ig| ig.eq_ignore_ascii_case(name));
+                        if IGNORED_DIRS.iter().any(|ig| ig.eq_ignore_ascii_case(name)) {
+                            return false;
+                        }
+                        if let Ok(guard) = extra_ref.read()
+                            && guard
+                                .iter()
+                                .any(|ig| !ig.is_empty() && ig.eq_ignore_ascii_case(name))
+                        {
+                            return false;
+                        }
                     }
                     true
                 })
@@ -190,38 +263,41 @@ impl FileSearchEngine {
                 if let Some(fe) = file_entry_from_path(entry.path()) {
                     batch.push(fe);
                     total += 1;
-                    if batch.len() >= 512 {
-                        self.upsert_batch(&batch)?;
+                    if batch.len() >= 128 {
+                        self.upsert_batch(&batch, scan_gen)?;
                         batch.clear();
                         self.indexed_count.store(total, Ordering::Relaxed);
+                        std::thread::yield_now();
                     }
                 }
             }
         }
         if !batch.is_empty() {
-            self.upsert_batch(&batch)?;
+            self.upsert_batch(&batch, scan_gen)?;
         }
 
-        let count = self
-            .db
-            .lock()
-            .query_row("SELECT COUNT(*) FROM file_index", [], |r| {
+        // Prune stale entries not seen during this full scan (V02-05).
+        let count = {
+            let conn = self.db.lock();
+            let _ = conn.execute("DELETE FROM file_index WHERE scan_gen < ?1", [scan_gen]);
+            conn.query_row("SELECT COUNT(*) FROM file_index", [], |r| {
                 r.get::<_, i64>(0)
             })
             .unwrap_or(total as i64)
-            .max(0) as usize;
+            .max(0) as usize
+        };
         self.indexed_count.store(count, Ordering::Relaxed);
-        tracing::info!("file index ready with {count} entries");
+        tracing::info!("file index ready with {count} entries (gen {scan_gen})");
         Ok(count)
     }
 
-    fn upsert_batch(&self, entries: &[FileEntry]) -> Result<()> {
+    fn upsert_batch(&self, entries: &[FileEntry], scan_gen: i64) -> Result<()> {
         let mut conn = self.db.lock();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO file_index(path, name, name_pinyin, name_initials, ext, size, modified_at, is_dir)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO file_index(path, name, name_pinyin, name_initials, ext, size, modified_at, is_dir, scan_gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(path) DO UPDATE SET
                     name = excluded.name,
                     name_pinyin = excluded.name_pinyin,
@@ -229,7 +305,8 @@ impl FileSearchEngine {
                     ext = excluded.ext,
                     size = excluded.size,
                     modified_at = excluded.modified_at,
-                    is_dir = excluded.is_dir",
+                    is_dir = excluded.is_dir,
+                    scan_gen = excluded.scan_gen",
             )?;
             for e in entries {
                 let py = to_pinyin_text(&e.name);
@@ -242,6 +319,7 @@ impl FileSearchEngine {
                     e.size as i64,
                     e.modified_at,
                     if e.is_dir { 1 } else { 0 },
+                    scan_gen,
                 ])?;
             }
         }
@@ -251,71 +329,39 @@ impl FileSearchEngine {
 
     fn remove_path(&self, path: &Path) {
         let conn = self.db.lock();
-        let _ = conn.execute(
+        if let Ok(deleted) = conn.execute(
             "DELETE FROM file_index WHERE path = ?1",
             [path.to_string_lossy().as_ref()],
-        );
+        ) && deleted > 0
+        {
+            let cur = self.indexed_count.load(Ordering::Relaxed);
+            self.indexed_count
+                .store(cur.saturating_sub(deleted), Ordering::Relaxed);
+        }
     }
 
     fn start_watcher(&self, roots: &[PathBuf]) -> Result<()> {
-        let db = self.db.clone();
-        let indexed_count = Arc::clone(&self.indexed_count);
+        if let Some(prev_stop) = self.watcher_stop.lock().unwrap().take() {
+            let _ = prev_stop.send(());
+        }
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(PathBuf, bool)>();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let extra_for_cb = Arc::clone(&self.extra_ignored);
+
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
             };
-            match event.kind {
-                EventKind::Create(_) | EventKind::Modify(_) => {
-                    for path in event.paths {
-                        if should_skip_path(&path) {
-                            continue;
-                        }
-                        if let Some(fe) = file_entry_from_path(&path) {
-                            let py = to_pinyin_text(&fe.name);
-                            let conn = db.lock();
-                            let _ = conn.execute(
-                                "INSERT INTO file_index(path, name, name_pinyin, name_initials, ext, size, modified_at, is_dir)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                                 ON CONFLICT(path) DO UPDATE SET
-                                    name = excluded.name,
-                                    name_pinyin = excluded.name_pinyin,
-                                    name_initials = excluded.name_initials,
-                                    ext = excluded.ext,
-                                    size = excluded.size,
-                                    modified_at = excluded.modified_at,
-                                    is_dir = excluded.is_dir",
-                                rusqlite::params![
-                                    fe.path.to_string_lossy().as_ref(),
-                                    &fe.name,
-                                    &py.full_pinyin,
-                                    &py.initials,
-                                    &fe.ext,
-                                    fe.size as i64,
-                                    fe.modified_at,
-                                    if fe.is_dir { 1 } else { 0 },
-                                ],
-                            );
-                        }
-                    }
-                }
-                EventKind::Remove(_) => {
-                    let conn = db.lock();
-                    for path in event.paths {
-                        let _ = conn.execute(
-                            "DELETE FROM file_index WHERE path = ?1",
-                            [path.to_string_lossy().as_ref()],
-                        );
-                    }
-                }
+            let is_remove = match event.kind {
+                EventKind::Create(_) | EventKind::Modify(_) => false,
+                EventKind::Remove(_) => true,
                 _ => return,
-            }
-            if let Ok(c) = db
-                .lock()
-                .query_row("SELECT COUNT(*) FROM file_index", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-            {
-                indexed_count.store(c.max(0) as usize, Ordering::Relaxed);
+            };
+            for path in event.paths {
+                if should_skip_path(&path, &extra_for_cb) {
+                    continue;
+                }
+                let _ = ev_tx.send((path, is_remove));
             }
         })?;
 
@@ -324,7 +370,48 @@ impl FileSearchEngine {
                 let _ = watcher.watch(root, RecursiveMode::Recursive);
             }
         }
+
+        // 300ms debounced batch worker so massive file bursts never contend on SQLite writes.
+        let db = self.db.clone();
+        let indexed_count = Arc::clone(&self.indexed_count);
+        std::thread::Builder::new()
+            .name("suntools-file-debounce".into())
+            .spawn(move || {
+                use std::collections::HashMap;
+                use std::time::Duration;
+                let mut pending: HashMap<PathBuf, bool> = HashMap::new();
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let timeout = if pending.is_empty() {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_millis(300)
+                    };
+                    match ev_rx.recv_timeout(timeout) {
+                        Ok((p, rem)) => {
+                            pending.insert(p, rem);
+                            while let Ok((p2, rem2)) = ev_rx.try_recv() {
+                                pending.insert(p2, rem2);
+                                if pending.len() >= 1024 {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if !pending.is_empty() {
+                                flush_watcher_batch(&db, &indexed_count, &mut pending);
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+
         *self.watcher.lock().unwrap() = Some(watcher);
+        *self.watcher_stop.lock().unwrap() = Some(stop_tx);
         Ok(())
     }
 
@@ -390,7 +477,14 @@ impl FileSearchEngine {
     }
 
     fn query_sqlite(&self, parsed: &ParsedFileQuery, limit: usize) -> Vec<FileEntry> {
-        let conn = self.db.lock();
+        let reader_owned = self.db.open_reader();
+        let locked;
+        let conn: &rusqlite::Connection = if let Some(ref r) = reader_owned {
+            r
+        } else {
+            locked = self.db.lock();
+            &locked
+        };
         let lim = limit.clamp(1, 200) as i64;
 
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<FileEntry> {
@@ -418,21 +512,13 @@ impl FileSearchEngine {
             return Vec::new();
         }
 
-        // Prefer FTS5 prefix match for speed, falling back to substring LIKE on name/pinyin/initials.
+        // Split on punctuation (`.`, `-`, `/`, etc.) so dotted/hyphenated names like `Cargo.toml`
+        // or `foo-bar` match FTS5's unicode61 tokenizer instead of fusing into one missing token.
         let fts_tokens: Vec<String> = parsed
             .text
-            .split_whitespace()
-            .filter_map(|t| {
-                let clean: String = t
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-                    .collect();
-                if clean.is_empty() {
-                    None
-                } else {
-                    Some(format!("\"{clean}\"*"))
-                }
-            })
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{t}\"*"))
             .collect();
 
         let mut results = Vec::new();
@@ -464,17 +550,23 @@ impl FileSearchEngine {
         }
 
         if results.len() < limit / 2 {
-            let like = format!("%{}%", parsed.text.to_lowercase());
+            let escaped = parsed
+                .text
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let like = format!("%{escaped}%");
             let sql = if parsed.ext.is_some() {
                 "SELECT path, name, ext, size, modified_at, is_dir
                  FROM file_index
-                 WHERE (lower(name) LIKE ?1 OR name_pinyin LIKE ?1 OR name_initials LIKE ?1)
+                 WHERE (lower(name) LIKE ?1 ESCAPE '\\' OR name_pinyin LIKE ?1 ESCAPE '\\' OR name_initials LIKE ?1 ESCAPE '\\')
                    AND ext = ?2
                  LIMIT ?3"
             } else {
                 "SELECT path, name, ext, size, modified_at, is_dir
                  FROM file_index
-                 WHERE (lower(name) LIKE ?1 OR name_pinyin LIKE ?1 OR name_initials LIKE ?1)
+                 WHERE (lower(name) LIKE ?1 ESCAPE '\\' OR name_pinyin LIKE ?1 ESCAPE '\\' OR name_initials LIKE ?1 ESCAPE '\\')
                  LIMIT ?2"
             };
             if let Ok(mut stmt) = conn.prepare(sql) {
@@ -497,11 +589,93 @@ impl FileSearchEngine {
     }
 }
 
-fn should_skip_path(path: &Path) -> bool {
+fn flush_watcher_batch(
+    db: &Database,
+    indexed_count: &AtomicUsize,
+    pending: &mut std::collections::HashMap<PathBuf, bool>,
+) {
+    let mut delta: isize = 0;
+    let scan_gen = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(1)
+        .max(1);
+    let mut conn = db.lock();
+    let Ok(tx) = conn.transaction() else {
+        pending.clear();
+        return;
+    };
+    {
+        let Ok(mut exists_stmt) = tx.prepare_cached("SELECT 1 FROM file_index WHERE path = ?1")
+        else {
+            pending.clear();
+            return;
+        };
+        let Ok(mut upsert_stmt) = tx.prepare_cached(
+            "INSERT INTO file_index(path, name, name_pinyin, name_initials, ext, size, modified_at, is_dir, scan_gen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(path) DO UPDATE SET
+                name = excluded.name,
+                name_pinyin = excluded.name_pinyin,
+                name_initials = excluded.name_initials,
+                ext = excluded.ext,
+                size = excluded.size,
+                modified_at = excluded.modified_at,
+                is_dir = excluded.is_dir,
+                scan_gen = excluded.scan_gen",
+        ) else {
+            pending.clear();
+            return;
+        };
+        let Ok(mut del_stmt) = tx.prepare_cached("DELETE FROM file_index WHERE path = ?1") else {
+            pending.clear();
+            return;
+        };
+        for (path, is_remove) in pending.drain() {
+            let path_str = path.to_string_lossy();
+            if is_remove || !path.exists() {
+                if let Ok(n) = del_stmt.execute([path_str.as_ref()]) {
+                    delta -= n as isize;
+                }
+            } else if let Some(fe) = file_entry_from_path(&path) {
+                let existed = exists_stmt.exists([path_str.as_ref()]).unwrap_or(false);
+                let py = to_pinyin_text(&fe.name);
+                if upsert_stmt
+                    .execute(rusqlite::params![
+                        path_str.as_ref(),
+                        &fe.name,
+                        &py.full_pinyin,
+                        &py.initials,
+                        &fe.ext,
+                        fe.size as i64,
+                        fe.modified_at,
+                        if fe.is_dir { 1 } else { 0 },
+                        scan_gen,
+                    ])
+                    .is_ok()
+                    && !existed
+                {
+                    delta += 1;
+                }
+            }
+        }
+    }
+    if tx.commit().is_ok() && delta != 0 {
+        let cur = indexed_count.load(Ordering::Relaxed) as isize;
+        indexed_count.store(cur.saturating_add(delta).max(0) as usize, Ordering::Relaxed);
+    }
+}
+
+fn should_skip_path(path: &Path, extra_ignored: &RwLock<Vec<String>>) -> bool {
+    let extra = extra_ignored.read().ok();
     path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| IGNORED_DIRS.iter().any(|ig| ig.eq_ignore_ascii_case(s)))
+        c.as_os_str().to_str().is_some_and(|s| {
+            IGNORED_DIRS.iter().any(|ig| ig.eq_ignore_ascii_case(s))
+                || extra.as_ref().is_some_and(|list| {
+                    list.iter()
+                        .any(|ig| !ig.is_empty() && ig.eq_ignore_ascii_case(s))
+                })
+        })
     })
 }
 
@@ -605,7 +779,7 @@ impl ToolProvider for FileSearchProvider {
     }
 
     fn query(&self, input: &str, cancel: &AtomicBool) -> Vec<SearchItem> {
-        let hits = self.engine.search(input, 12, cancel);
+        let hits = self.engine.search(input, self.engine.max_results(), cancel);
         hits.into_iter()
             .enumerate()
             .map(|(idx, f)| {
@@ -669,6 +843,38 @@ mod tests {
         engine.rebuild_index(std::slice::from_ref(&dir)).unwrap();
         let hits = engine.query_sqlite(&parse_file_query("xqwd *.md"), 10);
         assert!(hits.iter().any(|h| h.name == "需求文档.md"));
+
+        std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(dir.join("foo-bar.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("100%_report.txt"), "ok").unwrap();
+        engine.rebuild_index(std::slice::from_ref(&dir)).unwrap();
+        assert!(
+            engine
+                .query_sqlite(&parse_file_query("Cargo.toml"), 10)
+                .iter()
+                .any(|h| h.name == "Cargo.toml")
+        );
+        assert!(
+            engine
+                .query_sqlite(&parse_file_query("foo-bar"), 10)
+                .iter()
+                .any(|h| h.name == "foo-bar.rs")
+        );
+        assert!(
+            engine
+                .query_sqlite(&parse_file_query("100%"), 10)
+                .iter()
+                .any(|h| h.name == "100%_report.txt")
+        );
+
+        let _ = std::fs::remove_file(dir.join("foo-bar.rs"));
+        engine.rebuild_index(std::slice::from_ref(&dir)).unwrap();
+        assert!(
+            !engine
+                .query_sqlite(&parse_file_query("foo-bar"), 10)
+                .iter()
+                .any(|h| h.name == "foo-bar.rs")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

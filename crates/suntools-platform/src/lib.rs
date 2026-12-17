@@ -18,6 +18,9 @@ pub struct AppEntry {
     pub localized_name: Option<String>,
     pub launch_path: PathBuf,
     pub icon_path: Option<PathBuf>,
+    /// True for virtual shell apps (e.g. Windows UWP/MSIX `shell:AppsFolder\...`) without a direct file path.
+    #[serde(default)]
+    pub is_virtual: bool,
 }
 
 /// Represents a file or directory returned by the file search engine.
@@ -51,9 +54,10 @@ pub struct PermissionStatus {
     pub accessibility: bool,
 }
 
-/// Resolves standard per-user data and cache directories for SunTools.
+/// Resolves standard per-user data, logs, and cache directories for SunTools.
 pub struct AppPaths {
     pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub icons_dir: PathBuf,
     pub db_path: PathBuf,
@@ -64,18 +68,32 @@ impl AppPaths {
         let proj = ProjectDirs::from("dev", "suntools", "SunTools")
             .ok_or_else(|| anyhow::anyhow!("unable to determine standard user data directory"))?;
         let data_dir = proj.data_dir().to_path_buf();
+        let logs_dir = data_dir.join("logs");
         let cache_dir = proj.cache_dir().to_path_buf();
         let icons_dir = cache_dir.join("icons");
         let db_path = data_dir.join("suntools.db");
         std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&logs_dir)?;
         std::fs::create_dir_all(&icons_dir)?;
         Ok(Self {
             data_dir,
+            logs_dir,
             cache_dir,
             icons_dir,
             db_path,
         })
     }
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash for icon cache filenames.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Returns default directories indexed by the built-in Windows file indexer.
@@ -129,6 +147,16 @@ pub fn configure_overlay_window(handle: RawWindowHandle, screen_saver_level: boo
     let _ = (handle, screen_saver_level);
 }
 
+/// Enables or disables mouse click-through on an overlay/pin window.
+pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
+    #[cfg(target_os = "windows")]
+    windows::set_window_click_through(handle, enabled);
+    #[cfg(target_os = "macos")]
+    macos::set_window_click_through(handle, enabled);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = (handle, enabled);
+}
+
 /// Sets native window opacity in `[0.2, 1.0]` (used by pinned screenshot windows).
 pub fn set_window_opacity(handle: RawWindowHandle, opacity: f32) {
     let clamped = opacity.clamp(0.2, 1.0);
@@ -138,6 +166,34 @@ pub fn set_window_opacity(handle: RawWindowHandle, opacity: f32) {
     macos::set_window_opacity(handle, clamped);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (handle, clamped);
+}
+
+/// Toggles always-on-top window flag on Windows (temporarily dropped while native file dialogs run).
+pub fn set_window_topmost(handle: RawWindowHandle, topmost: bool) {
+    #[cfg(target_os = "windows")]
+    windows::set_window_topmost(handle, topmost);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (handle, topmost);
+}
+
+/// Keeps a window inside its nearest monitor's work area, optionally centering it.
+pub fn position_window_in_work_area(handle: RawWindowHandle, center: bool) {
+    #[cfg(target_os = "windows")]
+    windows::position_window_in_work_area(handle, center);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (handle, center);
+}
+
+/// Moves a window horizontally centered onto the monitor currently holding the mouse cursor,
+/// placed at `top_ratio` (e.g. `0.26`) down from the top of that monitor's work area.
+pub fn position_window_on_cursor_monitor(handle: RawWindowHandle, top_ratio: f32) {
+    let ratio = top_ratio.clamp(0.05, 0.5);
+    #[cfg(target_os = "windows")]
+    windows::position_window_on_cursor_monitor(handle, ratio);
+    #[cfg(target_os = "macos")]
+    macos::position_window_on_cursor_monitor(handle, ratio);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = (handle, ratio);
 }
 
 /// Shows or hides a native window and focuses/restores the previous foreground app when appropriate.
@@ -158,19 +214,53 @@ pub fn capture_previous_foreground() {
     macos::capture_previous_foreground();
 }
 
-/// Discovers installed desktop applications and optionally caches extracted icons into `icons_dir`.
-pub fn scan_applications(icons_dir: &Path) -> Vec<AppEntry> {
+/// Returns the executable/application name of the previously active external foreground window.
+pub fn previous_foreground_app_name() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
-        windows::scan_applications(icons_dir)
+        windows::previous_foreground_app_name()
     }
     #[cfg(target_os = "macos")]
     {
-        macos::scan_applications(icons_dir)
+        macos::previous_foreground_app_name()
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = icons_dir;
+        None
+    }
+}
+
+/// Returns true if the current system clipboard is marked sensitive/excluded by a password manager.
+pub fn is_clipboard_concealed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_clipboard_concealed()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Discovers installed desktop applications using default locations only.
+pub fn scan_applications(icons_dir: &Path) -> Vec<AppEntry> {
+    scan_applications_with_dirs(icons_dir, &[])
+}
+
+/// Discovers installed desktop applications plus user-specified extra directories,
+/// caching extracted PNG icons into `icons_dir`.
+pub fn scan_applications_with_dirs(icons_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<AppEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::scan_applications(icons_dir, extra_dirs)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::scan_applications(icons_dir, extra_dirs)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (icons_dir, extra_dirs);
         Vec::new()
     }
 }
@@ -234,6 +324,18 @@ pub fn open_target(target: &str) -> Result<()> {
     }
 }
 
+/// Launches an application with elevated privileges on Windows (falls back to `open_target` elsewhere).
+pub fn open_target_as_admin(target: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_target_as_admin(target)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        open_target(target)
+    }
+}
+
 /// Reveals a file or directory in Explorer (Windows) or Finder (macOS).
 pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
@@ -267,6 +369,31 @@ pub fn execute_system_action(action: SystemAction) -> Result<()> {
     {
         anyhow::bail!("system action {action:?} unsupported on this platform")
     }
+}
+
+/// Runs offline OS-native OCR on a straight RGBA8 image buffer.
+pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
+    if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+        anyhow::bail!("图片尺寸无效");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::recognize_text(rgba, width, height)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::recognize_text(rgba, width, height)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (rgba, width, height);
+        anyhow::bail!("当前平台暂不支持离线 OCR")
+    }
+}
+
+/// Returns a concise OS & architecture descriptor for diagnostics.
+pub fn os_version_summary() -> String {
+    format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Checks OS privacy permissions (always granted on Windows).

@@ -75,6 +75,7 @@ impl FuzzyScorer {
             return Some(1.0);
         }
         let q_lower = q.to_lowercase();
+        let is_single_char = q_lower.chars().count() == 1;
 
         let mut best: Option<f64> = None;
 
@@ -83,7 +84,7 @@ impl FuzzyScorer {
             best = Some(1000.0);
         } else if hay.lower.starts_with(&q_lower) {
             best = Some(850.0);
-        } else if hay.lower.contains(&q_lower) {
+        } else if !is_single_char && hay.lower.contains(&q_lower) {
             best = Some(700.0);
         }
 
@@ -94,6 +95,8 @@ impl FuzzyScorer {
                     best = Some(best.map_or(900.0, |b| b.max(900.0)));
                 } else if hay.initials.starts_with(&q_lower) {
                     best = Some(best.map_or(760.0, |b| b.max(760.0)));
+                } else if is_single_char && hay.initials.contains(&q_lower) {
+                    best = Some(best.map_or(420.0, |b| b.max(420.0)));
                 }
             }
             if !hay.full_pinyin.is_empty() {
@@ -103,6 +106,11 @@ impl FuzzyScorer {
                     best = Some(best.map_or(780.0, |b| b.max(780.0)));
                 }
             }
+        }
+
+        // Avoid noisy mid-word fuzzy hits like "h" matching "Photoshop" or "Character Map".
+        if is_single_char {
+            return best;
         }
 
         let pattern = Pattern::new(

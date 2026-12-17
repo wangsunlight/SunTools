@@ -1,6 +1,11 @@
 pub mod calculator;
+pub mod color_tool;
 pub mod crypto_tool;
+pub mod diff_tool;
+pub mod generator;
 pub mod json_tool;
+pub mod qr_tool;
+pub mod regex_tool;
 pub mod system_cmd;
 pub mod timestamp;
 

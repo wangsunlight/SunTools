@@ -36,11 +36,15 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 tracing = "0.1"
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6.0"
 chrono = { version = "0.4", features = ["serde"] }
 async-channel = "2.3"
 smol = "2.0"
+uuid = { version = "1", features = ["v4", "v7", "fast-rng"] }
+rand = "0.9"
+similar = "2.7"
 
 # Storage & Search
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -64,6 +68,8 @@ xcap = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tiny-skia = "0.11"
 ab_glyph = "0.2"
+rqrr = "0.11"
+qrcode = { version = "0.15", default-features = false }
 
 # Crypto & Encoding (compatible RustCrypto family)
 aes = "0.8"
@@ -93,14 +99,32 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
 ] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    "NSBitmapImageRep",
+    "NSEvent",
+    "NSImage",
+    "NSImageRep",
     "NSResponder",
     "NSRunningApplication",
+    "NSScreen",
     "NSView",
     "NSWindow",
     "NSWindowScripting",
@@ -108,9 +132,19 @@ objc2-app-kit = { version = "0.3", features = [
     "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3", features = [
-    "NSString",
+    "NSArray",
     "NSData",
+    "NSDictionary",
+    "NSError",
     "NSGeometry",
+    "NSString",
+] }
+objc2-vision = { version = "0.3", features = [
+    "VNRequest",
+    "VNRequestHandler",
+    "VNRecognizeTextRequest",
+    "VNObservation",
+    "VNTypes",
 ] }
 plist = "1.7"
 

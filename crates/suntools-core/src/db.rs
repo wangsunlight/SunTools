@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension};
-use std::path::Path;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const SCHEMA_V1: &str = r#"
@@ -70,6 +70,7 @@ END;
 /// Thread-safe handle around the local SQLite database (WAL mode).
 #[derive(Clone)]
 pub struct Database {
+    path: Option<PathBuf>,
     conn: Arc<Mutex<Connection>>,
 }
 
@@ -79,6 +80,7 @@ impl Database {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
         let db = Self {
+            path: Some(path.to_path_buf()),
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
@@ -89,10 +91,24 @@ impl Database {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         let db = Self {
+            path: None,
             conn: Arc::new(Mutex::new(conn)),
         };
         db.migrate()?;
         Ok(db)
+    }
+
+    /// Opens a dedicated read-only WAL connection for concurrent background searches
+    /// without contending on the writer mutex (returns `None` for in-memory test DBs).
+    pub fn open_reader(&self) -> Option<Connection> {
+        let path = self.path.as_ref()?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
+        Some(conn)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -102,12 +118,25 @@ impl Database {
     fn migrate(&self) -> Result<()> {
         let conn = self.lock();
         conn.execute_batch(SCHEMA_V1)?;
-        let current: Option<i64> = conn
+        let current: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_meta", [], |r| r.get(0))
             .optional()?
-            .flatten();
-        if current.unwrap_or(0) < 1 {
+            .flatten()
+            .unwrap_or(0);
+        if current < 1 {
             conn.execute("INSERT OR IGNORE INTO schema_meta(version) VALUES (1)", [])?;
+        }
+        if current < 2 {
+            // Track rebuild generation so stale entries deleted from disk are pruned after a full scan.
+            let _ = conn.execute(
+                "ALTER TABLE file_index ADD COLUMN scan_gen INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_file_index_scan_gen ON file_index(scan_gen)",
+                [],
+            )?;
+            conn.execute("INSERT OR IGNORE INTO schema_meta(version) VALUES (2)", [])?;
         }
         Ok(())
     }

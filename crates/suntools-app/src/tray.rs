@@ -8,6 +8,9 @@ const TRAY_PNG: &[u8] = include_bytes!("../../../assets/tray.png");
 
 const ID_OPEN: &str = "tray.open";
 const ID_SCREENSHOT: &str = "tray.screenshot";
+const ID_PIN_CLIP: &str = "tray.pin_clip";
+const ID_TOGGLE_PINS: &str = "tray.toggle_pins";
+const ID_RESTORE_PINS: &str = "tray.restore_pins";
 const ID_SETTINGS: &str = "tray.settings";
 const ID_QUIT: &str = "tray.quit";
 
@@ -27,10 +30,23 @@ impl TrayController {
         let menu = Menu::new();
         let item_open = MenuItem::with_id(MenuId::new(ID_OPEN), "打开 SunTools", true, None);
         let item_shot = MenuItem::with_id(MenuId::new(ID_SCREENSHOT), "屏幕截图", true, None);
+        let item_pin_clip = MenuItem::with_id(MenuId::new(ID_PIN_CLIP), "贴图剪贴板", true, None);
+        let item_toggle_pins = MenuItem::with_id(
+            MenuId::new(ID_TOGGLE_PINS),
+            "显示 / 隐藏全部贴图",
+            true,
+            None,
+        );
+        let item_restore_pins =
+            MenuItem::with_id(MenuId::new(ID_RESTORE_PINS), "取消全部贴图穿透", true, None);
         let item_settings = MenuItem::with_id(MenuId::new(ID_SETTINGS), "设置...", true, None);
         let item_quit = MenuItem::with_id(MenuId::new(ID_QUIT), "退出 SunTools", true, None);
         let _ = menu.append(&item_open);
         let _ = menu.append(&item_shot);
+        let _ = menu.append(&item_pin_clip);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&item_toggle_pins);
+        let _ = menu.append(&item_restore_pins);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_settings);
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -50,20 +66,18 @@ impl TrayController {
             .spawn(move || {
                 let rx = MenuEvent::receiver();
                 while let Ok(ev) = rx.recv() {
-                    match ev.id.0.as_str() {
-                        ID_OPEN => {
-                            let _ = tx_menu.try_send(AppEvent::ShowLauncher);
-                        }
-                        ID_SCREENSHOT => {
-                            let _ = tx_menu.try_send(AppEvent::StartScreenshot);
-                        }
-                        ID_SETTINGS => {
-                            let _ = tx_menu.try_send(AppEvent::OpenSettings);
-                        }
-                        ID_QUIT => {
-                            let _ = tx_menu.try_send(AppEvent::Quit);
-                        }
-                        _ => {}
+                    let event = match ev.id.0.as_str() {
+                        ID_OPEN => Some(AppEvent::ShowLauncher),
+                        ID_SCREENSHOT => Some(AppEvent::StartScreenshot),
+                        ID_PIN_CLIP => Some(AppEvent::PinClipboard),
+                        ID_TOGGLE_PINS => Some(AppEvent::ToggleAllPins),
+                        ID_RESTORE_PINS => Some(AppEvent::RestoreAllPinsClickThrough),
+                        ID_SETTINGS => Some(AppEvent::OpenSettings),
+                        ID_QUIT => Some(AppEvent::Quit),
+                        _ => None,
+                    };
+                    if let Some(e) = event {
+                        let _ = tx_menu.try_send(e);
                     }
                 }
             })

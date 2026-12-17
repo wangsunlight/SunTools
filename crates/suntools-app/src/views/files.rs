@@ -1,14 +1,16 @@
 use crate::state::{AppState, copy_text_to_clipboard, format_bytes, rgba_to_render_image};
 use crate::ui::{
-    DelayedLoader, EmptyState, EmptyStateKind, EmptyStateSize, FONT_MONO, Palette, RADIUS_CHIP,
-    RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3, TEXT_BASE, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind,
-    ToastState, file_list_skeleton, preview_skeleton, render_toast_overlay, status_badge,
+    DelayedLoader, EmptyState, EmptyStateKind, EmptyStateSize, Palette, RADIUS_CHIP, RADIUS_ITEM,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_2XS, TEXT_BASE, TEXT_MD, TEXT_SM, TEXT_XS,
+    ToastKind, ToastState, active_row_shadow, apple_field_shell, apple_filled_btn, apple_ghost_btn,
+    apple_pill_chip, apple_primary_btn, apple_tool_header, file_list_skeleton, font_mono,
+    preview_skeleton, render_toast_overlay, status_badge, surface_card,
 };
 use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -30,7 +32,9 @@ enum PreviewContent {
 const EXT_CHIPS: [&str; 5] = ["md", "pdf", "rs", "json", "png"];
 
 pub struct FileSearchView {
+    embedded: bool,
     query_input: Entity<InputState>,
+    scroll_handle: ScrollHandle,
     query: String,
     active_ext: Option<&'static str>,
     results: Vec<FileEntry>,
@@ -45,11 +49,16 @@ pub struct FileSearchView {
 }
 
 impl FileSearchView {
-    pub fn new(initial_query: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_query: Option<String>,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let init = initial_query.unwrap_or_default();
         let query_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入文件名、拼音或 *.ext（如 report *.pdf）")
+                .placeholder("输入文件名、拼音或 *.ext…")
                 .default_value(init.clone())
         });
 
@@ -63,11 +72,14 @@ impl FileSearchView {
                 }
                 InputEvent::PressEnter { secondary, .. } => {
                     if let Some(entry) = this.results.get(this.selected).cloned() {
-                        let _ = if *secondary {
+                        let res = if *secondary {
                             suntools_platform::reveal_in_file_manager(&entry.path)
                         } else {
                             suntools_platform::open_target(&entry.path.to_string_lossy())
                         };
+                        if let Err(err) = res {
+                            this.show_toast(ToastKind::Error, format!("操作失败：{err}"), cx);
+                        }
                     }
                 }
                 _ => {}
@@ -75,7 +87,9 @@ impl FileSearchView {
         );
 
         let mut view = Self {
+            embedded,
             query_input,
+            scroll_handle: ScrollHandle::new(),
             query: init.clone(),
             active_ext: None,
             results: Vec::new(),
@@ -95,11 +109,27 @@ impl FileSearchView {
         view
     }
 
+    pub fn set_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.query = query.clone();
+        self.query_input
+            .update(cx, |s, cx| s.set_value(query, window, cx));
+        self.run_search(window, cx);
+        self.query_input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query_input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub fn current_query(&self) -> String {
+        self.effective_query()
+    }
+
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
         let id = self.toast.show(kind, msg);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            smol::Timer::after(Duration::from_millis(2900)).await;
+            smol::Timer::after(Duration::from_millis(2800)).await;
             let _ = this.update(cx, |this, cx| {
                 if this.toast.dismiss_if(id) {
                     cx.notify();
@@ -145,7 +175,6 @@ impl FileSearchView {
         }
 
         let load_tok = self.search_loader.begin();
-        // Only display skeleton if search runs longer than 300ms (Tip 017).
         cx.spawn(async move |this, cx| {
             smol::Timer::after(Duration::from_millis(300)).await;
             let _ = this.update(cx, |this, cx| {
@@ -157,7 +186,11 @@ impl FileSearchView {
         .detach();
 
         let engine = Arc::clone(&cx.global::<AppState>().files);
-        let max = cx.global::<AppState>().config().max_file_results.max(40);
+        let max = cx
+            .global::<AppState>()
+            .config()
+            .max_file_results
+            .clamp(5, 200);
         cx.spawn_in(window, async move |this, cx| {
             smol::Timer::after(Duration::from_millis(60)).await;
             if cancel.load(Ordering::Relaxed) {
@@ -188,6 +221,7 @@ impl FileSearchView {
                 }
                 this.results = hits;
                 this.selected = 0;
+                this.scroll_handle.scroll_to_item(0);
                 this.load_preview(cx);
                 cx.notify();
             });
@@ -305,6 +339,7 @@ impl Render for FileSearchView {
         let selected_entry = self.results.get(self.selected).cloned();
         let effective_q = self.effective_query();
         let has_query = !effective_q.is_empty();
+        let _ = SPACE_3;
 
         let rows: Vec<AnyElement> = self
             .results
@@ -318,30 +353,39 @@ impl Render for FileSearchView {
                     .parent()
                     .map(|d| d.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let hover_bg = p.surface_hover;
                 div()
                     .id(("file-row", idx))
                     .flex()
                     .items_center()
-                    .gap(px(SPACE_2))
+                    .gap(px(10.))
                     .h(px(44.))
-                    .px(px(SPACE_3))
-                    .mx(px(SPACE_2))
-                    .my(px(1.))
+                    .px(px(10.))
+                    .mx(px(8.))
+                    .my(px(1.5))
                     .rounded(px(RADIUS_ITEM))
-                    .bg(if is_sel {
-                        p.surface_active
+                    .border_1()
+                    .border_color(if is_sel {
+                        p.row_selected_border
                     } else {
                         Hsla::transparent_black()
                     })
-                    .when(!is_sel, |el| el.hover(|s| s.bg(p.surface_hover)))
+                    .bg(if is_sel {
+                        p.row_selected_bg
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .when(is_sel, |el| el.shadow(active_row_shadow(&p)))
+                    .when(!is_sel, |el| el.hover(move |s| s.bg(hover_bg)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.selected = idx;
                         this.load_preview(cx);
                         if let ClickEvent::Mouse(m) = ev
                             && m.down.click_count >= 2
+                            && let Err(err) = suntools_platform::open_target(&path_open)
                         {
-                            let _ = suntools_platform::open_target(&path_open);
+                            this.show_toast(ToastKind::Error, format!("打开失败：{err}"), cx);
                         }
                         cx.notify();
                     }))
@@ -353,7 +397,11 @@ impl Render for FileSearchView {
                         })
                         .size(px(16.))
                         .text_color(if f.is_dir {
-                            rgb(0x0EA5E9).into()
+                            if p.is_dark {
+                                rgb(0x409CFF).into()
+                            } else {
+                                rgb(0x007AFF).into()
+                            }
                         } else {
                             p.quiet_slate
                         })
@@ -368,7 +416,11 @@ impl Render for FileSearchView {
                             .child(
                                 div()
                                     .text_size(px(TEXT_BASE))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(if is_sel {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
                                     .text_color(p.text)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
@@ -377,7 +429,7 @@ impl Render for FileSearchView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(TEXT_XS))
+                                    .text_size(px(TEXT_2XS))
                                     .text_color(p.text_muted)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
@@ -394,7 +446,6 @@ impl Render for FileSearchView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(p.canvas)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.results.is_empty() {
                     return;
@@ -403,12 +454,14 @@ impl Render for FileSearchView {
                     "up" => {
                         this.selected =
                             (this.selected + this.results.len() - 1) % this.results.len();
+                        this.scroll_handle.scroll_to_item(this.selected);
                         this.load_preview(cx);
                         cx.notify();
                         cx.stop_propagation();
                     }
                     "down" => {
                         this.selected = (this.selected + 1) % this.results.len();
+                        this.scroll_handle.scroll_to_item(this.selected);
                         this.load_preview(cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -416,47 +469,60 @@ impl Render for FileSearchView {
                     _ => {}
                 }
             }))
-            // Search & toggleable filter bar
+            // Single unified 52px macOS Finder-style header with integrated search pill
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SPACE_2))
-                    .p(px(SPACE_3))
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface)
-                    .child(Input::new(&self.query_input).cleanable(true))
+                apple_tool_header(self.embedded, &p)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(div().flex().items_center().gap(px(SPACE_1)).children(
-                                EXT_CHIPS.into_iter().enumerate().map(|(cidx, ext)| {
-                                    let active = self.active_ext == Some(ext);
-                                    let btn = Button::new(("chip", cidx))
-                                        .xsmall()
-                                        .label(format!("*.{ext}"));
-                                    let btn = if active { btn.primary() } else { btn.ghost() };
-                                    btn.on_click(cx.listener(move |this, _, w, cx| {
-                                        this.active_ext = if active { None } else { Some(ext) };
-                                        this.run_search(w, cx);
-                                    }))
-                                }),
-                            ))
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(14.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "{} · {} 条索引",
-                                        file_status.backend, file_status.indexed_count
-                                    )),
+                                    .text_size(px(TEXT_MD + 0.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .whitespace_nowrap()
+                                    .child("文件搜索"),
+                            )
+                            .child(
+                                apple_field_shell(&p)
+                                    .flex()
+                                    .items_center()
+                                    .flex_1()
+                                    .max_w(px(380.))
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .gap(px(7.))
+                                    .child(
+                                        Icon::new(LucideIcon::Search)
+                                            .size(px(14.))
+                                            .text_color(p.text_placeholder),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.query_input)
+                                                .small()
+                                                .appearance(false)
+                                                .cleanable(true),
+                                        ),
+                                    ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .font_family(font_mono())
+                            .text_size(px(TEXT_2XS + 0.5))
+                            .text_color(p.text_muted)
+                            .whitespace_nowrap()
+                            .child(format!("{} 文件", file_status.indexed_count)),
                     ),
             )
-            // Split list + preview
+            // Finder split list + Quick Look preview
             .child(
                 div()
                     .flex()
@@ -464,57 +530,91 @@ impl Render for FileSearchView {
                     .min_h_0()
                     .child(
                         div()
-                            .id("file-list-scroll")
-                            .w(px(360.))
+                            .flex()
+                            .flex_col()
+                            .w(px(312.))
+                            .flex_shrink_0()
                             .h_full()
-                            .overflow_y_scroll()
                             .border_r_1()
                             .border_color(p.border_subtle)
-                            .py(px(SPACE_2))
-                            .when(self.search_loader.is_visible(), |el| {
-                                el.child(file_list_skeleton(6))
-                            })
-                            .when(!self.search_loader.is_visible() && !has_query, |el| {
-                                el.child(
-                                    EmptyState::new(
-                                        EmptyStateKind::FirstUse,
-                                        EmptyStateSize::Page,
-                                        LucideIcon::FolderSearch,
-                                        "搜索本地文件",
-                                    )
-                                    .description("支持文件名、拼音首字母与上方扩展名筛选。")
-                                    .render(&p),
-                                )
-                            })
-                            .when(
-                                !self.search_loader.is_visible()
-                                    && has_query
-                                    && self.results.is_empty(),
-                                |el| {
-                                    el.child(
-                                        EmptyState::new(
-                                            EmptyStateKind::NoResults,
-                                            EmptyStateSize::Page,
-                                            LucideIcon::Search,
-                                            format!("没有匹配「{effective_q}」的文件"),
-                                        )
-                                        .description("请检查拼写，或尝试放宽扩展名筛选。")
-                                        .action(
-                                            Button::new("clr-f")
-                                                .small()
-                                                .outline()
-                                                .label("清空筛选")
-                                                .on_click(cx.listener(|t, _, w, cx| {
-                                                    t.clear_filters(w, cx);
-                                                })),
-                                        )
-                                        .render(&p),
-                                    )
-                                },
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(10.))
+                                    .pt(px(10.))
+                                    .pb(px(6.))
+                                    .children(EXT_CHIPS.into_iter().enumerate().map(
+                                        |(cidx, ext)| {
+                                            let active = self.active_ext == Some(ext);
+                                            apple_pill_chip(
+                                                ("chip", cidx),
+                                                format!("*.{ext}"),
+                                                active,
+                                                &p,
+                                            )
+                                            .px(px(8.))
+                                            .font_family(font_mono())
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                this.active_ext =
+                                                    if active { None } else { Some(ext) };
+                                                this.run_search(w, cx);
+                                            }))
+                                        },
+                                    )),
                             )
-                            .when(!self.search_loader.is_visible() && !rows.is_empty(), |el| {
-                                el.children(rows)
-                            }),
+                            .child(
+                                div()
+                                    .id("file-list-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .py(px(4.))
+                                    .when(self.search_loader.is_visible(), |el| {
+                                        el.child(file_list_skeleton(6))
+                                    })
+                                    .when(!self.search_loader.is_visible() && !has_query, |el| {
+                                        el.child(
+                                            EmptyState::new(
+                                                EmptyStateKind::FirstUse,
+                                                EmptyStateSize::Page,
+                                                LucideIcon::FolderSearch,
+                                                "搜索本地文件",
+                                            )
+                                            .description("支持文件名、拼音首字母与扩展名筛选。")
+                                            .render(&p),
+                                        )
+                                    })
+                                    .when(
+                                        !self.search_loader.is_visible()
+                                            && has_query
+                                            && self.results.is_empty(),
+                                        |el| {
+                                            el.child(
+                                                EmptyState::new(
+                                                    EmptyStateKind::NoResults,
+                                                    EmptyStateSize::Page,
+                                                    LucideIcon::Search,
+                                                    format!("没有匹配「{effective_q}」的文件"),
+                                                )
+                                                .description("请检查拼写或放宽扩展名筛选。")
+                                                .action(
+                                                    apple_filled_btn("clr-f", "清空筛选", &p)
+                                                        .on_click(cx.listener(|t, _, w, cx| {
+                                                            t.clear_filters(w, cx);
+                                                        })),
+                                                )
+                                                .render(&p),
+                                            )
+                                        },
+                                    )
+                                    .when(
+                                        !self.search_loader.is_visible() && !rows.is_empty(),
+                                        |el| el.children(rows),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -523,8 +623,8 @@ impl Render for FileSearchView {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .p(px(SPACE_3))
-                            .gap(px(SPACE_3))
+                            .p(px(SPACE_5))
+                            .gap(px(SPACE_4))
                             .when(selected_entry.is_none(), |el| {
                                 el.child(
                                     EmptyState::new(
@@ -568,7 +668,7 @@ impl Render for FileSearchView {
                                                 .gap(px(SPACE_2))
                                                 .child(
                                                     div()
-                                                        .text_size(px(TEXT_MD))
+                                                        .text_size(px(TEXT_MD + 1.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text)
                                                         .child(entry.name.clone()),
@@ -577,20 +677,20 @@ impl Render for FileSearchView {
                                                     d.child(status_badge(
                                                         dim,
                                                         p.text_muted,
-                                                        p.surface,
+                                                        p.fill_tertiary,
                                                     ))
                                                 }),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(TEXT_XS))
-                                                .font_family(FONT_MONO)
+                                                .font_family(font_mono())
                                                 .text_color(p.text_muted)
                                                 .child(p_str),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(TEXT_XS))
+                                                .text_size(px(TEXT_2XS + 0.5))
                                                 .text_color(p.text_muted)
                                                 .child(format!(
                                                     "{} · 修改于 {modified}",
@@ -606,97 +706,91 @@ impl Render for FileSearchView {
                                                 .flex()
                                                 .gap(px(SPACE_2))
                                                 .mt(px(SPACE_2))
+                                                .child(apple_primary_btn("f-open", "打开", &p).on_click(
+                                                    cx.listener(move |t, _, _, cx| {
+                                                        if let Err(err) = suntools_platform::open_target(&p_open) {
+                                                            t.show_toast(ToastKind::Error, format!("打开失败：{err}"), cx);
+                                                        }
+                                                    }),
+                                                ))
                                                 .child(
-                                                    Button::new("f-open")
-                                                        .xsmall()
-                                                        .primary()
-                                                        .label("打开")
-                                                        .on_click(move |_, _, _| {
-                                                            let _ = suntools_platform::open_target(
-                                                                &p_open,
+                                                    apple_filled_btn("f-rev", "在目录中定位", &p)
+                                                        .on_click(cx.listener(move |t, _, _, cx| {
+                                                            if let Err(err) = suntools_platform::reveal_in_file_manager(&p_reveal) {
+                                                                t.show_toast(ToastKind::Error, format!("定位失败：{err}"), cx);
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    apple_ghost_btn("f-cp", "复制路径", &p).on_click(
+                                                        cx.listener(move |t, _, _, cx| {
+                                                            let _ = copy_text_to_clipboard(&p_copy);
+                                                            t.show_toast(
+                                                                ToastKind::Success,
+                                                                "已复制文件路径",
+                                                                cx,
                                                             );
                                                         }),
-                                                )
-                                                .child(
-                                                    Button::new("f-rev")
-                                                        .xsmall()
-                                                        .outline()
-                                                        .label("在目录中定位")
-                                                        .on_click(move |_, _, _| {
-                                                            let _ = suntools_platform::reveal_in_file_manager(&p_reveal);
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new("f-cp")
-                                                        .xsmall()
-                                                        .ghost()
-                                                        .icon(LucideIcon::Copy)
-                                                        .label("复制路径")
-                                                        .on_click(cx.listener(
-                                                            move |t, _, _, cx| {
-                                                                let _ =
-                                                                    copy_text_to_clipboard(&p_copy);
-                                                                t.show_toast(
-                                                                    ToastKind::Success,
-                                                                    "已复制文件路径",
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
+                                                    ),
                                                 ),
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .id("file-preview-scroll")
+                                    surface_card(&p)
+                                        .p_0()
                                         .flex_1()
                                         .min_h_0()
-                                        .overflow_y_scroll()
-                                        .rounded(px(RADIUS_ITEM))
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .bg(p.surface)
-                                        .p(px(SPACE_3))
-                                        .child(if self.preview_loader.is_visible() {
-                                            preview_skeleton().into_any_element()
-                                        } else {
-                                            match &self.preview {
-                                                PreviewContent::None => div().into_any_element(),
-                                                PreviewContent::Text(t) => div()
-                                                    .font_family(FONT_MONO)
-                                                    .text_size(px(TEXT_SM - 0.5))
-                                                    .text_color(p.text_secondary)
-                                                    .child(t.clone())
-                                                    .into_any_element(),
-                                                PreviewContent::Image { image, .. } => div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size_full()
-                                                    .child(
-                                                        img(image.clone())
-                                                            .max_w_full()
-                                                            .max_h(px(300.))
-                                                            .rounded(px(RADIUS_CHIP))
-                                                            .object_fit(ObjectFit::Contain),
-                                                    )
-                                                    .into_any_element(),
-                                                PreviewContent::Unsupported(msg) => EmptyState::new(
-                                                    EmptyStateKind::FirstUse,
-                                                    EmptyStateSize::Page,
-                                                    LucideIcon::File,
-                                                    msg.clone(),
-                                                )
-                                                .render(&p)
-                                                .into_any_element(),
-                                            }
-                                        }),
+                                        .child(
+                                            div()
+                                                .id("file-preview-scroll")
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .p(px(SPACE_4))
+                                                .child(if self.preview_loader.is_visible() {
+                                                    preview_skeleton().into_any_element()
+                                                } else {
+                                                    match &self.preview {
+                                                        PreviewContent::None => {
+                                                            div().into_any_element()
+                                                        }
+                                                        PreviewContent::Text(t) => div()
+                                                            .font_family(font_mono())
+                                                            .text_size(px(TEXT_SM))
+                                                            .text_color(p.text_secondary)
+                                                            .child(t.clone())
+                                                            .into_any_element(),
+                                                        PreviewContent::Image { image, .. } => div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size_full()
+                                                            .child(
+                                                                img(image.clone())
+                                                                    .max_w_full()
+                                                                    .max_h(px(300.))
+                                                                    .rounded(px(RADIUS_CHIP))
+                                                                    .object_fit(ObjectFit::Contain),
+                                                            )
+                                                            .into_any_element(),
+                                                        PreviewContent::Unsupported(msg) => {
+                                                            EmptyState::new(
+                                                                EmptyStateKind::FirstUse,
+                                                                EmptyStateSize::Page,
+                                                                LucideIcon::File,
+                                                                msg.clone(),
+                                                            )
+                                                            .render(&p)
+                                                            .into_any_element()
+                                                        }
+                                                    }
+                                                }),
+                                        ),
                                 )
                             }),
                     ),
             )
             .when_some(self.toast.active().cloned(), |el, t| {
-                el.child(render_toast_overlay(&t, 92.0, &p))
+                el.child(render_toast_overlay(&t, 62.0, &p))
             })
     }
 }

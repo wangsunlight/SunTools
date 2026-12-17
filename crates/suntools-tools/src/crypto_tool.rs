@@ -276,6 +276,11 @@ pub fn cipher_iv_len(kind: CipherKind) -> usize {
     }
 }
 
+/// Returns true when `raw` matches the required byte length `expected` (raw UTF-8 or Hex).
+pub fn is_valid_key_or_iv(raw: &str, expected: usize) -> bool {
+    parse_key_or_iv(raw, expected, "key").is_ok()
+}
+
 fn parse_key_or_iv(raw: &str, expected: usize, label: &str) -> Result<Vec<u8>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

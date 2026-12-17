@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use suntools_plugin::{
@@ -13,8 +13,6 @@ pub struct TimestampSnapshot {
     pub local_str: String,
     pub utc_str: String,
     pub rfc3339: String,
-    pub tokyo_str: String,
-    pub new_york_str: String,
 }
 
 pub fn from_unix_seconds(sec: i64) -> Option<TimestampSnapshot> {
@@ -92,16 +90,12 @@ pub fn parse_date_string(input: &str) -> Result<TimestampSnapshot> {
 
 fn snapshot_from_utc(utc: DateTime<Utc>) -> TimestampSnapshot {
     let local = utc.with_timezone(&Local);
-    let tokyo = utc.with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap());
-    let new_york = utc.with_timezone(&FixedOffset::west_opt(5 * 3600).unwrap());
     TimestampSnapshot {
         seconds: utc.timestamp(),
         millis: utc.timestamp_millis(),
         local_str: local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
         utc_str: utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         rfc3339: utc.to_rfc3339(),
-        tokyo_str: tokyo.format("%Y-%m-%d %H:%M:%S +09:00").to_string(),
-        new_york_str: new_york.format("%Y-%m-%d %H:%M:%S -05:00").to_string(),
     }
 }
 
@@ -171,7 +165,7 @@ impl ToolProvider for TimestampProvider {
                     feature_code: "timestamp.inline".into(),
                     kind: ItemKind::Inline,
                     title: snap.seconds.to_string(),
-                    subtitle: Some(format!("当前 Unix 秒 · {}（回车复制）", snap.local_str)),
+                    subtitle: Some(format!("当前 Unix 秒 · {}", snap.local_str)),
                     icon: Some("clock".into()),
                     icon_path: None,
                     score: 2450.0,
@@ -184,7 +178,7 @@ impl ToolProvider for TimestampProvider {
                     feature_code: "timestamp.inline".into(),
                     kind: ItemKind::Inline,
                     title: snap.millis.to_string(),
-                    subtitle: Some("当前 Unix 毫秒时间戳（回车复制）".into()),
+                    subtitle: Some("当前 Unix 毫秒时间戳".into()),
                     icon: Some("clock".into()),
                     icon_path: None,
                     score: 2440.0,
@@ -202,7 +196,7 @@ impl ToolProvider for TimestampProvider {
                     feature_code: "timestamp.inline".into(),
                     kind: ItemKind::Inline,
                     title: snap.local_str.clone(),
-                    subtitle: Some(format!("时间戳(秒) · {}（回车复制）", snap.utc_str)),
+                    subtitle: Some(format!("时间戳(秒) · {}", snap.utc_str)),
                     icon: Some("clock".into()),
                     icon_path: None,
                     score: 2500.0,
@@ -220,11 +214,32 @@ impl ToolProvider for TimestampProvider {
                 feature_code: "timestamp.inline".into(),
                 kind: ItemKind::Inline,
                 title: snap.local_str.clone(),
-                subtitle: Some(format!("时间戳(毫秒) · {}（回车复制）", snap.utc_str)),
+                subtitle: Some(format!("时间戳(毫秒) · {}", snap.utc_str)),
                 icon: Some("clock".into()),
                 icon_path: None,
                 score: 2500.0,
                 inline_result: Some(snap.local_str),
+                payload: json!({}),
+            }];
+        }
+
+        // Date string like `2026-12-18` or `2026-12-18 09:30:00` or RFC 3339.
+        if (8..=40).contains(&s.len())
+            && s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && (s.contains('-') || s.contains('/'))
+            && let Ok(snap) = parse_date_string(s)
+        {
+            return vec![SearchItem {
+                id: format!("inline:ts:date:{s}"),
+                plugin_id: "builtin.timestamp".into(),
+                feature_code: "timestamp.inline".into(),
+                kind: ItemKind::Inline,
+                title: snap.seconds.to_string(),
+                subtitle: Some(format!("Unix 秒 · {}", snap.local_str)),
+                icon: Some("clock".into()),
+                icon_path: None,
+                score: 2420.0,
+                inline_result: Some(snap.seconds.to_string()),
                 payload: json!({}),
             }];
         }

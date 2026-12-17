@@ -46,28 +46,32 @@ pub struct ColorRgba {
 }
 
 impl ColorRgba {
+    /// Apple HIG `systemRed` (`#FF3B30`).
     pub const RED: Self = Self {
-        r: 239,
-        g: 68,
-        b: 68,
+        r: 255,
+        g: 59,
+        b: 48,
         a: 255,
     };
+    /// Apple HIG `systemOrange` (`#FF9500`).
     pub const AMBER: Self = Self {
-        r: 245,
-        g: 158,
-        b: 11,
+        r: 255,
+        g: 149,
+        b: 0,
         a: 255,
     };
+    /// Apple HIG `systemGreen` (`#34C759`).
     pub const GREEN: Self = Self {
-        r: 34,
-        g: 197,
-        b: 94,
+        r: 52,
+        g: 199,
+        b: 89,
         a: 255,
     };
+    /// Apple HIG `systemBlue` (`#007AFF`).
     pub const BLUE: Self = Self {
-        r: 59,
-        g: 130,
-        b: 246,
+        r: 0,
+        g: 122,
+        b: 255,
         a: 255,
     };
     pub const WHITE: Self = Self {
@@ -465,7 +469,7 @@ fn apply_mosaic(img: &mut RgbaImage, rx: i32, ry: i32, rw: i32, rh: i32, block_s
     }
 }
 
-fn system_font() -> Option<&'static FontArc> {
+pub(crate) fn system_font() -> Option<&'static FontArc> {
     static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
     FONT.get_or_init(|| {
         let candidates: &[&str] = if cfg!(target_os = "windows") {
@@ -495,7 +499,7 @@ fn system_font() -> Option<&'static FontArc> {
     .as_ref()
 }
 
-fn draw_text(
+pub(crate) fn draw_text(
     img: &mut RgbaImage,
     font: &FontArc,
     text: &str,

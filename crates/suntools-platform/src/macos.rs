@@ -1,9 +1,18 @@
-use crate::{AppEntry, FileEntry, PermissionStatus, SystemAction};
+use crate::{AppEntry, FileEntry, PermissionStatus, SystemAction, fnv1a_hex};
 use anyhow::{Context, Result};
+use image::{ImageFormat, RgbaImage};
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSFloatingWindowLevel, NSRunningApplication,
-    NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+    NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep, NSEvent,
+    NSFloatingWindowLevel, NSRunningApplication, NSScreen, NSScreenSaverWindowLevel, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSPoint, NSSize, NSString};
+use objc2_vision::{
+    VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
+    VNRequestTextRecognitionLevel,
 };
 use raw_window_handle::RawWindowHandle;
 use std::collections::HashSet;
@@ -72,11 +81,65 @@ pub fn configure_overlay_window(handle: RawWindowHandle, screen_saver_level: boo
     );
 }
 
+pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
+    let Some(win) = ns_window_from_raw(handle) else {
+        return;
+    };
+    win.setIgnoresMouseEvents(enabled);
+}
+
 pub fn set_window_opacity(handle: RawWindowHandle, opacity: f32) {
     let Some(win) = ns_window_from_raw(handle) else {
         return;
     };
     win.setAlphaValue(opacity.clamp(0.2, 1.0) as f64);
+}
+
+pub fn position_window_on_cursor_monitor(handle: RawWindowHandle, top_ratio: f32) {
+    let Some(win) = ns_window_from_raw(handle) else {
+        return;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let mouse = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let mut target = None;
+    for screen in screens.iter() {
+        let f = screen.frame();
+        if mouse.x >= f.origin.x
+            && mouse.x <= f.origin.x + f.size.width
+            && mouse.y >= f.origin.y
+            && mouse.y <= f.origin.y + f.size.height
+        {
+            target = Some(screen.visibleFrame());
+            break;
+        }
+    }
+    let Some(vf) = target else {
+        return;
+    };
+    let wf = win.frame();
+    let x = vf.origin.x + (vf.size.width - wf.size.width) * 0.5;
+    let y = vf.origin.y + vf.size.height - wf.size.height - vf.size.height * (top_ratio as f64);
+    let clamped_x = x.clamp(
+        vf.origin.x + 16.0,
+        (vf.origin.x + vf.size.width - wf.size.width - 16.0).max(vf.origin.x + 16.0),
+    );
+    let clamped_y = y.clamp(
+        vf.origin.y + 16.0,
+        (vf.origin.y + vf.size.height - wf.size.height - 16.0).max(vf.origin.y + 16.0),
+    );
+    win.setFrameOrigin(NSPoint::new(clamped_x, clamped_y));
+}
+
+pub fn previous_foreground_app_name() -> Option<String> {
+    let pid = PREV_APP_PID.lock().ok().and_then(|g| *g);
+    let app = match pid {
+        Some(p) => NSRunningApplication::runningApplicationWithProcessIdentifier(p),
+        None => NSWorkspace::sharedWorkspace().frontmostApplication(),
+    }?;
+    app.localizedName().map(|s| s.to_string())
 }
 
 pub fn set_window_visible(handle: RawWindowHandle, visible: bool, restore_previous_focus: bool) {
@@ -100,13 +163,19 @@ pub fn set_window_visible(handle: RawWindowHandle, visible: bool, restore_previo
     }
 }
 
-pub fn scan_applications(_icons_dir: &Path) -> Vec<AppEntry> {
+pub fn scan_applications(icons_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<AppEntry> {
+    let _ = std::fs::create_dir_all(icons_dir);
     let mut roots = vec![
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
     ];
     if let Some(home) = directories::BaseDirs::new() {
         roots.push(home.home_dir().join("Applications"));
+    }
+    for dir in extra_dirs {
+        if dir.exists() {
+            roots.push(dir.clone());
+        }
     }
 
     let mut seen = HashSet::new();
@@ -116,13 +185,19 @@ pub fn scan_applications(_icons_dir: &Path) -> Vec<AppEntry> {
         if !root.exists() {
             continue;
         }
-        collect_bundles(&root, 0, &mut seen, &mut apps);
+        collect_bundles(&root, 0, icons_dir, &mut seen, &mut apps);
     }
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
-fn collect_bundles(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<AppEntry>) {
+fn collect_bundles(
+    dir: &Path,
+    depth: usize,
+    icons_dir: &Path,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<AppEntry>,
+) {
     if depth > 2 {
         return;
     }
@@ -140,17 +215,86 @@ fn collect_bundles(dir: &Path, depth: usize, seen: &mut HashSet<String>, out: &m
                 continue;
             }
             let display_name = read_bundle_display_name(&path);
+            let icon_path = extract_app_icon_png(&path, icons_dir);
             out.push(AppEntry {
                 id: format!("app:{}", path.to_string_lossy()),
                 name: stem.to_string(),
                 localized_name: display_name.filter(|d| d != stem),
                 launch_path: path,
-                icon_path: None,
+                icon_path,
+                is_virtual: false,
             });
         } else if path.is_dir() && depth < 2 {
-            collect_bundles(&path, depth + 1, seen, out);
+            collect_bundles(&path, depth + 1, icons_dir, seen, out);
         }
     }
+}
+
+fn extract_app_icon_png(app_path: &Path, icons_dir: &Path) -> Option<PathBuf> {
+    let key = fnv1a_hex(&app_path.to_string_lossy());
+    let dest = icons_dir.join(format!("{key}.png"));
+    if dest.exists() {
+        return Some(dest);
+    }
+    let path_ns = NSString::from_str(&app_path.to_string_lossy());
+    let ws = NSWorkspace::sharedWorkspace();
+    let img = ws.iconForFile(&path_ns);
+    img.setSize(NSSize::new(64.0, 64.0));
+    let tiff = img.TIFFRepresentation()?;
+    let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+    let props: Retained<NSDictionary<_, AnyObject>> = NSDictionary::new();
+    let png =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
+    let dest_ns = NSString::from_str(&dest.to_string_lossy());
+    if png.writeToFile_atomically(&dest_ns, true) {
+        Some(dest)
+    } else {
+        None
+    }
+}
+
+pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
+    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| anyhow::anyhow!("图片像素缓冲区尺寸不匹配"))?;
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, ImageFormat::Png)
+        .context("编码 OCR 图像失败")?;
+    let data = NSData::with_bytes(png_bytes.get_ref());
+    let options: Retained<NSDictionary<VNImageOption, AnyObject>> = NSDictionary::new();
+    let handler = VNImageRequestHandler::initWithData_options(
+        VNImageRequestHandler::alloc(),
+        &data,
+        &options,
+    );
+    let request = VNRecognizeTextRequest::new();
+    request.setRecognitionLevel(VNRequestTextRecognitionLevel(0)); // Accurate
+    request.setUsesLanguageCorrection(true);
+    let langs = NSArray::from_retained_slice(&[
+        NSString::from_str("zh-Hans"),
+        NSString::from_str("zh-Hant"),
+        NSString::from_str("en-US"),
+    ]);
+    request.setRecognitionLanguages(&langs);
+    let req_ref: &VNRequest = &request;
+    let requests = NSArray::from_slice(&[req_ref]);
+    handler
+        .performRequests_error(&requests)
+        .map_err(|e| anyhow::anyhow!("macOS Vision OCR 失败: {e:?}"))?;
+
+    let mut lines = Vec::new();
+    if let Some(obs_list) = request.results() {
+        for obs in obs_list.iter() {
+            let candidates = obs.topCandidates(1);
+            if let Some(best) = candidates.firstObject() {
+                let s = best.string().to_string();
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    Ok(lines.join("\n"))
 }
 
 fn read_bundle_display_name(app_path: &Path) -> Option<String> {

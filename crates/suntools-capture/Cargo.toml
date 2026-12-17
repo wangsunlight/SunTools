@@ -13,4 +13,5 @@ ab_glyph.workspace = true
 image.workspace = true
 tiny-skia.workspace = true
 xcap.workspace = true
+rqrr.workspace = true
 serde.workspace = true

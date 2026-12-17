@@ -1,4 +1,4 @@
-use crate::ui::{Palette, RADIUS_CHIP, RADIUS_PANEL, SPACE_2, SPACE_3, TEXT_SM, floating_shadow};
+use crate::ui::{Palette, SPACE_2, SPACE_3, TEXT_SM, floating_shadow};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
@@ -74,9 +74,9 @@ pub fn render_toast_overlay(toast: &Toast, top_offset: f32, p: &Palette) -> impl
     };
 
     let (grad_top, grad_bot): (Hsla, Hsla) = if p.is_dark {
-        (rgb(0x252933).into(), rgb(0x1C1F27).into())
+        (rgb(0x343438).into(), rgb(0x28282B).into())
     } else {
-        (rgb(0xFFFFFF).into(), rgb(0xF6F8FB).into())
+        (rgb(0xFFFFFF).into(), rgb(0xF5F5F7).into())
     };
 
     div()
@@ -92,10 +92,10 @@ pub fn render_toast_overlay(toast: &Toast, top_offset: f32, p: &Palette) -> impl
                 .flex()
                 .items_center()
                 .gap(px(SPACE_2))
-                .h(px(40.))
+                .h(px(38.))
                 .pl(px(SPACE_2))
-                .pr(px(SPACE_3 + 2.))
-                .rounded(px(RADIUS_PANEL))
+                .pr(px(SPACE_3 + 4.))
+                .rounded_full()
                 .border_1()
                 .border_color(p.border_strong)
                 .bg(linear_gradient(
@@ -105,15 +105,14 @@ pub fn render_toast_overlay(toast: &Toast, top_offset: f32, p: &Palette) -> impl
                 ))
                 .shadow(floating_shadow(p))
                 .child(
-                    // Concentric 24px icon tile: 12px outer - 8px padding = 4px radius
                     div()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(24.))
-                        .rounded(px(RADIUS_CHIP))
+                        .size(px(22.))
+                        .rounded_full()
                         .bg(bg_soft)
-                        .child(Icon::new(icon).size(px(14.)).text_color(fg)),
+                        .child(Icon::new(icon).size(px(13.)).text_color(fg)),
                 )
                 .child(
                     div()

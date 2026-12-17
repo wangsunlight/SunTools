@@ -10,10 +10,11 @@ struct Entry {
     last_used_at: i64,
 }
 
-/// Computes time-decayed frecency boosts and persists usage counts in SQLite.
+/// Computes time-decayed frecency boosts and persists usage counts in SQLite
+/// via a non-blocking background writer so clicks never stall the UI thread.
 pub struct FrecencyStore {
-    db: Database,
     cache: RwLock<HashMap<String, Entry>>,
+    writer_tx: std::sync::mpsc::Sender<(String, i64)>,
 }
 
 impl FrecencyStore {
@@ -39,9 +40,23 @@ impl FrecencyStore {
                 );
             }
         }
+        let (tx, rx) = std::sync::mpsc::channel::<(String, i64)>();
+        std::thread::Builder::new()
+            .name("suntools-frecency-writer".into())
+            .spawn(move || {
+                while let Ok((item_id, now_ts)) = rx.recv() {
+                    let conn = db.lock();
+                    let _ = conn.execute(
+                        "INSERT INTO frecency(item_id, count, last_used_at) VALUES (?1, 1, ?2)
+                         ON CONFLICT(item_id) DO UPDATE SET count = count + 1, last_used_at = excluded.last_used_at",
+                        rusqlite::params![item_id, now_ts],
+                    );
+                }
+            })
+            .ok();
         Ok(Self {
-            db,
             cache: RwLock::new(map),
+            writer_tx: tx,
         })
     }
 
@@ -58,12 +73,7 @@ impl FrecencyStore {
             entry.count = entry.count.saturating_add(1);
             entry.last_used_at = now_ts;
         }
-        let conn = self.db.lock();
-        let _ = conn.execute(
-            "INSERT INTO frecency(item_id, count, last_used_at) VALUES (?1, 1, ?2)
-             ON CONFLICT(item_id) DO UPDATE SET count = count + 1, last_used_at = excluded.last_used_at",
-            rusqlite::params![item_id, now_ts],
-        );
+        let _ = self.writer_tx.send((item_id.to_string(), now_ts));
     }
 
     /// Returns a bounded additive score bonus in `[0.0, 260.0]`.
@@ -83,6 +93,42 @@ impl FrecencyStore {
         let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
         let freq = ((entry.count as f64) + 1.0).ln();
         ((recency * 120.0) + (freq * 35.0)).min(260.0)
+    }
+
+    /// Returns up to `limit` item IDs ranked highest by current time-decayed frecency score.
+    pub fn top_ids(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let now_ts = Utc::now().timestamp();
+        let Ok(guard) = self.cache.read() else {
+            return Vec::new();
+        };
+        let mut scored: Vec<(&String, f64, i64)> = guard
+            .iter()
+            .filter(|(_, e)| e.count > 0)
+            .map(|(id, e)| {
+                let age_hours = ((now_ts - e.last_used_at).max(0) as f64) / 3600.0;
+                let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
+                let freq = ((e.count as f64) + 1.0).ln();
+                (
+                    id,
+                    ((recency * 120.0) + (freq * 35.0)).min(260.0),
+                    e.last_used_at,
+                )
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(id, _, _)| id.clone())
+            .collect()
     }
 }
 

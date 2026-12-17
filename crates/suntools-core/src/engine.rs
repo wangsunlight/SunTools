@@ -61,6 +61,33 @@ impl SunToolsEngine {
         self.frecency.record_use(item_id);
     }
 
+    pub fn top_frecency_ids(&self, limit: usize) -> Vec<String> {
+        self.frecency.top_ids(limit)
+    }
+
+    pub fn feature_item_by_id(&self, id: &str) -> Option<SearchItem> {
+        let features = self.indexed_features.read().unwrap();
+        for f in features.iter() {
+            let fid = format!("feat:{}:{}", f.plugin_id, f.feature_code);
+            if fid == id {
+                return Some(SearchItem {
+                    id: fid,
+                    plugin_id: f.plugin_id.clone(),
+                    feature_code: f.feature_code.clone(),
+                    kind: ItemKind::Tool,
+                    title: f.title.clone(),
+                    subtitle: Some(f.explain.clone()),
+                    icon: Some(f.icon.clone()),
+                    icon_path: None,
+                    score: 0.0,
+                    inline_result: None,
+                    payload: json!({}),
+                });
+            }
+        }
+        None
+    }
+
     pub fn register_provider<P: ToolProvider + 'static>(&self, provider: P) {
         self.register_provider_arc(Arc::new(provider));
     }
@@ -147,21 +174,6 @@ impl SunToolsEngine {
                         payload: json!({ "tab": "jwt", "input": trimmed }),
                     });
                 }
-                SmartMatchKind::HexColor => {
-                    results.push(SearchItem {
-                        id: format!("smart:color:{trimmed}"),
-                        plugin_id: "builtin.inline".into(),
-                        feature_code: "color.copy".into(),
-                        kind: ItemKind::Inline,
-                        title: format!("颜色值 {}", trimmed.to_uppercase()),
-                        subtitle: Some("智能识别 · 回车复制 HEX 色值".into()),
-                        icon: Some("palette".into()),
-                        icon_path: None,
-                        score: 2100.0,
-                        inline_result: Some(trimmed.to_uppercase()),
-                        payload: json!({ "color": trimmed }),
-                    });
-                }
                 SmartMatchKind::Url => {
                     results.push(SearchItem {
                         id: format!("smart:url:{trimmed}"),
@@ -177,8 +189,10 @@ impl SunToolsEngine {
                         payload: json!({ "open": trimmed }),
                     });
                 }
-                SmartMatchKind::TimestampSeconds(_) | SmartMatchKind::TimestampMillis(_) => {
-                    // Handled inline by TimestampProvider with precise formatted dates.
+                SmartMatchKind::HexColor
+                | SmartMatchKind::TimestampSeconds(_)
+                | SmartMatchKind::TimestampMillis(_) => {
+                    // Handled inline by ColorToolProvider / TimestampProvider with rich conversions.
                 }
             }
         }
@@ -191,10 +205,15 @@ impl SunToolsEngine {
                     return Vec::new();
                 }
                 // Skip container-only providers whose items come exclusively from `query()`.
-                if feat.plugin_id == "builtin.apps"
-                    || feat.plugin_id == "builtin.calculator"
-                    || feat.plugin_id == "builtin.system"
-                {
+                if matches!(
+                    feat.plugin_id.as_str(),
+                    "builtin.apps"
+                        | "builtin.calculator"
+                        | "builtin.system"
+                        | "builtin.generator"
+                        | "builtin.color"
+                        | "builtin.qr"
+                ) {
                     continue;
                 }
 
@@ -382,7 +401,7 @@ mod tests {
             features: vec![FeatureDef {
                 code: "json.format".into(),
                 title: "JSON 格式化".into(),
-                explain: "校验、压缩与树形浏览".into(),
+                explain: "格式化、压缩与实时校验".into(),
                 cmds: vec![CmdMatcher::Keyword {
                     value: "json".into(),
                 }],

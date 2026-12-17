@@ -37,7 +37,7 @@ pub fn evaluate_inline(raw: &str) -> Option<CalcResult> {
     {
         return Some(CalcResult {
             value: n.to_string(),
-            subtitle: format!("十六进制 {s} → 十进制（回车复制）"),
+            subtitle: format!("十六进制 {s} → 十进制"),
         });
     }
     if let Some(rest) = lower.strip_prefix("0b")
@@ -47,18 +47,20 @@ pub fn evaluate_inline(raw: &str) -> Option<CalcResult> {
     {
         return Some(CalcResult {
             value: n.to_string(),
-            subtitle: format!("二进制 {s} → 十进制（回车复制）"),
+            subtitle: format!("二进制 {s} → 十进制"),
         });
     }
 
-    // 3. Arithmetic expression (must contain at least one operator to avoid triggering on bare numbers).
+    // 3. Arithmetic expression (must contain at least one binary operator; skip bare dates/signed literals).
+    if looks_like_date(s) || looks_like_bare_signed_number(s) {
+        return None;
+    }
     let has_op = s
         .chars()
         .any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '^'));
     if !has_op {
         return None;
     }
-    // Reject dates like `2026-12-18` (two hyphens, no spaces, pure digits) if unambiguous? Keep simple: require valid parse.
     let mut parser = Parser::new(&lower);
     let val = parser.parse_expr()?;
     parser.skip_ws();
@@ -68,8 +70,36 @@ pub fn evaluate_inline(raw: &str) -> Option<CalcResult> {
     let formatted = format_number(val);
     Some(CalcResult {
         value: formatted,
-        subtitle: format!("计算结果 · {s}（回车复制）"),
+        subtitle: format!("计算结果 · {s}"),
     })
+}
+
+fn looks_like_date(s: &str) -> bool {
+    let sep = if s.contains('-') && !s.contains('/') {
+        '-'
+    } else if s.contains('/') && !s.contains('-') {
+        '/'
+    } else {
+        return false;
+    };
+    let parts: Vec<&str> = s.split(sep).collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts[0].len() == 4
+        && (1..=2).contains(&parts[1].len())
+        && (1..=2).contains(&parts[2].len())
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn looks_like_bare_signed_number(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
 }
 
 fn split_conversion(lower: &str) -> Option<(&str, &str)> {
@@ -110,7 +140,7 @@ fn eval_radix_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
     };
     Some(CalcResult {
         value,
-        subtitle: format!("进制转换 · {lhs} → {label}（回车复制）"),
+        subtitle: format!("进制转换 · {lhs} → {label}"),
     })
 }
 
@@ -139,7 +169,7 @@ fn eval_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
     if let Some(res) = convert_temp(val, from, to) {
         return Some(CalcResult {
             value: format!("{} {}", format_number(res), to.to_ascii_uppercase()),
-            subtitle: format!("温度换算 · {lhs} → {to}（回车复制）"),
+            subtitle: format!("温度换算 · {lhs} → {to}"),
         });
     }
 
@@ -149,7 +179,7 @@ fn eval_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
         return Some(CalcResult {
             value: format_number(res),
             subtitle: format!(
-                "存储换算 · {lhs} → {} {}（回车复制）",
+                "存储换算 · {lhs} → {} {}",
                 format_number(res),
                 to.to_ascii_uppercase()
             ),
@@ -161,7 +191,7 @@ fn eval_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
         let res = val * fm / tm;
         return Some(CalcResult {
             value: format_number(res),
-            subtitle: format!("长度换算 · {lhs} → {} {to}（回车复制）", format_number(res)),
+            subtitle: format!("长度换算 · {lhs} → {} {to}", format_number(res)),
         });
     }
 
@@ -170,7 +200,7 @@ fn eval_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
         let res = val * fs / ts;
         return Some(CalcResult {
             value: format_number(res),
-            subtitle: format!("时间换算 · {lhs} → {} {to}（回车复制）", format_number(res)),
+            subtitle: format!("时间换算 · {lhs} → {} {to}", format_number(res)),
         });
     }
 
@@ -461,6 +491,10 @@ mod tests {
         assert_eq!(evaluate_inline("2^16").unwrap().value, "65536");
         assert_eq!(evaluate_inline("10 / 0"), None);
         assert_eq!(evaluate_inline("-5 + 12 / 4").unwrap().value, "-2");
+        assert_eq!(evaluate_inline("2026-12-18"), None);
+        assert_eq!(evaluate_inline("2026/01/05"), None);
+        assert_eq!(evaluate_inline("-100"), None);
+        assert_eq!(evaluate_inline("+42.5"), None);
     }
 
     #[test]

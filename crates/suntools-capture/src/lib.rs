@@ -22,6 +22,9 @@ pub struct CapturedMonitor {
     pub is_primary: bool,
     /// Original RGBA pixels in physical monitor resolution (used for cropping, saving & color pick).
     pub rgba: Arc<RgbaImage>,
+    /// Visible top-level window bounds local to this monitor (in physical or monitor-native coords),
+    /// ordered front-to-back for automatic hover snapping.
+    pub snap_rects: Vec<Rect2D>,
 }
 
 impl CapturedMonitor {
@@ -80,8 +83,9 @@ impl CapturedMonitor {
     }
 }
 
-/// Captures all connected displays via `xcap`.
+/// Captures all connected displays via `xcap` along with visible window bounds for snap-selection.
 pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
+    let all_windows = collect_visible_window_rects();
     let monitors = xcap::Monitor::all().context("failed to enumerate displays")?;
     let mut out = Vec::with_capacity(monitors.len());
     for m in monitors {
@@ -96,6 +100,31 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
         let height = m.height().unwrap_or(rgba.height());
         let scale_factor = m.scale_factor().unwrap_or(1.0);
         let is_primary = m.is_primary().unwrap_or(false);
+
+        let mw = width.max(1) as f32;
+        let mh = height.max(1) as f32;
+        let mut snap_rects = Vec::new();
+        for &(wx, wy, ww, wh) in &all_windows {
+            // Convert virtual-desktop window rect to monitor-normalized [0..1] fraction coords
+            // so it stays accurate regardless of logical vs physical xcap scaling.
+            let lx = (wx - x) as f32;
+            let ly = (wy - y) as f32;
+            let rx = (lx + ww as f32).min(mw);
+            let by = (ly + wh as f32).min(mh);
+            let cx = lx.max(0.0);
+            let cy = ly.max(0.0);
+            let cw = rx - cx;
+            let ch = by - cy;
+            if cw >= 32.0 && ch >= 32.0 && !(cw > mw * 0.99 && ch > mh * 0.99) {
+                snap_rects.push(Rect2D {
+                    x: cx / mw,
+                    y: cy / mh,
+                    w: cw / mw,
+                    h: ch / mh,
+                });
+            }
+        }
+
         out.push(CapturedMonitor {
             monitor_id: id,
             name,
@@ -106,12 +135,171 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
             scale_factor,
             is_primary,
             rgba: Arc::new(rgba),
+            snap_rects,
         });
     }
     if out.is_empty() {
         anyhow::bail!("no displays available to capture");
     }
     Ok(out)
+}
+
+fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
+    let my_pid = std::process::id();
+    let Ok(windows) = xcap::Window::all() else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(i32, (i32, i32, u32, u32))> = Vec::new();
+    for w in windows {
+        if w.pid().unwrap_or(0) == my_pid {
+            continue;
+        }
+        if w.is_minimized().unwrap_or(true) {
+            continue;
+        }
+        let width = w.width().unwrap_or(0);
+        let height = w.height().unwrap_or(0);
+        if width < 32 || height < 32 {
+            continue;
+        }
+        let title = w.title().unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        let x = w.x().unwrap_or(0);
+        let y = w.y().unwrap_or(0);
+        let z = w.z().unwrap_or(i32::MAX);
+        ranked.push((z, (x, y, width, height)));
+    }
+    // Lower z values represent higher/front-most windows in xcap.
+    ranked.sort_by_key(|(z, _)| *z);
+    ranked.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Decodes the first QR code found inside an RGBA image (V03-09).
+pub fn decode_qr(img: &RgbaImage) -> Option<String> {
+    if img.width() < 16 || img.height() < 16 {
+        return None;
+    }
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let mut gray = Vec::with_capacity(w * h);
+    for px in img.as_raw().as_chunks::<4>().0 {
+        let luma = ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as u8;
+        gray.push(luma);
+    }
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| gray[y * w + x]);
+    let grids = prepared.detect_grids();
+    for grid in grids {
+        if let Ok((_meta, content)) = grid.decode() {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Renders plain text into a crisp pinned note card image (V03-06).
+pub fn render_text_card_rgba(text: &str, dark: bool) -> RgbaImage {
+    let font = annotate::system_font();
+    let font_size = 18.0_f32;
+    let line_height = 28.0_f32;
+    let pad_x = 24.0_f32;
+    let pad_y = 20.0_f32;
+    let max_chars_per_line = 58usize;
+    let max_lines = 28usize;
+
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.replace("\r\n", "\n").lines() {
+        if raw_line.is_empty() {
+            lines.push(String::new());
+            if lines.len() >= max_lines {
+                break;
+            }
+            continue;
+        }
+        let mut cur = String::new();
+        let mut col = 0usize;
+        for ch in raw_line.chars() {
+            let cw = if ch.is_ascii() { 1 } else { 2 };
+            if col + cw > max_chars_per_line && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                col = 0;
+                if lines.len() >= max_lines {
+                    break;
+                }
+            }
+            cur.push(ch);
+            col += cw;
+        }
+        if !cur.is_empty() && lines.len() < max_lines {
+            lines.push(cur);
+        }
+        if lines.len() >= max_lines {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        lines.push(" ".into());
+    }
+
+    let max_cols = lines
+        .iter()
+        .map(|l| {
+            l.chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(1)
+        .clamp(12, max_chars_per_line);
+
+    let width = ((max_cols as f32) * 10.2 + pad_x * 2.0)
+        .clamp(240.0, 680.0)
+        .ceil() as u32;
+    let height = ((lines.len() as f32) * line_height + pad_y * 2.0)
+        .clamp(80.0, 820.0)
+        .ceil() as u32;
+
+    let bg = if dark {
+        image::Rgba([28, 28, 32, 248])
+    } else {
+        image::Rgba([255, 255, 255, 250])
+    };
+    let fg = if dark {
+        ColorRgba {
+            r: 242,
+            g: 244,
+            b: 248,
+            a: 255,
+        }
+    } else {
+        ColorRgba {
+            r: 24,
+            g: 24,
+            b: 28,
+            a: 255,
+        }
+    };
+    let mut img = RgbaImage::from_pixel(width, height, bg);
+    if let Some(f) = font {
+        for (idx, line) in lines.iter().enumerate() {
+            if !line.is_empty() {
+                annotate::draw_text(
+                    &mut img,
+                    f,
+                    line,
+                    pad_x,
+                    pad_y + (idx as f32) * line_height,
+                    font_size,
+                    fg,
+                );
+            }
+        }
+    }
+    img
 }
 
 /// Converts an `RgbaImage` (R, G, B, A) into a BGRA-ordered `RgbaImage` required by GPUI `RenderImage`.
