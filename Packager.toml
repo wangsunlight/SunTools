@@ -12,7 +12,7 @@ authors = ["SunTools Contributors"]
 publisher = "SunTools Contributors"
 copyright = "Copyright (c) 2026 SunTools Contributors"
 category = "Productivity"
-icons = ["assets/icon.ico", "assets/icon.png"]
+icons = ["assets/icon.icns", "assets/icon.ico", "assets/icon.png"]
 formats = ["nsis", "app", "dmg"]
 beforePackagingCommand = "cargo build --locked --release -p suntools-app"
 
