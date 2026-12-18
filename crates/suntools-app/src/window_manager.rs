@@ -1,8 +1,10 @@
 use crate::launcher::LauncherView;
+#[cfg(not(target_os = "windows"))]
+use crate::state::apply_overlay_native_style;
 use crate::state::{
     ActiveTool, AppEvent, AppState, apply_launcher_native_style, apply_native_chrome,
-    apply_overlay_native_style, raw_window_handle_of, read_clipboard_text_bounded,
-    read_image_from_clipboard, run_native_deferred,
+    raw_window_handle_of, read_clipboard_text_bounded, read_image_from_clipboard,
+    run_native_deferred,
 };
 use crate::views::{self, PinView, ScreenshotOverlayView, SettingsView};
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -229,7 +231,20 @@ pub fn hide_launcher(restore_prev_focus: bool, cx: &mut App) {
 
 /// Opens a built-in tool inside its own standard resizable window.
 pub fn open_detached_tool(tool: ActiveTool, cx: &mut App) {
-    let title = format!("SunTools — {}", tool.title());
+    open_detached_with(
+        tool.title(),
+        Box::new(move |window, cx| views::build_tool_view(&tool, false, window, cx)),
+        cx,
+    )
+    .detach_and_log_err(cx);
+}
+
+pub fn open_detached_with(
+    title: &str,
+    build: views::ToolBuilder,
+    cx: &mut App,
+) -> Task<anyhow::Result<()>> {
+    let title = format!("SunTools — {title}");
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1020.), px(680.)), cx)),
         titlebar: Some(TitlebarOptions {
@@ -250,14 +265,13 @@ pub fn open_detached_tool(tool: ActiveTool, cx: &mut App) {
     let is_dark = cx.theme().is_dark();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         apply_native_chrome(window, is_dark, true);
-        cx.new(|cx| views::DetachedToolShell::new(tool, window, cx))
+        cx.new(|cx| views::DetachedToolShell::new(build, window, cx))
     });
     cx.spawn(async move |_| {
-        if let Ok((handle, _)) = task.await {
-            state.windows.lock().unwrap().detached.push(handle);
-        }
+        let (handle, _) = task.await?;
+        state.windows.lock().unwrap().detached.push(handle);
+        Ok(())
     })
-    .detach();
 }
 
 /// Opens (or focuses) the Settings window.
@@ -315,26 +329,46 @@ pub fn close_all_screenshots(cx: &mut App) {
     }
 }
 
+/// Keep the current crop and annotations alive while the native dialog runs.
+/// Show the active monitor last so keyboard focus returns to the selection.
+pub fn show_screenshot_overlays(current: &Window, visible: bool, cx: &mut App) {
+    let handles = cx
+        .global::<AppState>()
+        .windows
+        .lock()
+        .unwrap()
+        .screenshots
+        .clone();
+    let toggle = move |raw| suntools_platform::set_window_visible(raw, visible, false);
+    for handle in handles {
+        if handle != current.window_handle() {
+            let _ = cx.update_window(handle, |_, window, cx| {
+                run_native_deferred(window, cx, toggle)
+            });
+        }
+    }
+    run_native_deferred(current, cx, toggle);
+}
+
 /// Closes all screenshot overlays safely from INSIDE `ScreenshotOverlayView`.
 pub fn close_screenshots_from(current: &mut Window, cx: &mut App) {
     let current_handle = current.window_handle();
-    let others: Vec<AnyWindowHandle> = {
+    let mut all: Vec<AnyWindowHandle> = {
         let mut reg = cx.global::<AppState>().windows.lock().unwrap();
         std::mem::take(&mut reg.screenshots)
-            .into_iter()
-            .filter(|h| *h != current_handle)
-            .collect()
     };
-    current.remove_window();
-    if !others.is_empty() {
-        cx.defer(move |cx| {
-            for h in others {
-                let _ = cx.update_window(h, |_, window, _| {
-                    window.remove_window();
-                });
-            }
-        });
+    if !all.contains(&current_handle) {
+        all.push(current_handle);
     }
+    // Defer removal until after the current input event dispatch completes so GPUI does not log
+    // "dispatching input for window ...: window not found".
+    cx.defer(move |cx| {
+        for h in all {
+            let _ = cx.update_window(h, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    });
 }
 
 /// Hides the launcher, captures all monitors after a brief compositor settle delay,
@@ -383,6 +417,15 @@ pub fn start_screenshot_session(cx: &mut App) {
         cx.update(|cx| {
             let displays = cx.displays();
             let primary_display = cx.primary_display();
+            let cursor_pos = suntools_platform::cursor_screen_position();
+            let cursor_monitor_idx = cursor_pos.and_then(|(mx, my)| {
+                monitors.iter().position(|m| {
+                    mx >= m.x
+                        && mx < m.x + m.physical_width() as i32
+                        && my >= m.y
+                        && my < m.y + m.physical_height() as i32
+                })
+            });
             for (idx, monitor) in monitors.into_iter().enumerate() {
                 let sf = monitor.scale_factor.max(1.0);
                 let matched_display = if monitor.is_primary {
@@ -409,20 +452,34 @@ pub fn start_screenshot_session(cx: &mut App) {
                 let (bounds, display_id) = if let Some(d) = matched_display {
                     (d.bounds(), Some(d.id()))
                 } else {
-                    (
-                        Bounds {
-                            origin: point(px(monitor.x as f32 / sf), px(monitor.y as f32 / sf)),
-                            size: size(
-                                px(monitor.logical_width as f32 / sf),
-                                px(monitor.logical_height as f32 / sf),
-                            ),
-                        },
-                        None,
-                    )
+                    #[cfg(target_os = "windows")]
+                    let fallback = Bounds {
+                        origin: point(px(monitor.x as f32 / sf), px(monitor.y as f32 / sf)),
+                        size: size(
+                            px(monitor.physical_width() as f32 / sf),
+                            px(monitor.physical_height() as f32 / sf),
+                        ),
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let fallback = Bounds {
+                        origin: point(px(monitor.x as f32), px(monitor.y as f32)),
+                        size: size(
+                            px(monitor.logical_width as f32),
+                            px(monitor.logical_height as f32),
+                        ),
+                    };
+                    (fallback, None)
                 };
 
                 let origin_xy = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                let is_primary = monitor.is_primary || idx == 0;
+                let should_focus = match cursor_monitor_idx {
+                    Some(ci) => idx == ci,
+                    None => monitor.is_primary || idx == 0,
+                };
+                let phys_x = monitor.x;
+                let phys_y = monitor.y;
+                let phys_w = monitor.physical_width() as i32;
+                let phys_h = monitor.physical_height() as i32;
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     display_id,
@@ -430,7 +487,7 @@ pub fn start_screenshot_session(cx: &mut App) {
                     window_decorations: Some(WindowDecorations::Client),
                     window_background: WindowBackgroundAppearance::Opaque,
                     kind: WindowKind::PopUp,
-                    focus: is_primary,
+                    focus: should_focus,
                     show: true,
                     is_movable: false,
                     is_resizable: false,
@@ -439,10 +496,25 @@ pub fn start_screenshot_session(cx: &mut App) {
 
                 let st = state.clone();
                 let task = gpui_kit::open_window(options, cx, move |window, cx| {
-                    apply_overlay_native_style(window, true);
-                    if is_primary {
-                        window.activate_window();
-                        cx.activate(true);
+                    #[cfg(target_os = "windows")]
+                    run_native_deferred(window, cx, move |raw| {
+                        suntools_platform::set_overlay_physical_bounds(
+                            raw,
+                            phys_x,
+                            phys_y,
+                            phys_w,
+                            phys_h,
+                            should_focus,
+                        );
+                    });
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = (phys_x, phys_y, phys_w, phys_h);
+                        apply_overlay_native_style(window, true);
+                        if should_focus {
+                            window.activate_window();
+                            cx.activate(true);
+                        }
                     }
                     cx.new(|cx| {
                         ScreenshotOverlayView::new(monitor, display_id, origin_xy, window, cx)
@@ -462,20 +534,25 @@ pub fn start_screenshot_session(cx: &mut App) {
 
 /// Opens a borderless always-on-top pinned window centered on the active display.
 pub fn open_pin_window(image: RgbaImage, logical_w: f32, logical_h: f32, cx: &mut App) {
-    open_pin_window_at(image, logical_w, logical_h, None, None, cx);
+    open_pin_window_at(image, logical_w, logical_h, None, None, None, cx);
 }
 
-/// Opens a borderless always-on-top pinned window at an optional exact logical origin (V03-06).
+/// Opens a borderless always-on-top pinned window at an optional exact logical origin (V03-06),
+/// plus optional exact physical virtual-screen bounds on Windows to avoid DPI/frame shift.
 pub fn open_pin_window_at(
     image: RgbaImage,
     logical_w: f32,
     logical_h: f32,
     origin: Option<(f32, f32)>,
+    physical_rect: Option<(i32, i32, i32, i32)>,
     display_id: Option<DisplayId>,
     cx: &mut App,
 ) {
-    let w = logical_w.clamp(80.0, 1400.0);
-    let h = logical_h.clamp(60.0, 900.0);
+    let (w, h) = if origin.is_some() {
+        (logical_w.clamp(40.0, 4096.0), logical_h.clamp(40.0, 4096.0))
+    } else {
+        (logical_w.clamp(80.0, 1400.0), logical_h.clamp(60.0, 900.0))
+    };
     let window_bounds = match origin {
         Some((ox, oy)) => WindowBounds::Windowed(Bounds {
             origin: point(px(ox), px(oy)),
@@ -500,11 +577,26 @@ pub fn open_pin_window_at(
 
     let state = cx.global::<AppState>().clone();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
-        apply_overlay_native_style(window, false);
-        if origin.is_none() {
-            run_native_deferred(window, cx, |raw| {
-                suntools_platform::position_window_on_cursor_monitor(raw, 0.2);
-            });
+        #[cfg(target_os = "windows")]
+        run_native_deferred(window, cx, move |raw| {
+            if let Some((px_x, px_y, px_w, px_h)) = physical_rect {
+                suntools_platform::set_overlay_physical_bounds(raw, px_x, px_y, px_w, px_h, true);
+            } else {
+                suntools_platform::configure_overlay_window(raw, false);
+                if origin.is_none() {
+                    suntools_platform::position_window_on_cursor_monitor(raw, 0.2);
+                }
+            }
+        });
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = physical_rect;
+            apply_overlay_native_style(window, false);
+            if origin.is_none() {
+                run_native_deferred(window, cx, |raw| {
+                    suntools_platform::position_window_on_cursor_monitor(raw, 0.2);
+                });
+            }
         }
         cx.new(|cx| PinView::new(image, w, h, window, cx))
     });

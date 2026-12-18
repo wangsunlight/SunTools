@@ -1,3 +1,6 @@
+mod selection;
+
+mod export;
 use crate::state::{copy_image_to_clipboard, copy_text_to_clipboard, rgba_to_render_image};
 use crate::ui::{
     OVERLAY_EDGE_PAD, Palette, RADIUS_CHIP, RADIUS_ITEM, RADIUS_PANEL, SPACE_1, SPACE_2, TEXT_SM,
@@ -86,10 +89,11 @@ pub struct ScreenshotOverlayView {
     drag: DragState,
     pending_text: Option<PendingText>,
     scan_popup: Option<ScanPopup>,
-    ocr_busy: bool,
+    scan_task: Option<Task<()>>,
     toast: Option<String>,
     loupe_flip_x: bool,
     loupe_flip_y: bool,
+    closing: bool,
 }
 
 impl ScreenshotOverlayView {
@@ -103,10 +107,25 @@ impl ScreenshotOverlayView {
         let render_image = rgba_to_render_image(&monitor.rgba);
         let focus_handle = cx.focus_handle();
         let vb = window.viewport_size();
-        let view_size = (
-            f32::from(vb.width).max(monitor.logical_width as f32),
-            f32::from(vb.height).max(monitor.logical_height as f32),
+        let sf = monitor.scale_factor.max(1.0);
+        #[cfg(target_os = "windows")]
+        let fallback_size = (
+            monitor.physical_width().max(1) as f32 / sf,
+            monitor.physical_height().max(1) as f32 / sf,
         );
+        #[cfg(not(target_os = "windows"))]
+        let fallback_size = {
+            let _ = sf;
+            (
+                monitor.logical_width.max(1) as f32,
+                monitor.logical_height.max(1) as f32,
+            )
+        };
+        let view_size = if f32::from(vb.width) > 1.0 && f32::from(vb.height) > 1.0 {
+            (f32::from(vb.width), f32::from(vb.height))
+        } else {
+            fallback_size
+        };
         window.focus(&focus_handle, cx);
 
         Self {
@@ -129,31 +148,21 @@ impl ScreenshotOverlayView {
             drag: DragState::None,
             pending_text: None,
             scan_popup: None,
-            ocr_busy: false,
+            scan_task: None,
             toast: None,
             loupe_flip_x: false,
             loupe_flip_y: false,
+            closing: false,
         }
     }
 
-    fn find_snap_rect(&self, p: Point2D) -> Option<Rect2D> {
-        let (vw, vh) = self.view_size;
-        if vw <= 1.0 || vh <= 1.0 {
-            return None;
+    fn sync_view_size(&mut self, window: &Window) {
+        let vb = window.viewport_size();
+        let w = f32::from(vb.width);
+        let h = f32::from(vb.height);
+        if w > 1.0 && h > 1.0 {
+            self.view_size = (w, h);
         }
-        let nx = p.x / vw;
-        let ny = p.y / vh;
-        for r in &self.monitor.snap_rects {
-            if nx >= r.x && nx <= r.x + r.w && ny >= r.y && ny <= r.y + r.h {
-                return Some(Rect2D {
-                    x: r.x * vw,
-                    y: r.y * vh,
-                    w: r.w * vw,
-                    h: r.h * vh,
-                });
-            }
-        }
-        None
     }
 
     fn scales(&self) -> (f32, f32) {
@@ -169,333 +178,6 @@ impl ScreenshotOverlayView {
             self.monitor.scale_factor
         };
         (sx, sy)
-    }
-
-    fn hit_test_handle(&self, p: Point2D) -> Option<ResizeHandle> {
-        let r = self.selection?.normalized();
-        let pad = 8.0;
-        let near = |a: f32, b: f32| (a - b).abs() <= pad;
-        let mx = r.x + r.w * 0.5;
-        let my = r.y + r.h * 0.5;
-        let rx = r.x + r.w;
-        let by = r.y + r.h;
-
-        if near(p.x, r.x) && near(p.y, r.y) {
-            return Some(ResizeHandle::Nw);
-        }
-        if near(p.x, mx) && near(p.y, r.y) {
-            return Some(ResizeHandle::N);
-        }
-        if near(p.x, rx) && near(p.y, r.y) {
-            return Some(ResizeHandle::Ne);
-        }
-        if near(p.x, rx) && near(p.y, my) {
-            return Some(ResizeHandle::E);
-        }
-        if near(p.x, rx) && near(p.y, by) {
-            return Some(ResizeHandle::Se);
-        }
-        if near(p.x, mx) && near(p.y, by) {
-            return Some(ResizeHandle::S);
-        }
-        if near(p.x, r.x) && near(p.y, by) {
-            return Some(ResizeHandle::Sw);
-        }
-        if near(p.x, r.x) && near(p.y, my) {
-            return Some(ResizeHandle::W);
-        }
-        if p.x >= r.x && p.x <= rx && p.y >= r.y && p.y <= by {
-            return Some(ResizeHandle::Move);
-        }
-        None
-    }
-
-    fn on_pointer_down(
-        &mut self,
-        p: Point2D,
-        click_count: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.commit_pending_text(window, cx);
-        self.cursor = p;
-
-        if self.tool == DrawTool::Select {
-            if click_count >= 2 && self.selection.is_some() {
-                self.finish_copy(window, cx);
-                return;
-            }
-            if let (Some(sel), Some(handle)) = (self.selection, self.hit_test_handle(p)) {
-                self.drag = DragState::AdjustSelection {
-                    handle,
-                    start: p,
-                    origin: sel.normalized(),
-                };
-            } else {
-                self.selection = Some(Rect2D {
-                    x: p.x,
-                    y: p.y,
-                    w: 0.0,
-                    h: 0.0,
-                });
-                self.drag = DragState::NewSelection { start: p };
-            }
-            cx.notify();
-            return;
-        }
-
-        match self.tool {
-            DrawTool::Badge => {
-                let number = self.stack.next_badge_number();
-                self.stack.push(Annotation {
-                    kind: AnnotationKind::Badge {
-                        pos: p,
-                        number,
-                        radius: 12.0,
-                    },
-                    color: self.color,
-                    stroke_width: self.stroke_width,
-                });
-                cx.notify();
-            }
-            DrawTool::Text => {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入文字…"));
-                let sub =
-                    cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-                        if matches!(ev, InputEvent::PressEnter { .. }) {
-                            this.commit_pending_text(window, cx);
-                        }
-                    });
-                input.update(cx, |s, cx| s.focus(window, cx));
-                self.pending_text = Some(PendingText {
-                    pos: p,
-                    input,
-                    _sub: sub,
-                });
-                cx.notify();
-            }
-            DrawTool::Rect => {
-                self.drag = DragState::Drawing {
-                    start: p,
-                    current: Annotation {
-                        kind: AnnotationKind::Rect {
-                            rect: Rect2D {
-                                x: p.x,
-                                y: p.y,
-                                w: 0.0,
-                                h: 0.0,
-                            },
-                        },
-                        color: self.color,
-                        stroke_width: self.stroke_width,
-                    },
-                };
-            }
-            DrawTool::Ellipse => {
-                self.drag = DragState::Drawing {
-                    start: p,
-                    current: Annotation {
-                        kind: AnnotationKind::Ellipse {
-                            rect: Rect2D {
-                                x: p.x,
-                                y: p.y,
-                                w: 0.0,
-                                h: 0.0,
-                            },
-                        },
-                        color: self.color,
-                        stroke_width: self.stroke_width,
-                    },
-                };
-            }
-            DrawTool::Arrow => {
-                self.drag = DragState::Drawing {
-                    start: p,
-                    current: Annotation {
-                        kind: AnnotationKind::Arrow { start: p, end: p },
-                        color: self.color,
-                        stroke_width: self.stroke_width,
-                    },
-                };
-            }
-            DrawTool::Brush => {
-                self.drag = DragState::Drawing {
-                    start: p,
-                    current: Annotation {
-                        kind: AnnotationKind::Brush { points: vec![p] },
-                        color: self.color,
-                        stroke_width: self.stroke_width,
-                    },
-                };
-            }
-            DrawTool::Mosaic => {
-                self.drag = DragState::Drawing {
-                    start: p,
-                    current: Annotation {
-                        kind: AnnotationKind::Mosaic {
-                            rect: Rect2D {
-                                x: p.x,
-                                y: p.y,
-                                w: 0.0,
-                                h: 0.0,
-                            },
-                            block_size: 10,
-                        },
-                        color: self.color,
-                        stroke_width: self.stroke_width,
-                    },
-                };
-            }
-            DrawTool::Select => {}
-        }
-    }
-
-    fn on_pointer_move(&mut self, p: Point2D, cx: &mut Context<Self>) {
-        self.cursor = p;
-        let (vw, vh) = self.view_size;
-        let px_c = p.x.clamp(0.0, vw);
-        let py_c = p.y.clamp(0.0, vh);
-        let clamped = Point2D { x: px_c, y: py_c };
-
-        match &mut self.drag {
-            DragState::None => {
-                if self.selection.is_none() {
-                    self.hover_snap = self.find_snap_rect(clamped);
-                } else {
-                    self.hover_snap = None;
-                }
-            }
-            DragState::NewSelection { start } => {
-                self.selection = Some(
-                    Rect2D {
-                        x: start.x,
-                        y: start.y,
-                        w: clamped.x - start.x,
-                        h: clamped.y - start.y,
-                    }
-                    .normalized(),
-                );
-            }
-            DragState::AdjustSelection {
-                handle,
-                start,
-                origin,
-            } => {
-                let dx = clamped.x - start.x;
-                let dy = clamped.y - start.y;
-                let mut r = *origin;
-                match handle {
-                    ResizeHandle::Move => {
-                        r.x = (origin.x + dx).clamp(0.0, (vw - origin.w).max(0.0));
-                        r.y = (origin.y + dy).clamp(0.0, (vh - origin.h).max(0.0));
-                    }
-                    ResizeHandle::Nw => {
-                        r.x = origin.x + dx;
-                        r.y = origin.y + dy;
-                        r.w = origin.w - dx;
-                        r.h = origin.h - dy;
-                    }
-                    ResizeHandle::N => {
-                        r.y = origin.y + dy;
-                        r.h = origin.h - dy;
-                    }
-                    ResizeHandle::Ne => {
-                        r.y = origin.y + dy;
-                        r.w = origin.w + dx;
-                        r.h = origin.h - dy;
-                    }
-                    ResizeHandle::E => {
-                        r.w = origin.w + dx;
-                    }
-                    ResizeHandle::Se => {
-                        r.w = origin.w + dx;
-                        r.h = origin.h + dy;
-                    }
-                    ResizeHandle::S => {
-                        r.h = origin.h + dy;
-                    }
-                    ResizeHandle::Sw => {
-                        r.x = origin.x + dx;
-                        r.w = origin.w - dx;
-                        r.h = origin.h + dy;
-                    }
-                    ResizeHandle::W => {
-                        r.x = origin.x + dx;
-                        r.w = origin.w - dx;
-                    }
-                }
-                self.selection = Some(r.normalized());
-            }
-            DragState::Drawing { start, current } => match &mut current.kind {
-                AnnotationKind::Rect { rect } | AnnotationKind::Ellipse { rect } => {
-                    *rect = Rect2D {
-                        x: start.x,
-                        y: start.y,
-                        w: clamped.x - start.x,
-                        h: clamped.y - start.y,
-                    }
-                    .normalized();
-                }
-                AnnotationKind::Mosaic { rect, .. } => {
-                    *rect = Rect2D {
-                        x: start.x,
-                        y: start.y,
-                        w: clamped.x - start.x,
-                        h: clamped.y - start.y,
-                    }
-                    .normalized();
-                }
-                AnnotationKind::Arrow { end, .. } => {
-                    *end = clamped;
-                }
-                AnnotationKind::Brush { points }
-                    if points.last().is_none_or(|last| {
-                        (last.x - clamped.x).hypot(last.y - clamped.y) >= 2.0
-                    }) =>
-                {
-                    points.push(clamped);
-                }
-                _ => {}
-            },
-        }
-        cx.notify();
-    }
-
-    fn on_pointer_up(&mut self, cx: &mut Context<Self>) {
-        let prev = std::mem::replace(&mut self.drag, DragState::None);
-        match prev {
-            DragState::NewSelection { start } => {
-                if let Some(sel) = self.selection
-                    && (sel.w < 4.0 || sel.h < 4.0)
-                {
-                    // Single click snaps to the hovered window if available, else selects full monitor (V03-05).
-                    self.selection = self.find_snap_rect(start).or(Some(Rect2D {
-                        x: 0.0,
-                        y: 0.0,
-                        w: self.view_size.0,
-                        h: self.view_size.1,
-                    }));
-                }
-                self.hover_snap = None;
-            }
-            DragState::Drawing { current, .. } => {
-                let keep = match &current.kind {
-                    AnnotationKind::Rect { rect }
-                    | AnnotationKind::Ellipse { rect }
-                    | AnnotationKind::Mosaic { rect, .. } => rect.w >= 3.0 && rect.h >= 3.0,
-                    AnnotationKind::Arrow { start, end } => {
-                        (start.x - end.x).hypot(start.y - end.y) >= 5.0
-                    }
-                    AnnotationKind::Brush { points } => points.len() >= 2,
-                    _ => true,
-                };
-                if keep {
-                    self.stack.push(current);
-                }
-            }
-            _ => {}
-        }
-        cx.notify();
     }
 
     fn commit_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -515,144 +197,6 @@ impl ScreenshotOverlayView {
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
-    }
-
-    fn render_final_crop(&self) -> Option<(image::RgbaImage, Rect2D)> {
-        let sel = self.selection.unwrap_or(Rect2D {
-            x: 0.0,
-            y: 0.0,
-            w: self.view_size.0,
-            h: self.view_size.1,
-        });
-        let (sx, sy) = self.scales();
-        let img =
-            render_annotated_crop(&self.monitor.rgba, sel, sx, sy, self.stack.items()).ok()?;
-        Some((img, sel.normalized()))
-    }
-
-    fn finish_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_pending_text(window, cx);
-        if let Some((img, _)) = self.render_final_crop()
-            && let Err(err) = copy_image_to_clipboard(&img)
-        {
-            tracing::error!("copy screenshot failed: {err:#}");
-        }
-        window_manager::close_screenshots_from(window, cx);
-    }
-
-    fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_pending_text(window, cx);
-        let rendered = self.render_final_crop();
-        let origin_base = self.display_origin;
-        let display_id = self.display_id;
-        window_manager::close_screenshots_from(window, cx);
-        if let Some((img, sel)) = rendered {
-            let exact_origin = Some((origin_base.0 + sel.x, origin_base.1 + sel.y));
-            cx.defer(move |cx| {
-                window_manager::open_pin_window_at(img, sel.w, sel.h, exact_origin, display_id, cx);
-            });
-        }
-    }
-
-    fn run_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.ocr_busy {
-            return;
-        }
-        let Some((img, _)) = self.render_final_crop() else {
-            return;
-        };
-        self.ocr_busy = true;
-        self.toast = Some("正在离线识别文字…".into());
-        cx.notify();
-        let w = img.width();
-        let h = img.height();
-        let raw = img.into_raw();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { suntools_platform::recognize_text(&raw, w, h) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.ocr_busy = false;
-                match res {
-                    Ok(text) if !text.trim().is_empty() => {
-                        let _ = copy_text_to_clipboard(&text);
-                        this.scan_popup = Some(ScanPopup {
-                            title: "OCR 识别结果（已自动复制）",
-                            is_url: text.trim().starts_with("http://")
-                                || text.trim().starts_with("https://"),
-                            content: text,
-                        });
-                        this.toast = None;
-                    }
-                    Ok(_) => {
-                        this.toast = Some("未在选区中识别到文字".into());
-                    }
-                    Err(err) => {
-                        this.toast = Some(format!("OCR 失败：{err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn run_qr_scan(&mut self, cx: &mut Context<Self>) {
-        let Some((img, _)) = self.render_final_crop() else {
-            return;
-        };
-        if let Some(content) = suntools_capture::decode_qr(&img) {
-            let _ = copy_text_to_clipboard(&content);
-            let is_url = (content.starts_with("http://") || content.starts_with("https://"))
-                && !content.contains(char::is_whitespace);
-            self.scan_popup = Some(ScanPopup {
-                title: "二维码识别结果（已自动复制）",
-                content,
-                is_url,
-            });
-            self.toast = None;
-        } else {
-            self.toast = Some("未在选区中检测到二维码".into());
-        }
-        cx.notify();
-    }
-
-    fn nudge_selection(&mut self, dx: f32, dy: f32) {
-        let (vw, vh) = self.view_size;
-        if let Some(ref mut r) = self.selection {
-            let mut n = r.normalized();
-            n.x = (n.x + dx).clamp(0.0, (vw - n.w).max(0.0));
-            n.y = (n.y + dy).clamp(0.0, (vh - n.h).max(0.0));
-            *r = n;
-        }
-    }
-
-    fn finish_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_pending_text(window, cx);
-        let rendered = self.render_final_crop();
-        window_manager::close_screenshots_from(window, cx);
-        let Some((img, _)) = rendered else {
-            return;
-        };
-        let default_name = format!(
-            "SunTools_{}.png",
-            chrono::Local::now().format("%Y%m%d_%H%M%S")
-        );
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            let path = rfd::FileDialog::new()
-                .set_file_name(&default_name)
-                .add_filter("PNG Image", &["png"])
-                .add_filter("JPEG Image", &["jpg", "jpeg"])
-                .add_filter("WebP Image", &["webp"])
-                .save_file();
-            if let Some(p) = path
-                && let Err(err) = save_rgba(&img, &p)
-            {
-                tracing::error!("save screenshot failed: {err:#}");
-            }
-        });
     }
 
     fn tool_btn(id: &'static str, icon: LucideIcon, tip: &'static str, active: bool) -> Button {
@@ -770,8 +314,7 @@ fn paint_annotation(ann: &Annotation, window: &mut Window) {
 
 impl Render for ScreenshotOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let vb = window.viewport_size();
-        self.view_size = (f32::from(vb.width).max(1.0), f32::from(vb.height).max(1.0));
+        self.sync_view_size(window);
         let (vw, vh) = self.view_size;
         let selection = self.selection.map(Rect2D::normalized);
         let (sx, sy) = self.scales();
@@ -880,6 +423,13 @@ impl Render for ScreenshotOverlayView {
             .cursor_crosshair()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
+                if this.scan_popup.is_some() && key!="escape" {
+                    if key=="enter" || (ev.keystroke.modifiers.secondary(cx) && key.eq_ignore_ascii_case("c")){
+                        this.copy_scan_result(window,cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if key == "escape" {
                     if this.scan_popup.is_some() {
                         this.scan_popup = None;
@@ -888,7 +438,8 @@ impl Render for ScreenshotOverlayView {
                         this.pending_text = None;
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
-                    } else {
+                    } else if !this.closing {
+                        this.closing = true;
                         window_manager::close_screenshots_from(window, cx);
                     }
                     cx.stop_propagation();
@@ -907,8 +458,9 @@ impl Render for ScreenshotOverlayView {
                     if ev.keystroke.modifiers.secondary(cx) && this.selection.is_some() {
                         this.finish_copy(window, cx);
                     } else {
-                        let _ = copy_text_to_clipboard(&hex_for_key);
-                        this.toast = Some(format!("已复制色值 {hex_for_key}"));
+                        this.toast = Some(if copy_text_to_clipboard(&hex_for_key).is_ok(){
+                            format!("已复制色值 {hex_for_key}")
+                        } else { "色值复制失败，请按 C 重试".into() });
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -985,6 +537,7 @@ impl Render for ScreenshotOverlayView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.sync_view_size(window);
                     this.on_pointer_down(
                         Point2D {
                             x: f32::from(ev.position.x),
@@ -998,11 +551,15 @@ impl Render for ScreenshotOverlayView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|_, _, window, cx| {
-                    window_manager::close_screenshots_from(window, cx);
+                cx.listener(|this, _, window, cx| {
+                    if !this.closing {
+                        this.closing = true;
+                        window_manager::close_screenshots_from(window, cx);
+                    }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                this.sync_view_size(window);
                 this.on_pointer_move(
                     Point2D {
                         x: f32::from(ev.position.x),
@@ -1013,7 +570,8 @@ impl Render for ScreenshotOverlayView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    this.sync_view_size(window);
                     this.on_pointer_up(cx);
                 }),
             )
@@ -1324,18 +882,22 @@ impl Render for ScreenshotOverlayView {
                         .child(Button::new("t-undo").xsmall().ghost().icon(LucideIcon::Undo2).tooltip("撤销").on_click(cx.listener(|t, _, _, cx| { t.stack.undo(); cx.notify(); })))
                         .child(Button::new("t-redo").xsmall().ghost().icon(LucideIcon::Redo2).tooltip("重做").on_click(cx.listener(|t, _, _, cx| { t.stack.redo(); cx.notify(); })))
                         .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(dark_p.border))
-                        .child(Button::new("t-ocr").xsmall().ghost().icon(LucideIcon::ScanText).tooltip("离线 OCR 识别文字").on_click(cx.listener(|t, _, _, cx| t.run_ocr(cx))))
-                        .child(Button::new("t-qr").xsmall().ghost().icon(LucideIcon::ScanQrCode).tooltip("识别二维码").on_click(cx.listener(|t, _, _, cx| t.run_qr_scan(cx))))
+                        .child(Button::new("t-ocr").xsmall().ghost().icon(LucideIcon::ScanText).tooltip("离线 OCR 识别文字").on_click(cx.listener(|t, _, w, cx| t.run_scan(false,w, cx))))
+                        .child(Button::new("t-qr").xsmall().ghost().icon(LucideIcon::ScanQrCode).tooltip("识别二维码").on_click(cx.listener(|t, _, w, cx| t.run_scan(true,w, cx))))
                         .child(div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(dark_p.border))
                         .child(Button::new("t-pin").xsmall().ghost().icon(LucideIcon::Pin).tooltip("原地贴图 (Ctrl+T / P)").on_click(cx.listener(|t, _, w, cx| t.finish_pin(w, cx))))
                         .child(Button::new("t-save").xsmall().ghost().icon(LucideIcon::Download).tooltip("保存图片 (Ctrl+S)").on_click(cx.listener(|t, _, w, cx| t.finish_save(w, cx))))
                         .child(Button::new("t-ok").xsmall().primary().icon(LucideIcon::Check).tooltip("复制 (Enter)").on_click(cx.listener(|t, _, w, cx| t.finish_copy(w, cx))))
-                        .child(Button::new("t-no").xsmall().ghost().icon(LucideIcon::X).tooltip("取消 (Esc)").on_click(|_, w, cx| window_manager::close_screenshots_from(w, cx))),
+                        .child(Button::new("t-no").xsmall().ghost().icon(LucideIcon::X).tooltip("取消 (Esc)").on_click(cx.listener(|t, _, w, cx| {
+                            if !t.closing {
+                                t.closing = true;
+                                window_manager::close_screenshots_from(w, cx);
+                            }
+                        }))),
                 )
             })
             // OCR / QR scan result floating card (V03-07, V03-09)
             .when_some(self.scan_popup.as_ref(), |el, pop| {
-                let cp_txt = pop.content.clone();
                 let open_url = pop.is_url.then(|| pop.content.trim().to_string());
                 el.child(
                     div()
@@ -1402,10 +964,9 @@ impl Render for ScreenshotOverlayView {
                                             .xsmall()
                                             .ghost()
                                             .label("打开链接")
-                                            .on_click(move |_, w, cx| {
-                                                let _ = suntools_platform::open_target(&url);
-                                                window_manager::close_screenshots_from(w, cx);
-                                            }),
+                                            .on_click(cx.listener(move |t,_,w,cx| {
+                                                t.complete_export(suntools_platform::open_target(&url),"打开链接",w,cx);
+                                            })),
                                     )
                                 })
                                 .child(
@@ -1413,10 +974,8 @@ impl Render for ScreenshotOverlayView {
                                         .xsmall()
                                         .primary()
                                         .label("复制并关闭")
-                                        .on_click(move |_, w, cx| {
-                                            let _ = copy_text_to_clipboard(&cp_txt);
-                                            window_manager::close_screenshots_from(w, cx);
-                                        }),
+                                        .tooltip("Enter 复制并关闭")
+                                        .on_click(cx.listener(|t,_,w,cx| t.copy_scan_result(w,cx))),
                                 ),
                         ),
                 )
@@ -1456,5 +1015,49 @@ impl Render for ScreenshotOverlayView {
 impl Focusable for ScreenshotOverlayView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod interaction_tests {
+    use crate::ui_tests::{app, render};
+    use suntools_capture::{CapturedMonitor, Rect2D};
+
+    #[test]
+    fn failed_export_keeps_selection_available_for_retry() {
+        let mut app = app();
+        let monitor = CapturedMonitor {
+            monitor_id: 1,
+            name: "fixture".into(),
+            x: 0,
+            y: 0,
+            logical_width: 640,
+            logical_height: 480,
+            scale_factor: 1.,
+            is_primary: true,
+            rgba: image::RgbaImage::new(640, 480).into(),
+            snap_rects: Vec::new(),
+        };
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::ScreenshotOverlayView::new(monitor, None, (0., 0.), w, cx)
+        });
+        let rect = Rect2D {
+            x: 5.,
+            y: 10.,
+            w: 100.,
+            h: 100.,
+        };
+        cx.update(|w, cx| {
+            view.update(cx, |t, cx| {
+                t.selection = Some(rect);
+                t.closing = true;
+                t.complete_export(Err(anyhow::anyhow!("read-only")), "保存", w, cx);
+                assert!(!t.closing);
+                assert_eq!(t.selection, Some(rect));
+                assert!(t.toast.as_deref().unwrap().contains("重试"));
+            })
+        });
+        cx.simulate_keystrokes("right");
+        cx.update(|_, cx| assert_eq!(view.read(cx).selection.unwrap().x, 6.));
     }
 }

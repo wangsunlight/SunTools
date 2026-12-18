@@ -17,6 +17,19 @@ pub struct FrecencyStore {
     writer_tx: std::sync::mpsc::Sender<(String, i64)>,
 }
 
+/// Dynamic results share a counter so their contents stay out of usage history.
+fn usage_key(id: &str) -> &str {
+    const AGGREGATED_KEYS: [&str; 5] =
+        ["smart:url", "qr:url", "qr:text", "inline:calc", "inline:ts"];
+    AGGREGATED_KEYS
+        .into_iter()
+        .find(|key| {
+            id.strip_prefix(key)
+                .is_some_and(|suffix| suffix.starts_with(':'))
+        })
+        .unwrap_or(id)
+}
+
 impl FrecencyStore {
     pub fn load(db: Database) -> Result<Self> {
         let mut map = HashMap::new();
@@ -65,6 +78,7 @@ impl FrecencyStore {
     }
 
     pub fn record_use_at(&self, item_id: &str, now_ts: i64) {
+        let item_id = usage_key(item_id);
         if let Ok(mut guard) = self.cache.write() {
             let entry = guard.entry(item_id.to_string()).or_insert(Entry {
                 count: 0,
@@ -85,7 +99,7 @@ impl FrecencyStore {
         let Ok(guard) = self.cache.read() else {
             return 0.0;
         };
-        let Some(entry) = guard.get(item_id) else {
+        let Some(entry) = guard.get(usage_key(item_id)) else {
             return 0.0;
         };
         let age_hours = ((now_ts - entry.last_used_at).max(0) as f64) / 3600.0;
@@ -97,6 +111,16 @@ impl FrecencyStore {
 
     /// Returns up to `limit` item IDs ranked highest by current time-decayed frecency score.
     pub fn top_ids(&self, limit: usize) -> Vec<String> {
+        self.top_filtered(limit, |_| true)
+    }
+
+    pub fn top_home_ids(&self, limit: usize) -> Vec<String> {
+        self.top_filtered(limit, |id| {
+            id.starts_with("app:") || id.starts_with("feat:")
+        })
+    }
+
+    fn top_filtered(&self, limit: usize, include: impl Fn(&str) -> bool) -> Vec<String> {
         if limit == 0 {
             return Vec::new();
         }
@@ -106,7 +130,7 @@ impl FrecencyStore {
         };
         let mut scored: Vec<(&String, f64, i64)> = guard
             .iter()
-            .filter(|(_, e)| e.count > 0)
+            .filter(|(id, e)| e.count > 0 && include(id))
             .map(|(id, e)| {
                 let age_hours = ((now_ts - e.last_used_at).max(0) as f64) / 3600.0;
                 let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
@@ -136,6 +160,23 @@ impl FrecencyStore {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dynamic_payloads_do_not_enter_usage_keys_or_crowd_out_home() {
+        let store = FrecencyStore::load(Database::open_in_memory().unwrap()).unwrap();
+        store.record_use_at("app:editor", 1);
+        for id in [
+            "smart:url:secret",
+            "qr:url:secret",
+            "qr:text:secret",
+            "inline:calc:secret",
+            "inline:ts:secret",
+        ] {
+            store.record_use(id);
+            assert!(store.bonus(id) > 0.);
+        }
+        assert!(store.top_ids(10).iter().all(|id| !id.contains("secret")));
+        assert_eq!(store.top_home_ids(1), ["app:editor"]);
+    }
     #[test]
     fn frecency_favors_recent_and_frequent_items() {
         let db = Database::open_in_memory().unwrap();

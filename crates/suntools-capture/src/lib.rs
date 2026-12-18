@@ -145,15 +145,14 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
 }
 
 fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
-    let my_pid = std::process::id();
+    // `xcap::Window::all()` already yields windows front-to-back on both Windows
+    // (`EnumWindows`) and macOS (`CGWindowListCopyWindowInfo`), avoiding an O(N^2)
+    // re-enumeration per window via `w.z()` (where larger `z` means closer to front).
     let Ok(windows) = xcap::Window::all() else {
         return Vec::new();
     };
-    let mut ranked: Vec<(i32, (i32, i32, u32, u32))> = Vec::new();
+    let mut rects = Vec::new();
     for w in windows {
-        if w.pid().unwrap_or(0) == my_pid {
-            continue;
-        }
         if w.is_minimized().unwrap_or(true) {
             continue;
         }
@@ -162,18 +161,17 @@ fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
         if width < 32 || height < 32 {
             continue;
         }
+        // Launcher, screenshot overlays, and pin windows all have empty titles, so filtering
+        // on non-empty title skips them while still allowing snap on titled SunTools tool/settings windows.
         let title = w.title().unwrap_or_default();
         if title.trim().is_empty() {
             continue;
         }
         let x = w.x().unwrap_or(0);
         let y = w.y().unwrap_or(0);
-        let z = w.z().unwrap_or(i32::MAX);
-        ranked.push((z, (x, y, width, height)));
+        rects.push((x, y, width, height));
     }
-    // Lower z values represent higher/front-most windows in xcap.
-    ranked.sort_by_key(|(z, _)| *z);
-    ranked.into_iter().map(|(_, r)| r).collect()
+    rects
 }
 
 /// Decodes the first QR code found inside an RGBA image (V03-09).

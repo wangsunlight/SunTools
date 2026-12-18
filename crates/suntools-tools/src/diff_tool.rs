@@ -1,6 +1,5 @@
-use serde_json::{Map, Value};
+use crate::json_tool::sorted_json;
 use similar::{ChangeTag, TextDiff};
-use std::collections::BTreeMap;
 use suntools_plugin::{CmdMatcher, FeatureDef, Permission, PluginManifest, ToolProvider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,79 +25,68 @@ pub struct DiffStats {
 }
 
 pub fn compute_line_diff(left: &str, right: &str) -> (Vec<DiffLine>, DiffStats) {
+    const PREVIEW_LIMIT: usize = 5000;
     let diff = TextDiff::from_lines(left, right);
     let mut lines = Vec::new();
     let mut stats = DiffStats::default();
-    let mut old_no = 1usize;
-    let mut new_no = 1usize;
-
     for change in diff.iter_all_changes() {
-        let raw = change
-            .value()
-            .trim_end_matches(&['\r', '\n'][..])
-            .to_string();
-        match change.tag() {
+        let tag = match change.tag() {
             ChangeTag::Equal => {
                 stats.unchanged += 1;
-                lines.push(DiffLine {
-                    tag: DiffTag::Equal,
-                    old_line: Some(old_no),
-                    new_line: Some(new_no),
-                    text: raw,
-                });
-                old_no += 1;
-                new_no += 1;
+                DiffTag::Equal
             }
             ChangeTag::Delete => {
                 stats.removed += 1;
-                lines.push(DiffLine {
-                    tag: DiffTag::Delete,
-                    old_line: Some(old_no),
-                    new_line: None,
-                    text: raw,
-                });
-                old_no += 1;
+                DiffTag::Delete
             }
             ChangeTag::Insert => {
                 stats.added += 1;
-                lines.push(DiffLine {
-                    tag: DiffTag::Insert,
-                    old_line: None,
-                    new_line: Some(new_no),
-                    text: raw,
-                });
-                new_no += 1;
+                DiffTag::Insert
             }
+        };
+        // A long common prefix must not hide the first replacement pair.
+        if stats.added + stats.removed == 1
+            && tag != DiffTag::Equal
+            && lines.len() >= PREVIEW_LIMIT - 1
+        {
+            lines.clear();
         }
-        if lines.len() >= 5000 {
-            break;
+        if lines.len() < PREVIEW_LIMIT {
+            lines.push(DiffLine {
+                tag,
+                old_line: change.old_index().map(|n| n + 1),
+                new_line: change.new_index().map(|n| n + 1),
+                text: change.value().trim_end_matches(['\r', '\n']).to_owned(),
+            });
         }
     }
     (lines, stats)
 }
 
-fn sort_json_value(v: Value) -> Value {
-    match v {
-        Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> = map
-                .into_iter()
-                .map(|(k, val)| (k, sort_json_value(val)))
-                .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, val) in sorted {
-                out.insert(k, val);
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.into_iter().map(sort_json_value).collect()),
-        other => other,
+impl DiffStats {
+    pub fn total(self) -> usize {
+        self.added + self.removed + self.unchanged
     }
 }
 
 fn normalize_sorted_json(side: &str, input: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(input.trim())
-        .map_err(|e| format!("{side} JSON 第 {} 行第 {} 列：{e}", e.line(), e.column()))?;
-    serde_json::to_string_pretty(&sort_json_value(parsed)).map_err(|e| e.to_string())
+    sorted_json(input).map_err(|e| {
+        format!(
+            "{side} JSON 第 {} 行第 {} 列：{}",
+            e.line, e.column, e.message
+        )
+    })
+}
+
+pub fn export_diff(left: &str, right: &str, json: bool) -> Result<String, String> {
+    if json {
+        Ok(format_unified_diff(
+            &normalize_sorted_json("左侧", left)?,
+            &normalize_sorted_json("右侧", right)?,
+        ))
+    } else {
+        Ok(format_unified_diff(left, right))
+    }
 }
 
 /// Normalizes both inputs as key-sorted pretty JSON before diffing.
@@ -174,6 +162,32 @@ impl ToolProvider for DiffToolProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_limits_do_not_change_statistics() {
+        for n in [4999, 5000, 5001] {
+            let prefix = "same\n".repeat(n);
+            let (rows, stats) = compute_line_diff(&format!("{prefix}A"), &format!("{prefix}B"));
+            assert_eq!((stats.unchanged, stats.added, stats.removed), (n, 1, 1));
+            assert!(rows.len() <= 5000 && rows.iter().any(|r| r.tag != DiffTag::Equal));
+        }
+    }
+
+    #[test]
+    fn export_and_semantic_diff_agree() {
+        assert_eq!(
+            export_diff(r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#, true).unwrap(),
+            ""
+        );
+        assert_eq!(
+            compute_json_semantic_diff("18446744073709551616", "18446744073709551617")
+                .unwrap()
+                .1
+                .added,
+            1
+        );
+        assert!(export_diff("{}", r#"{"x":1,"x":2}"#, true).is_err());
+    }
 
     #[test]
     fn semantic_json_diff_ignores_key_order() {

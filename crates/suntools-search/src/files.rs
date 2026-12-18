@@ -4,7 +4,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 use suntools_core::Database;
 use suntools_platform::FileEntry;
@@ -71,7 +71,17 @@ pub struct FileSearchStatus {
     pub backend: String,
     pub indexed_count: usize,
     pub indexing: bool,
+    pub incomplete: bool,
     pub everything_running: bool,
+}
+
+#[derive(Default)]
+struct IndexPlan {
+    roots: Vec<PathBuf>,
+    ignored: Arc<Vec<String>>,
+    running: bool,
+    pending: bool,
+    incomplete: bool,
 }
 
 /// Cross-platform file search engine:
@@ -79,11 +89,9 @@ pub struct FileSearchStatus {
 /// - Windows: Optional Everything IPC when running + built-in unprivileged Rust/SQLite FTS5 indexer.
 pub struct FileSearchEngine {
     db: Database,
-    roots: RwLock<Vec<PathBuf>>,
-    extra_ignored: Arc<RwLock<Vec<String>>>,
+    plan: Mutex<IndexPlan>,
     use_everything: AtomicBool,
     max_results: AtomicUsize,
-    indexing: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     watcher_stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -110,11 +118,13 @@ impl FileSearchEngine {
             .max(0) as usize;
         Arc::new(Self {
             db,
-            roots: RwLock::new(roots),
-            extra_ignored: Arc::new(RwLock::new(extra_ignored)),
+            plan: Mutex::new(IndexPlan {
+                roots,
+                ignored: Arc::new(extra_ignored),
+                ..Default::default()
+            }),
             use_everything: AtomicBool::new(use_everything),
             max_results: AtomicUsize::new(max_results.clamp(5, 200)),
-            indexing: Arc::new(AtomicBool::new(false)),
             indexed_count: Arc::new(AtomicUsize::new(initial_count)),
             watcher: Mutex::new(None),
             watcher_stop: Mutex::new(None),
@@ -135,12 +145,21 @@ impl FileSearchEngine {
     }
 
     pub fn set_extra_ignored(self: &Arc<Self>, ignored: Vec<String>) {
-        *self.extra_ignored.write().unwrap() = ignored;
+        self.plan.lock().unwrap().ignored = Arc::new(ignored);
         self.start_background_index();
     }
 
     pub fn set_roots(self: &Arc<Self>, roots: Vec<PathBuf>) {
-        *self.roots.write().unwrap() = roots;
+        self.plan.lock().unwrap().roots = roots;
+        self.start_background_index();
+    }
+
+    pub fn set_scope(self: &Arc<Self>, roots: Vec<PathBuf>, ignored: Vec<String>) {
+        {
+            let mut plan = self.plan.lock().unwrap();
+            plan.roots = roots;
+            plan.ignored = Arc::new(ignored);
+        }
         self.start_background_index();
     }
 
@@ -153,78 +172,104 @@ impl FileSearchEngine {
         } else {
             "内置 SQLite FTS5 索引".into()
         };
+        let plan = self.plan.lock().unwrap();
         FileSearchStatus {
             backend,
             indexed_count: self.indexed_count.load(Ordering::Relaxed),
-            indexing: self.indexing.load(Ordering::Relaxed),
+            indexing: plan.running,
+            incomplete: plan.incomplete,
             everything_running,
         }
     }
 
-    /// Starts the incremental filesystem watcher immediately; only performs a full scan
-    /// when the index is currently empty (first run), keeping restarts instant.
+    /// Reconcile changes made while the process was offline, even for a populated index.
     pub fn start_watcher_or_initial_index(self: &Arc<Self>) {
-        if cfg!(target_os = "macos") {
-            return;
-        }
-        if self.indexed_count.load(Ordering::Relaxed) == 0 {
-            self.start_background_index();
-            return;
-        }
-        let engine = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("suntools-file-watcher".into())
-            .spawn(move || {
-                let roots = engine.roots.read().unwrap().clone();
-                if let Err(err) = engine.start_watcher(&roots) {
-                    tracing::warn!("file watcher start failed: {err:#}");
-                }
-            })
-            .ok();
+        self.start_background_index();
     }
 
-    /// Forces a full background scan + incremental filesystem watcher (mainly for Windows / fallback).
     pub fn start_background_index(self: &Arc<Self>) {
         if cfg!(target_os = "macos") {
             return;
         }
-        if self.indexing.swap(true, Ordering::SeqCst) {
-            return;
+        {
+            let mut plan = self.plan.lock().unwrap();
+            plan.pending = true;
+            if plan.running {
+                return;
+            }
+            plan.running = true;
         }
         let engine = Arc::clone(self);
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("suntools-file-indexer".into())
-            .spawn(move || {
-                let roots = engine.roots.read().unwrap().clone();
-                if let Err(err) = engine.rebuild_index(&roots) {
+            .spawn(move || engine.reconcile())
+        {
+            let mut plan = self.plan.lock().unwrap();
+            plan.running = false;
+            plan.incomplete = true;
+            tracing::error!("cannot start indexing: {e}");
+        }
+    }
+
+    fn reconcile(&self) {
+        loop {
+            let (roots, ignored) = {
+                let mut plan = self.plan.lock().unwrap();
+                plan.pending = false;
+                (plan.roots.clone(), plan.ignored.clone())
+            };
+            // Listen before walking. Replay events after the scan so a stale batch
+            // cannot overwrite a concurrent deletion/rename.
+            let watcher = self.start_watcher(&roots, ignored.clone());
+            let mut incomplete = match self.scan(&roots, ignored, 150_000) {
+                Ok((_, complete)) => !complete,
+                Err(err) => {
                     tracing::warn!("file index rebuild failed: {err:#}");
+                    true
                 }
-                engine.indexing.store(false, Ordering::SeqCst);
-                if let Err(err) = engine.start_watcher(&roots) {
-                    tracing::warn!("file watcher start failed: {err:#}");
+            };
+            let mut plan = self.plan.lock().unwrap();
+            if plan.pending {
+                continue;
+            }
+            match watcher {
+                Ok((resume, all_watched)) => {
+                    incomplete |= resume.send(()).is_err() || !all_watched;
                 }
-            })
-            .ok();
+                Err(err) => {
+                    tracing::warn!("watcher unavailable: {err:#}");
+                    incomplete = true;
+                }
+            }
+            plan.incomplete = incomplete;
+            plan.running = false;
+            return;
+        }
     }
 
     pub fn rebuild_index(&self, roots: &[PathBuf]) -> Result<usize> {
-        if roots.is_empty() {
-            let _ = self.db.lock().execute("DELETE FROM file_index", []);
-            self.indexed_count.store(0, Ordering::Relaxed);
-            return Ok(0);
-        }
+        let ignored = self.plan.lock().unwrap().ignored.clone();
+        self.scan(roots, ignored, 150_000).map(|(n, _)| n)
+    }
+
+    fn scan(
+        &self,
+        roots: &[PathBuf],
+        extra_ignored: Arc<Vec<String>>,
+        limit: usize,
+    ) -> Result<(usize, bool)> {
+        let mut complete = true;
         let scan_gen = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as i64)
             .unwrap_or(1)
             .max(1);
-        let extra_ignored = Arc::clone(&self.extra_ignored);
         let mut batch: Vec<FileEntry> = Vec::with_capacity(512);
         let mut total = 0usize;
-        const MAX_INDEX_FILES: usize = 150_000;
 
-        for root in roots {
-            if !root.exists() {
+        'roots: for root in roots {
+            if !root.is_dir() {
+                complete = false;
                 continue;
             }
             let extra_ref = Arc::clone(&extra_ignored);
@@ -233,18 +278,17 @@ impl FileSearchEngine {
                 .git_ignore(true)
                 .git_global(false)
                 .git_exclude(false)
-                .max_depth(Some(8))
                 .filter_entry(move |e| {
-                    if e.file_type().is_some_and(|ft| ft.is_dir())
+                    if e.depth() > 0
+                        && e.file_type().is_some_and(|ft| ft.is_dir())
                         && let Some(name) = e.file_name().to_str()
                     {
                         if IGNORED_DIRS.iter().any(|ig| ig.eq_ignore_ascii_case(name)) {
                             return false;
                         }
-                        if let Ok(guard) = extra_ref.read()
-                            && guard
-                                .iter()
-                                .any(|ig| !ig.is_empty() && ig.eq_ignore_ascii_case(name))
+                        if extra_ref
+                            .iter()
+                            .any(|ig| !ig.is_empty() && ig.eq_ignore_ascii_case(name))
                         {
                             return false;
                         }
@@ -253,22 +297,32 @@ impl FileSearchEngine {
                 })
                 .build();
 
-            for entry in walker.flatten() {
-                if total >= MAX_INDEX_FILES {
-                    break;
-                }
+            for entry in walker {
+                let Ok(entry) = entry else {
+                    complete = false;
+                    continue;
+                };
                 if entry.depth() == 0 {
                     continue;
+                }
+                if total >= limit {
+                    complete = false;
+                    break 'roots;
                 }
                 if let Some(fe) = file_entry_from_path(entry.path()) {
                     batch.push(fe);
                     total += 1;
                     if batch.len() >= 128 {
+                        if self.plan.lock().unwrap().pending {
+                            return Ok((total, false));
+                        }
                         self.upsert_batch(&batch, scan_gen)?;
                         batch.clear();
                         self.indexed_count.store(total, Ordering::Relaxed);
                         std::thread::yield_now();
                     }
+                } else {
+                    complete = false;
                 }
             }
         }
@@ -276,10 +330,12 @@ impl FileSearchEngine {
             self.upsert_batch(&batch, scan_gen)?;
         }
 
-        // Prune stale entries not seen during this full scan (V02-05).
+        // Only prune after a complete walk. Missing or inaccessible roots must survive.
         let count = {
             let conn = self.db.lock();
-            let _ = conn.execute("DELETE FROM file_index WHERE scan_gen < ?1", [scan_gen]);
+            if complete && !self.plan.lock().unwrap().pending {
+                conn.execute("DELETE FROM file_index WHERE scan_gen < ?1", [scan_gen])?;
+            }
             conn.query_row("SELECT COUNT(*) FROM file_index", [], |r| {
                 r.get::<_, i64>(0)
             })
@@ -288,7 +344,7 @@ impl FileSearchEngine {
         };
         self.indexed_count.store(count, Ordering::Relaxed);
         tracing::info!("file index ready with {count} entries (gen {scan_gen})");
-        Ok(count)
+        Ok((count, complete))
     }
 
     fn upsert_batch(&self, entries: &[FileEntry], scan_gen: i64) -> Result<()> {
@@ -340,14 +396,19 @@ impl FileSearchEngine {
         }
     }
 
-    fn start_watcher(&self, roots: &[PathBuf]) -> Result<()> {
+    fn start_watcher(
+        &self,
+        roots: &[PathBuf],
+        extra_for_cb: Arc<Vec<String>>,
+    ) -> Result<(std::sync::mpsc::Sender<()>, bool)> {
         if let Some(prev_stop) = self.watcher_stop.lock().unwrap().take() {
             let _ = prev_stop.send(());
         }
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(PathBuf, bool)>();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        let extra_for_cb = Arc::clone(&self.extra_ignored);
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
 
+        let watched_roots = roots.to_vec();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -358,16 +419,21 @@ impl FileSearchEngine {
                 _ => return,
             };
             for path in event.paths {
-                if should_skip_path(&path, &extra_for_cb) {
+                if !watched_roots.iter().any(|root| {
+                    path.strip_prefix(root)
+                        .is_ok_and(|rel| !should_skip_path(rel, &extra_for_cb))
+                }) {
                     continue;
                 }
                 let _ = ev_tx.send((path, is_remove));
             }
         })?;
 
+        let mut all_watched = true;
         for root in roots {
-            if root.exists() {
-                let _ = watcher.watch(root, RecursiveMode::Recursive);
+            if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+                all_watched = false;
+                tracing::warn!("file watcher: {e}");
             }
         }
 
@@ -377,11 +443,17 @@ impl FileSearchEngine {
         std::thread::Builder::new()
             .name("suntools-file-debounce".into())
             .spawn(move || {
+                if resume_rx.recv().is_err() {
+                    return;
+                }
                 use std::collections::HashMap;
                 use std::time::Duration;
                 let mut pending: HashMap<PathBuf, bool> = HashMap::new();
                 loop {
-                    if stop_rx.try_recv().is_ok() {
+                    if !matches!(
+                        stop_rx.try_recv(),
+                        Err(std::sync::mpsc::TryRecvError::Empty)
+                    ) {
                         break;
                     }
                     let timeout = if pending.is_empty() {
@@ -392,11 +464,13 @@ impl FileSearchEngine {
                     match ev_rx.recv_timeout(timeout) {
                         Ok((p, rem)) => {
                             pending.insert(p, rem);
-                            while let Ok((p2, rem2)) = ev_rx.try_recv() {
+                            while pending.len() < 1024
+                                && let Ok((p2, rem2)) = ev_rx.try_recv()
+                            {
                                 pending.insert(p2, rem2);
-                                if pending.len() >= 1024 {
-                                    break;
-                                }
+                            }
+                            if pending.len() >= 1024 {
+                                flush_watcher_batch(&db, &indexed_count, &mut pending);
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -407,12 +481,24 @@ impl FileSearchEngine {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-            })
-            .ok();
+            })?;
 
         *self.watcher.lock().unwrap() = Some(watcher);
         *self.watcher_stop.lock().unwrap() = Some(stop_tx);
-        Ok(())
+        Ok((resume_tx, all_watched))
+    }
+
+    /// A trigram cannot serve one- or two-character substring queries. Return
+    /// prefix hits first and only pay for LIKE once typing has stopped.
+    pub fn needs_second_pass(&self, raw: &str) -> bool {
+        !cfg!(target_os = "macos")
+            && matches!(parse_file_query(raw).text.chars().take(3).count(), 1 | 2)
+            && !(self.use_everything.load(Ordering::Relaxed)
+                && suntools_platform::is_everything_available())
+    }
+
+    pub fn prefix_hits(&self, raw: &str, max: usize, cancel: &AtomicBool) -> Vec<FileEntry> {
+        self.local_search(&parse_file_query(raw), max, cancel, false)
     }
 
     /// Searches files using the best available platform backend.
@@ -462,10 +548,39 @@ impl FileSearchEngine {
         }
 
         // 3. Built-in SQLite FTS5 / LIKE index.
-        let mut hits = self.query_sqlite(&parsed, max_results * 2);
+        self.local_search(&parsed, max_results, cancel, true)
+    }
+
+    fn local_search(
+        &self,
+        parsed: &ParsedFileQuery,
+        max_results: usize,
+        cancel: &AtomicBool,
+        full: bool,
+    ) -> Vec<FileEntry> {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut hits = self.query_local(parsed, max_results.saturating_mul(2), cancel, full);
+        let (roots, ignored) = {
+            let plan = self.plan.lock().unwrap();
+            (plan.roots.clone(), plan.ignored.clone())
+        };
         // Prune vanished entries opportunistically.
         hits.retain(|e| {
-            let exists = e.path.exists();
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if !roots.is_empty()
+                && !roots.iter().any(|root| {
+                    e.path
+                        .strip_prefix(root)
+                        .is_ok_and(|rel| !should_skip_path(rel, &ignored))
+                })
+            {
+                return false;
+            }
+            let exists = e.path.try_exists().unwrap_or(true);
             if !exists {
                 self.remove_path(&e.path);
             }
@@ -476,7 +591,18 @@ impl FileSearchEngine {
         hits
     }
 
+    #[cfg(test)]
     fn query_sqlite(&self, parsed: &ParsedFileQuery, limit: usize) -> Vec<FileEntry> {
+        self.query_local(parsed, limit, &AtomicBool::new(false), true)
+    }
+
+    fn query_local(
+        &self,
+        parsed: &ParsedFileQuery,
+        limit: usize,
+        cancel: &AtomicBool,
+        full: bool,
+    ) -> Vec<FileEntry> {
         let reader_owned = self.db.open_reader();
         let locked;
         let conn: &rusqlite::Connection = if let Some(ref r) = reader_owned {
@@ -549,37 +675,37 @@ impl FileSearchEngine {
             }
         }
 
-        if results.len() < limit / 2 {
-            let escaped = parsed
-                .text
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            let like = format!("%{escaped}%");
-            let sql = if parsed.ext.is_some() {
-                "SELECT path, name, ext, size, modified_at, is_dir
-                 FROM file_index
-                 WHERE (lower(name) LIKE ?1 ESCAPE '\\' OR name_pinyin LIKE ?1 ESCAPE '\\' OR name_initials LIKE ?1 ESCAPE '\\')
-                   AND ext = ?2
-                 LIMIT ?3"
+        if full && results.len() < limit.div_ceil(2) && !cancel.load(Ordering::Relaxed) {
+            let (sql, pattern) = if parsed.text.chars().nth(2).is_some() {
+                (
+                    "SELECT f.path,f.name,f.ext,f.size,f.modified_at,f.is_dir FROM file_substrings
+                    JOIN file_index f ON f.id=file_substrings.rowid
+                    WHERE file_substrings MATCH ?1 AND (?2 IS NULL OR f.ext=?2) LIMIT ?3",
+                    format!("\"{}\"", parsed.text.replace('"', "\"\"")),
+                )
             } else {
-                "SELECT path, name, ext, size, modified_at, is_dir
-                 FROM file_index
-                 WHERE (lower(name) LIKE ?1 ESCAPE '\\' OR name_pinyin LIKE ?1 ESCAPE '\\' OR name_initials LIKE ?1 ESCAPE '\\')
-                 LIMIT ?2"
+                let escaped = parsed
+                    .text
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                ("SELECT path,name,ext,size,modified_at,is_dir FROM file_index
+                    WHERE (name LIKE ?1 ESCAPE '\\' OR name_pinyin LIKE ?1 ESCAPE '\\' OR name_initials LIKE ?1 ESCAPE '\\')
+                    AND (?2 IS NULL OR ext=?2) LIMIT ?3",format!("%{escaped}%"))
             };
-            if let Ok(mut stmt) = conn.prepare(sql) {
-                let iter = if let Some(ext) = &parsed.ext {
-                    stmt.query_map(rusqlite::params![like, ext, lim], map_row)
-                } else {
-                    stmt.query_map(rusqlite::params![like, lim], map_row)
-                };
-                if let Ok(rows) = iter {
-                    for item in rows.flatten() {
-                        if !results.iter().any(|r| r.path == item.path) {
-                            results.push(item);
-                        }
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(rows) =
+                    stmt.query_map(rusqlite::params![pattern, parsed.ext, lim], map_row)
+            {
+                let mut seen: std::collections::HashSet<_> =
+                    results.iter().map(|r| r.path.clone()).collect();
+                for item in rows.flatten() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    if seen.insert(item.path.clone()) {
+                        results.push(item);
                     }
                 }
             }
@@ -666,15 +792,13 @@ fn flush_watcher_batch(
     }
 }
 
-fn should_skip_path(path: &Path, extra_ignored: &RwLock<Vec<String>>) -> bool {
-    let extra = extra_ignored.read().ok();
+fn should_skip_path(path: &Path, extra: &[String]) -> bool {
     path.components().any(|c| {
         c.as_os_str().to_str().is_some_and(|s| {
             IGNORED_DIRS.iter().any(|ig| ig.eq_ignore_ascii_case(s))
-                || extra.as_ref().is_some_and(|list| {
-                    list.iter()
-                        .any(|ig| !ig.is_empty() && ig.eq_ignore_ascii_case(s))
-                })
+                || extra
+                    .iter()
+                    .any(|ig| !ig.is_empty() && ig.eq_ignore_ascii_case(s))
         })
     })
 }
@@ -713,12 +837,11 @@ fn rank_entries(text: &str, entries: &mut [FileEntry]) {
         return;
     }
     let mut scorer = FuzzyScorer::new();
-    entries.sort_by(|a, b| {
-        let sa = scorer.score_plain(text, &a.name).unwrap_or(0.0);
-        let sb = scorer.score_plain(text, &b.name).unwrap_or(0.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.modified_at.cmp(&a.modified_at))
+    entries.sort_by_cached_key(|e| {
+        std::cmp::Reverse((
+            scorer.score_plain(text, &e.name).unwrap_or(0.) as u64,
+            e.modified_at,
+        ))
     });
 }
 
@@ -780,42 +903,132 @@ impl ToolProvider for FileSearchProvider {
 
     fn query(&self, input: &str, cancel: &AtomicBool) -> Vec<SearchItem> {
         let hits = self.engine.search(input, self.engine.max_results(), cancel);
-        hits.into_iter()
-            .enumerate()
-            .map(|(idx, f)| {
-                let path_str = f.path.to_string_lossy().to_string();
-                let parent = f
-                    .path
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path_str.clone());
-                SearchItem {
-                    id: format!("file:{path_str}"),
-                    plugin_id: "builtin.files".into(),
-                    feature_code: "files.open".into(),
-                    kind: ItemKind::File,
-                    title: f.name,
-                    subtitle: Some(parent),
-                    icon: Some(if f.is_dir { "folder" } else { "file" }.into()),
-                    icon_path: None,
-                    // Keep file hits below direct tool & exact app hits unless query is specific.
-                    score: 520.0 - (idx as f64) * 5.0,
-                    inline_result: None,
-                    payload: json!({
-                        "open": path_str,
-                        "path": path_str,
-                        "is_dir": f.is_dir,
-                    }),
-                }
-            })
-            .collect()
+        file_items(hits)
     }
+
+    fn query_preview(&self, input: &str, cancel: &AtomicBool) -> Vec<SearchItem> {
+        file_items(
+            self.engine
+                .prefix_hits(input, self.engine.max_results(), cancel),
+        )
+    }
+}
+
+fn file_items(hits: Vec<FileEntry>) -> Vec<SearchItem> {
+    hits.into_iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let path_str = f.path.to_string_lossy().to_string();
+            let parent = f
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| path_str.clone());
+            SearchItem {
+                id: format!("file:{path_str}"),
+                plugin_id: "builtin.files".into(),
+                feature_code: "files.open".into(),
+                kind: ItemKind::File,
+                title: f.name,
+                subtitle: Some(parent),
+                icon: Some(if f.is_dir { "folder" } else { "file" }.into()),
+                icon_path: None,
+                // Keep file hits below direct tool & exact app hits unless query is specific.
+                score: 520.0 - (idx as f64) * 5.0,
+                inline_result: None,
+                payload: json!({
+                    "open": path_str,
+                    "path": path_str,
+                    "is_dir": f.is_dir,
+                }),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn substring_index_and_short_fallback() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = FileSearchEngine::new(db.clone(), vec![], false);
+        db.lock().execute("INSERT INTO file_index(path,name,name_pinyin,name_initials,ext) VALUES ('abc','需求文档测试.md','xuqiuwendangceshi','xqwdcs','md')",[]).unwrap();
+        for q in ["求文档", "qiuwen", "qwd *.md", "求文", "文"] {
+            assert_eq!(
+                engine.query_sqlite(&parse_file_query(q), 10).len(),
+                1,
+                "{q}"
+            );
+        }
+        assert!(
+            engine
+                .query_sqlite(&parse_file_query("qwd *.pdf"), 10)
+                .is_empty()
+        );
+        db.lock().execute("DELETE FROM file_index", []).unwrap();
+        assert!(engine.query_sqlite(&parse_file_query("qwd"), 10).is_empty());
+    }
+
+    #[test]
+    fn interrupted_walk_preserves_previous_rows() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = FileSearchEngine::new(db.clone(), vec![], false);
+        db.lock()
+            .execute(
+                "INSERT INTO file_index(path,name) VALUES ('keep','keep')",
+                [],
+            )
+            .unwrap();
+        let (count, complete) = engine
+            .scan(&[std::env::current_dir().unwrap()], Arc::default(), 0)
+            .unwrap();
+        assert_eq!((count, complete), (1, false));
+        let missing = std::env::temp_dir().join("suntools_missing_dir_for_test");
+        assert_eq!(
+            engine.scan(&[missing], Arc::default(), 100).unwrap(),
+            (1, false)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn startup_catches_offline_changes_and_new_scope_wins() {
+        let tmp = std::env::temp_dir().join(format!("suntools_reconcile_{}", std::process::id()));
+        let old = tmp.join("old");
+        let new = tmp.join("new");
+        let ignored = new.join("skip");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&ignored).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let engine = FileSearchEngine::new(db.clone(), vec![old.clone()], false);
+        std::fs::write(old.join("before.txt"), "").unwrap();
+        engine.rebuild_index(std::slice::from_ref(&old)).unwrap();
+        std::fs::write(old.join("offline.txt"), "").unwrap();
+        let wait = || {
+            let start = std::time::Instant::now();
+            while engine.status().indexing {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        engine.start_watcher_or_initial_index();
+        wait();
+        assert_eq!(engine.status().indexed_count, 2);
+        std::fs::write(new.join("fresh.txt"), "").unwrap();
+        std::fs::write(ignored.join("hidden.txt"), "").unwrap();
+        let guard = db.lock();
+        engine.start_background_index();
+        engine.set_scope(vec![new], vec!["skip".into()]);
+        drop(guard);
+        wait();
+        let rows = engine.query_sqlite(&parse_file_query("*.txt"), 20);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "fresh.txt");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
     #[test]
     fn parses_extension_and_wildcard_filters() {
         let q1 = parse_file_query("report *.pdf");

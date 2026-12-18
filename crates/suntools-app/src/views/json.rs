@@ -1,6 +1,4 @@
-use crate::state::{
-    copy_text_to_clipboard, format_bytes, read_clipboard_text_bounded, read_text_from_clipboard,
-};
+use crate::state::{copy_text_to_clipboard, format_bytes, read_text_from_clipboard};
 use crate::ui::{
     Palette, SPACE_3, TEXT_2XS, TEXT_MD, ToastKind, ToastState, apple_filled_btn, apple_ghost_btn,
     apple_icon_btn, apple_primary_btn, apple_tool_header, font_mono, icon_label_btn, inline_error,
@@ -13,7 +11,7 @@ use gpui_kit::*;
 use std::time::Duration;
 use suntools_tools::json_tool::{JsonErrorInfo, format_json, minify_json, validate_json};
 
-const CLIPBOARD_MAX_BYTES: usize = 256 * 1024;
+const ASYNC_BYTES: usize = 16 * 1024;
 
 const SAMPLE_JSON: &str = r#"{
   "app": "SunTools",
@@ -28,19 +26,46 @@ pub struct JsonView {
     editor: Entity<EditorState>,
     error: Option<JsonErrorInfo>,
     toast: ToastState,
+    validation: Option<Task<()>>,
+    transform: Option<Task<()>>,
+    checking: bool,
     _sub: Subscription,
 }
 
 impl JsonView {
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.editor.read(cx).is_composing()
+    }
+
     pub fn new(
         initial: Option<String>,
         embedded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_text = match initial {
-            Some(ref s) if !s.trim().is_empty() => format_json(s, 2).unwrap_or_else(|_| s.clone()),
-            _ => clipboard_json_or_empty(),
+        Self::from_text(initial.unwrap_or_default(), true, embedded, window, cx)
+    }
+
+    pub fn detach(&self, cx: &App) -> super::ToolBuilder {
+        let raw = self.current_text(cx);
+        Box::new(move |window, cx| {
+            cx.new(|cx| Self::from_text(raw, false, false, window, cx))
+                .into()
+        })
+    }
+
+    fn from_text(
+        raw: String,
+        format: bool,
+        embedded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let large = raw.len() > ASYNC_BYTES;
+        let initial_text = if format && !large && !raw.is_empty() {
+            format_json(&raw, 2).unwrap_or(raw)
+        } else {
+            raw
         };
 
         let editor = cx.new(|cx| {
@@ -48,7 +73,11 @@ impl JsonView {
                 .language("json")
                 .line_number(true)
                 .soft_wrap(true)
-                .placeholder("在此粘贴或输入 JSON，点击「格式化」或按 Ctrl+Enter…")
+                .placeholder(if cfg!(target_os = "macos") {
+                    "在此粘贴或输入 JSON，按 ⌘Enter 格式化…"
+                } else {
+                    "在此粘贴或输入 JSON，按 Ctrl+Enter 格式化…"
+                })
                 .default_value(initial_text.clone())
         });
 
@@ -58,7 +87,7 @@ impl JsonView {
             |this, state, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let val = state.read(cx).value().to_string();
-                    this.refresh_validation(&val);
+                    this.refresh_validation(val, cx);
                     cx.notify();
                 }
             },
@@ -69,17 +98,24 @@ impl JsonView {
             editor,
             error: None,
             toast: ToastState::default(),
+            validation: None,
+            transform: None,
+            checking: false,
             _sub: sub,
         };
-        view.refresh_validation(&initial_text);
+        if format && large {
+            view.apply_transform("格式化", |s| format_json(s, 2), window, cx);
+        } else {
+            view.refresh_validation(initial_text, cx);
+        }
         view.editor.update(cx, |s, cx| s.focus(window, cx));
         view
     }
 
     pub fn load_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let next = format_json(&text, 2).unwrap_or(text);
-        self.set_content(next, window, cx);
-        self.editor.update(cx, |s, cx| s.focus(window, cx));
+        self.set_content(text, window, cx);
+        self.apply_transform("格式化", |s| format_json(s, 2), window, cx);
+        self.focus_editor(window, cx);
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -104,31 +140,79 @@ impl JsonView {
         .detach();
     }
 
-    fn refresh_validation(&mut self, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            self.error = None;
+    fn refresh_validation(&mut self, text: String, cx: &mut Context<Self>) {
+        self.validation = None;
+        self.checking = false;
+        self.error = None;
+        if text.trim().is_empty() {
+            return;
+        }
+        if text.len() > ASYNC_BYTES {
+            self.checking = true;
+            self.validation = Some(super::background(
+                cx,
+                true,
+                move || validate_json(&text).err(),
+                |this, error, cx| {
+                    this.checking = false;
+                    this.error = error;
+                    cx.notify();
+                },
+            ));
         } else {
-            self.error = validate_json(trimmed).err();
+            self.error = validate_json(&text).err();
         }
     }
 
     fn apply_transform(
         &mut self,
-        label: &str,
-        f: impl FnOnce(&str) -> Result<String, JsonErrorInfo>,
+        label: &'static str,
+        f: fn(&str) -> Result<String, JsonErrorInfo>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw = self.editor.read(cx).value().to_string();
+        let raw = self.current_text(cx);
         if raw.trim().is_empty() {
             self.show_toast(ToastKind::Info, "请先输入或粘贴 JSON", cx);
             return;
         }
-        match f(&raw) {
+        self.transform = None;
+        self.validation = None;
+        if raw.len() > ASYNC_BYTES {
+            self.checking = true;
+            self.transform = Some(cx.spawn_in(window, async move |this, cx| {
+                let (original, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = f(&raw);
+                        (raw, result)
+                    })
+                    .await;
+                let _ = this.update_in(cx, move |this, w, cx| {
+                    if this.editor.read(cx).value().as_ref() == original.as_str() {
+                        this.accept_transform(label, result, w, cx);
+                    }
+                });
+            }));
+            cx.notify();
+        } else {
+            self.accept_transform(label, f(&raw), window, cx);
+        }
+    }
+
+    fn accept_transform(
+        &mut self,
+        label: &str,
+        result: Result<String, JsonErrorInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.checking = false;
+        self.validation = None;
+        match result {
             Ok(next) => {
                 self.editor
-                    .update(cx, |s, cx| s.set_value(next, window, cx));
+                    .update(cx, |s, cx| s.replace_all(next, window, cx));
                 self.error = None;
                 self.show_toast(ToastKind::Success, format!("已{label}"), cx);
             }
@@ -140,24 +224,12 @@ impl JsonView {
     }
 
     fn set_content(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.transform = None;
         self.editor
-            .update(cx, |s, cx| s.set_value(next.clone(), window, cx));
-        self.refresh_validation(&next);
+            .update(cx, |s, cx| s.replace_all(next.clone(), window, cx));
+        self.refresh_validation(next, cx);
         cx.notify();
     }
-}
-
-fn clipboard_json_or_empty() -> String {
-    let Some(raw) = read_clipboard_text_bounded(CLIPBOARD_MAX_BYTES) else {
-        return String::new();
-    };
-    let trimmed = raw.trim();
-    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-    {
-        return format_json(trimmed, 2).unwrap_or_default();
-    }
-    String::new()
 }
 
 impl Render for JsonView {
@@ -183,7 +255,14 @@ impl Render for JsonView {
             .flex()
             .flex_col()
             .size_full()
+            .capture_action(cx.listener(|this,action:&gpui_kit::base::input::Enter,w,cx|{
+                if action.secondary && !this.is_composing(cx) {
+                    this.apply_transform("格式化",|s|format_json(s,2),w,cx);
+                    cx.stop_propagation();
+                }
+            }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.is_composing(cx){return;}
                 let key = ev.keystroke.key.as_str();
                 if ev.keystroke.modifiers.secondary(cx)
                     && (key == "enter"
@@ -258,9 +337,7 @@ impl Render for JsonView {
                                 .on_click(cx.listener(|this, _, w, cx| {
                                     match read_text_from_clipboard() {
                                         Ok(txt) if !txt.trim().is_empty() => {
-                                            let next = format_json(&txt, 2).unwrap_or(txt);
-                                            this.set_content(next, w, cx);
-                                            this.show_toast(ToastKind::Success, "已粘贴", cx);
+                                            this.load_text(txt,w,cx);
                                         }
                                         _ => {
                                             this.show_toast(
@@ -361,7 +438,7 @@ impl Render for JsonView {
                                     })
                                     .child(if is_empty {
                                         format!("等待输入 · {mod_key}+Enter 格式化")
-                                    } else if let Some(err) = &self.error {
+                                    } else if self.checking {"正在检查…".into()} else if let Some(err) = &self.error {
                                         format!("语法错误 · 第 {} 行第 {} 列", err.line, err.column)
                                     } else {
                                         "合法 JSON".into()
@@ -378,5 +455,60 @@ impl Render for JsonView {
             .when_some(self.toast.active().cloned(), |el, t| {
                 el.child(render_toast_overlay(&t, 60.0, &p))
             })
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod interaction_tests {
+    use crate::ui_tests::{app, render};
+
+    #[test]
+    fn cleared_or_minified_json_is_not_reloaded_on_detach() {
+        let mut app = app();
+        for raw in ["", "{\"b\":2,\"a\":1}"] {
+            let (view, cx) = render(&mut app, |w, cx| {
+                super::JsonView::new(Some("[]".into()), true, w, cx)
+            });
+            let build = cx.update(|w, cx| {
+                view.update(cx, |t, cx| {
+                    t.editor.update(cx, |s, cx| s.set_value(raw, w, cx));
+                    t.detach(cx)
+                })
+            });
+            let (shell, cx) = render(&mut app, |w, cx| {
+                crate::views::DetachedToolShell::new(build, w, cx)
+            });
+            cx.update(|_, cx| {
+                let entity = shell
+                    .read(cx)
+                    .inner
+                    .clone()
+                    .downcast::<super::JsonView>()
+                    .ok()
+                    .unwrap();
+                assert_eq!(entity.read(cx).current_text(cx), raw);
+            });
+        }
+    }
+
+    #[test]
+    fn format_shortcut_supports_undo() {
+        let mut app = app();
+        let raw = r#"{"a":1,"b":2}"#;
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::JsonView::from_text(raw.into(), false, false, w, cx)
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+        cx.update(|_, cx| assert!(view.read(cx).current_text(cx).contains('\n')));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        cx.update(|_, cx| assert_eq!(view.read(cx).current_text(cx), raw));
     }
 }

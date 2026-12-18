@@ -7,6 +7,8 @@ mod launcher;
 mod state;
 mod tray;
 mod ui;
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests;
 mod views;
 mod window_manager;
 
@@ -26,61 +28,30 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::hotkeys::HotkeyController;
-use crate::state::{ActiveTool, AppEvent, AppState, WindowRegistry, apply_theme};
+use crate::state::{AppEvent, AppState, WindowRegistry, apply_theme};
 use crate::tray::TrayController;
+
+use instance::LaunchAction;
 
 #[derive(Default)]
 struct LaunchArgs {
-    open_tool: Option<ActiveTool>,
+    action: LaunchAction,
     theme_override: Option<ThemeMode>,
-    open_settings: bool,
-    start_screenshot: bool,
-    silent: bool,
     skip_single_instance: bool,
 }
 
-fn parse_launch_args() -> LaunchArgs {
+fn parse_launch_args(args: impl IntoIterator<Item = String>) -> LaunchArgs {
     let mut out = LaunchArgs::default();
-    for arg in std::env::args().skip(1) {
+    for arg in args {
         if let Some(val) = arg.strip_prefix("--open=") {
-            out.open_tool = match val.to_ascii_lowercase().as_str() {
-                "json" => Some(ActiveTool::Json { initial: None }),
-                "crypto" => Some(ActiveTool::Crypto {
-                    initial_tab: 0,
-                    initial: None,
-                    initial_enc: None,
-                }),
-                "hash" => Some(ActiveTool::Crypto {
-                    initial_tab: 1,
-                    initial: None,
-                    initial_enc: None,
-                }),
-                "cipher" => Some(ActiveTool::Crypto {
-                    initial_tab: 2,
-                    initial: None,
-                    initial_enc: None,
-                }),
-                "jwt" => Some(ActiveTool::Crypto {
-                    initial_tab: 3,
-                    initial: None,
-                    initial_enc: None,
-                }),
-                "files" | "file" => Some(ActiveTool::Files {
-                    initial_query: None,
-                }),
-                "timestamp" | "ts" => Some(ActiveTool::Timestamp { initial: None }),
-                "regex" | "re" => Some(ActiveTool::Regex {
-                    pattern: None,
-                    text: None,
-                }),
-                "diff" => Some(ActiveTool::Diff {
-                    left: None,
-                    right: None,
-                    json_mode: false,
-                }),
-                "settings" | "prefs" => Some(ActiveTool::Settings),
-                _ => None,
-            };
+            if let Some(tool) = LaunchAction::tool(val)
+                && !matches!(
+                    out.action,
+                    LaunchAction::Screenshot | LaunchAction::Settings | LaunchAction::Silent
+                )
+            {
+                out.action = tool;
+            }
         } else if let Some(val) = arg.strip_prefix("--theme=") {
             out.theme_override = match val.to_ascii_lowercase().as_str() {
                 "light" => Some(ThemeMode::Light),
@@ -88,12 +59,17 @@ fn parse_launch_args() -> LaunchArgs {
                 "system" => Some(ThemeMode::System),
                 _ => None,
             };
-        } else if arg == "--settings" {
-            out.open_settings = true;
+        } else if arg == "--settings" && out.action != LaunchAction::Screenshot {
+            out.action = LaunchAction::Settings;
         } else if arg == "--screenshot" {
-            out.start_screenshot = true;
-        } else if arg == "--silent" {
-            out.silent = true;
+            out.action = LaunchAction::Screenshot;
+        } else if arg == "--silent"
+            && !matches!(
+                out.action,
+                LaunchAction::Screenshot | LaunchAction::Settings
+            )
+        {
+            out.action = LaunchAction::Silent;
         } else if arg == "--allow-multi" {
             out.skip_single_instance = true;
         }
@@ -147,10 +123,9 @@ fn install_panic_hook() {
 }
 
 fn main() {
-    let args = parse_launch_args();
-
-    // Enforce single instance: wake existing launcher and exit cleanly.
-    if !args.skip_single_instance && instance::notify_existing_instance() {
+    let args = parse_launch_args(std::env::args().skip(1));
+    let (events_tx, events_rx) = async_channel::unbounded::<AppEvent>();
+    if !args.skip_single_instance && instance::forward_or_listen(args.action, events_tx.clone()) {
         return;
     }
 
@@ -197,9 +172,6 @@ fn main() {
     spawn_app_scan(Arc::clone(&apps));
     files.start_watcher_or_initial_index();
 
-    let (events_tx, events_rx) = async_channel::unbounded::<AppEvent>();
-    instance::start_instance_listener(events_tx.clone());
-
     let app_state = AppState {
         paths,
         engine,
@@ -244,16 +216,19 @@ fn main() {
             };
 
             // Open requested initial surface (respects `--silent` for quiet auto-start).
-            if args.start_screenshot {
-                window_manager::open_launcher_window(false, None, cx);
-                window_manager::start_screenshot_session(cx);
-            } else if args.open_settings {
-                window_manager::open_launcher_window(false, None, cx);
-                window_manager::open_settings_window(cx);
-            } else if args.silent {
-                window_manager::open_launcher_window(false, None, cx);
-            } else {
-                window_manager::open_launcher_window(true, args.open_tool.clone(), cx);
+            match args.action.event() {
+                Some(AppEvent::ShowLauncher) => {
+                    window_manager::open_launcher_window(true, None, cx)
+                }
+                Some(AppEvent::OpenTool(tool)) => {
+                    window_manager::open_launcher_window(true, Some(tool), cx)
+                }
+                event => {
+                    window_manager::open_launcher_window(false, None, cx);
+                    if let Some(event) = event {
+                        app_state.emit(event);
+                    }
+                }
             }
 
             // Event pump receiving OS hotkey, tray menu, and single-instance wake events.
@@ -274,6 +249,7 @@ fn main() {
                             let apps = Arc::clone(&cx.global::<AppState>().apps);
                             spawn_app_scan(apps);
                         }
+                        AppEvent::OpenTool(tool) => window_manager::open_detached_tool(tool, cx),
                         AppEvent::OpenSettings => window_manager::open_settings_window(cx),
                         AppEvent::ReloadHotkeys => {
                             if let Some(ctrl) = hotkey_ctrl.as_mut() {

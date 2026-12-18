@@ -59,14 +59,18 @@ pub fn build_tool_view(
     }
 }
 
+/// Capture plain in-memory state and rebuild subscriptions in the destination
+/// window. A builder is consumed once and is never serialized or logged.
+pub type ToolBuilder = Box<dyn FnOnce(&mut Window, &mut App) -> AnyView>;
+
 /// Wrapper shell for a detached tool window.
 pub struct DetachedToolShell {
     inner: AnyView,
 }
 
 impl DetachedToolShell {
-    pub fn new(tool: ActiveTool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let inner = build_tool_view(&tool, false, window, cx);
+    pub fn new(build: ToolBuilder, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let inner = build(window, cx);
         Self { inner }
     }
 }
@@ -81,4 +85,24 @@ impl Render for DetachedToolShell {
             .text_color(p.text)
             .child(self.inner.clone())
     }
+}
+
+// GPUI cancels a task when its handle is dropped. Keep one handle per operation
+// in each view, so replaced jobs cannot publish stale results.
+fn background<T: 'static, R: Send + 'static>(
+    cx: &mut Context<T>,
+    debounce: bool,
+    compute: impl FnOnce() -> R + Send + 'static,
+    apply: impl FnOnce(&mut T, R, &mut Context<T>) + 'static,
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        if debounce {
+            smol::Timer::after(std::time::Duration::from_millis(100)).await;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async move { compute() })
+            .await;
+        let _ = this.update(cx, |view, cx| apply(view, result, cx));
+    })
 }

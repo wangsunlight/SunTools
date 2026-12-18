@@ -21,8 +21,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     MonitorFromWindow, ReleaseDC,
 };
 use windows_sys::Win32::System::DataExchange::{
-    COPYDATASTRUCT, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    COPYDATASTRUCT, GetClipboardOwner, IsClipboardFormatAvailable, RegisterClipboardFormatW,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::SetSuspendState;
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -33,13 +34,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetIconInfo,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_BROADCAST, HWND_NOTOPMOST,
-    HWND_TOPMOST, ICONINFO, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SMTO_ABORTIFHUNG,
-    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_COPYDATA, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    DispatchMessageW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
+    GetIconInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON,
+    LR_SHARED, LoadImageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_COPYDATA, WM_SETICON, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 static PREV_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -128,6 +132,32 @@ pub fn apply_window_chrome(handle: RawWindowHandle, is_dark: bool, round_corners
             &caption_color as *const u32 as *const core::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
         );
+        // GPUI registers WNDCLASSW with only the large icon; post exact small/big icons from
+        // resource ID 1 asynchronously so both titlebars and taskbar stay sharp without re-entry.
+        apply_window_icon(hwnd);
+    }
+}
+
+unsafe fn apply_window_icon(hwnd: HWND) {
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        // MAKEINTRESOURCEW(1): integer resource ID 1 embedded by suntools-app's build.rs.
+        let icon_res = std::ptr::without_provenance::<u16>(1);
+        let sm_cx = GetSystemMetrics(SM_CXSMICON);
+        let sm_cy = GetSystemMetrics(SM_CYSMICON);
+        let small = LoadImageW(module, icon_res, IMAGE_ICON, sm_cx, sm_cy, LR_SHARED);
+        if !small.is_null() {
+            let _ = PostMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+        }
+        let lg_cx = GetSystemMetrics(SM_CXICON);
+        let lg_cy = GetSystemMetrics(SM_CYICON);
+        let big = LoadImageW(module, icon_res, IMAGE_ICON, lg_cx, lg_cy, LR_SHARED);
+        if !big.is_null() {
+            let _ = PostMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+        }
     }
 }
 
@@ -151,6 +181,66 @@ pub fn configure_overlay_window(handle: RawWindowHandle, _screen_saver_level: bo
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
         );
+    }
+}
+
+pub fn set_overlay_physical_bounds(
+    handle: RawWindowHandle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    activate: bool,
+) {
+    let Some(hwnd) = hwnd_from_raw(handle) else {
+        return;
+    };
+    let w = width.max(1);
+    let h = height.max(1);
+    unsafe {
+        // Strip overlapped frame/caption bits that GPUI's `WindowKind::PopUp` (`WINDOW_STYLE(0)`)
+        // inherits so `GetClientRect` matches `GetWindowRect` with zero border offset on all sides.
+        let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        style &= !(WS_CAPTION
+            | WS_THICKFRAME
+            | WS_BORDER
+            | WS_DLGFRAME
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX
+            | WS_SYSMENU);
+        style |= WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+
+        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        ex &= !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE);
+        ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+
+        // Apply twice: the first call moves onto the target monitor (which may trigger
+        // `WM_DPICHANGED` and cause GPUI to apply Windows' suggested DPI-scaled RECT);
+        // the second locks the exact physical rectangle once DPI has settled.
+        let base_flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, base_flags);
+        let final_flags = if activate {
+            SWP_FRAMECHANGED
+        } else {
+            SWP_NOACTIVATE | SWP_FRAMECHANGED
+        };
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, final_flags);
+        if activate {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn cursor_screen_position() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
     }
 }
 
@@ -337,6 +427,14 @@ pub fn previous_foreground_app_name() -> Option<String> {
     } else {
         unsafe { GetForegroundWindow() }
     };
+    window_application_name(hwnd)
+}
+
+pub fn clipboard_owner_app_name() -> Option<String> {
+    window_application_name(unsafe { GetClipboardOwner() })
+}
+
+fn window_application_name(hwnd: HWND) -> Option<String> {
     if hwnd.is_null() {
         return None;
     }

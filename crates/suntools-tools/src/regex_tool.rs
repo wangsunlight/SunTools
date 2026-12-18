@@ -41,14 +41,73 @@ fn build_regex(pattern: &str, flags: RegexFlags) -> Result<regex::Regex, String>
         .map_err(|e| e.to_string())
 }
 
+pub const PREVIEW_LIMIT: usize = 500;
+
+#[derive(Default)]
+pub struct RegexReport {
+    pub matches: Vec<RegexMatch>,
+    pub total: usize,
+    pub replaced: String,
+}
+
+pub fn evaluate(
+    pattern: &str,
+    text: &str,
+    flags: RegexFlags,
+    replacement: Option<&str>,
+) -> Result<RegexReport, String> {
+    if pattern.is_empty() {
+        return Ok(RegexReport {
+            replaced: replacement.map(|_| text.to_string()).unwrap_or_default(),
+            ..Default::default()
+        });
+    }
+    let re = build_regex(pattern, flags)?;
+    let matches = preview(&re, text);
+    let total = if matches.len() < PREVIEW_LIMIT {
+        matches.len()
+    } else {
+        re.find_iter(text).count()
+    };
+    let replaced = match replacement {
+        None => String::new(),
+        Some(rep) => re.replace_all(text, rep).into_owned(),
+    };
+    Ok(RegexReport {
+        matches,
+        total,
+        replaced,
+    })
+}
+
+/// Avoid retaining all capture groups just to export the matched strings.
+pub fn all_matches(pattern: &str, text: &str, flags: RegexFlags) -> Result<String, String> {
+    if pattern.is_empty() {
+        return Ok(String::new());
+    }
+    let re = build_regex(pattern, flags)?;
+    let mut output = String::new();
+    for (i, hit) in re.find_iter(text).enumerate() {
+        if i > 0 {
+            output.push('\n');
+        }
+        output.push_str(hit.as_str());
+    }
+    Ok(output)
+}
+
 pub fn run_regex(pattern: &str, text: &str, flags: RegexFlags) -> Result<Vec<RegexMatch>, String> {
     if pattern.is_empty() {
         return Ok(Vec::new());
     }
     let re = build_regex(pattern, flags)?;
+    Ok(preview(&re, text))
+}
+
+fn preview(re: &regex::Regex, text: &str) -> Vec<RegexMatch> {
     let names: Vec<Option<&str>> = re.capture_names().collect();
     let mut out = Vec::new();
-    for (idx, caps) in re.captures_iter(text).take(500).enumerate() {
+    for (idx, caps) in re.captures_iter(text).take(PREVIEW_LIMIT).enumerate() {
         let Some(m) = caps.get(0) else {
             continue;
         };
@@ -69,7 +128,7 @@ pub fn run_regex(pattern: &str, text: &str, flags: RegexFlags) -> Result<Vec<Reg
             groups,
         });
     }
-    Ok(out)
+    out
 }
 
 pub fn replace_regex(
@@ -140,6 +199,20 @@ impl ToolProvider for RegexToolProvider {
 mod tests {
     use super::*;
 
+    #[test]
+    fn preview_does_not_limit_copy_or_replace() {
+        let s = "x".repeat(501);
+        let r = evaluate("x", &s, RegexFlags::default(), Some("y")).unwrap();
+        assert_eq!((r.total, r.matches.len()), (501, 500));
+        assert_eq!(r.replaced, "y".repeat(501));
+        assert_eq!(
+            all_matches("x", &s, RegexFlags::default())
+                .unwrap()
+                .lines()
+                .count(),
+            501
+        );
+    }
     #[test]
     fn extracts_matches_and_named_groups() {
         let hits = run_regex(

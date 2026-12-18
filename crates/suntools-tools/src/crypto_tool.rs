@@ -113,7 +113,9 @@ pub fn decode_text(kind: EncodingKind, input: &str) -> Result<String> {
 fn encode_unicode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 6);
     for unit in input.encode_utf16() {
-        if unit < 0x80 && (unit as u8).is_ascii_graphic() || unit == b' ' as u16 {
+        if unit == b'\\' as u16 {
+            out.push_str(r"\\");
+        } else if unit < 0x80 && (unit as u8).is_ascii_graphic() || unit == b' ' as u16 {
             out.push(unit as u8 as char);
         } else {
             out.push_str(&format!("\\u{unit:04x}"));
@@ -314,6 +316,20 @@ fn parse_key_or_iv(raw: &str, expected: usize, label: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Self-contained IV/nonce and ciphertext. The key is never included.
+/// The prefix is outside both supported alphabets, so legacy ciphertext is unambiguous.
+pub fn encrypt_with_fresh_iv(
+    kind: CipherKind,
+    plaintext: &str,
+    key: &str,
+    fmt: BinaryFormat,
+) -> Result<String> {
+    let iv = random_hex(cipher_iv_len(kind));
+    let body = encrypt_symmetric(kind, plaintext, key, &iv, fmt)?;
+    Ok(format!("st1:{iv}:{body}"))
+}
+
+/// Low-level interoperability API. Callers must supply a fresh IV for every encryption.
 pub fn encrypt_symmetric(
     kind: CipherKind,
     plaintext: &str,
@@ -372,6 +388,15 @@ pub fn decrypt_symmetric(
     fmt: BinaryFormat,
 ) -> Result<String> {
     let key = parse_key_or_iv(key_str, cipher_key_len(kind), "密钥 Key")?;
+    let (iv_str, ciphertext) = if let Some(rest) = ciphertext.trim().strip_prefix("st1:") {
+        let (iv, body) = rest.split_once(':').context("密文缺少 IV 或内容")?;
+        if iv.len() != 2 * cipher_iv_len(kind) || !iv.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("密文的 IV / Nonce 格式无效");
+        }
+        (iv, body)
+    } else {
+        (iv_str, ciphertext)
+    };
     let iv = parse_key_or_iv(iv_str, cipher_iv_len(kind), "IV / Nonce")?;
     let clean: String = ciphertext.chars().filter(|c| !c.is_whitespace()).collect();
     let ct = match fmt {
@@ -546,6 +571,46 @@ impl ToolProvider for CryptoToolProvider {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fresh_nonce_and_authenticated_roundtrip() {
+        for kind in [CipherKind::Aes128Gcm, CipherKind::Aes256Gcm] {
+            let key = random_hex(cipher_key_len(kind));
+            for fmt in [BinaryFormat::Hex, BinaryFormat::Base64] {
+                let a = encrypt_with_fresh_iv(kind, "same", &key, fmt).unwrap();
+                let b = encrypt_with_fresh_iv(kind, "same", &key, fmt).unwrap();
+                assert_ne!(a.split(':').nth(1), b.split(':').nth(1));
+                for ct in [a, b] {
+                    assert_eq!(decrypt_symmetric(kind, &ct, &key, "", fmt).unwrap(), "same");
+                    let mut changed = ct.into_bytes();
+                    let pos = changed.iter().rposition(|&b| b == b':').unwrap() + 1;
+                    changed[pos] = if changed[pos] == b'a' { b'b' } else { b'a' };
+                    assert!(
+                        decrypt_symmetric(
+                            kind,
+                            std::str::from_utf8(&changed).unwrap(),
+                            &key,
+                            "",
+                            fmt
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn unicode_preserves_literal_escapes() {
+        for text in [
+            r"C:\Users\test",
+            r"\u0041",
+            r"C:\new\test",
+            r#"\""#,
+            "🔆\t中文\n",
+        ] {
+            let encoded = encode_text(EncodingKind::Unicode, text);
+            assert_eq!(decode_text(EncodingKind::Unicode, &encoded).unwrap(), text);
+        }
+    }
     #[test]
     fn encodings_roundtrip() {
         let s = "Hello SunTools 你好 <tag>&?a=1";

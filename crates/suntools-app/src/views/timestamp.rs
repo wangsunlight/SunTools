@@ -28,6 +28,10 @@ pub struct TimestampView {
 }
 
 impl TimestampView {
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.input.read(cx).is_composing()
+    }
+
     pub fn new(
         initial: Option<String>,
         embedded: bool,
@@ -35,10 +39,7 @@ impl TimestampView {
         cx: &mut Context<Self>,
     ) -> Self {
         let now = now_snapshot();
-        let init_val = match initial {
-            Some(ref s) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => now.seconds.to_string(),
-        };
+        let init_val = initial.unwrap_or_else(|| now.seconds.to_string());
         let converted = convert_any(&init_val);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -72,6 +73,7 @@ impl TimestampView {
         })
         .detach();
 
+        input.update(cx, |s, cx| s.focus(window, cx));
         Self {
             embedded,
             converted,
@@ -83,8 +85,11 @@ impl TimestampView {
         }
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let id = self.toast.show(ToastKind::Success, msg);
+    fn copy_value(&mut self, val: &str, cx: &mut Context<Self>) {
+        let id = match copy_text_to_clipboard(val) {
+            Ok(()) => self.toast.show(ToastKind::Success, format!("已复制 {val}")),
+            Err(_) => self.toast.show(ToastKind::Error, "复制失败，请重试"),
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             smol::Timer::after(Duration::from_millis(2600)).await;
@@ -97,7 +102,27 @@ impl TimestampView {
         .detach();
     }
 
-    pub fn current_value(&self, cx: &App) -> String {
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub fn detach(&self, cx: &App) -> super::ToolBuilder {
+        let raw = self.current_value(cx);
+        let paused = self.paused.then(|| self.now.clone());
+        Box::new(move |window, cx| {
+            cx.new(|cx| {
+                let mut view = Self::new(Some(raw), false, window, cx);
+                if let Some(now) = paused {
+                    view.now = now;
+                    view.paused = true;
+                }
+                view
+            })
+            .into()
+        })
+    }
+
+    fn current_value(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
@@ -139,8 +164,7 @@ impl TimestampView {
             .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                let _ = copy_text_to_clipboard(&val_row);
-                this.show_toast(format!("已复制 {val_row}"), cx);
+                this.copy_value(&val_row, cx);
             }))
             .child(
                 div()
@@ -169,8 +193,7 @@ impl TimestampView {
                     format!("复制{label}"),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = copy_text_to_clipboard(&val_cp);
-                    this.show_toast(format!("已复制 {val_cp}"), cx);
+                    this.copy_value(&val_cp, cx);
                 })),
             )
     }
@@ -323,8 +346,7 @@ impl Render for TimestampView {
                                                     .on_click(cx.listener({
                                                         let v = now_sec_str.clone();
                                                         move |t, _, _, cx| {
-                                                            let _ = copy_text_to_clipboard(&v);
-                                                            t.show_toast(format!("已复制 {v}"), cx);
+                                                            t.copy_value(&v,cx);
                                                         }
                                                     }))
                                                     .child(
@@ -361,8 +383,7 @@ impl Render for TimestampView {
                                                     .on_click(cx.listener({
                                                         let v = now_ms_str.clone();
                                                         move |t, _, _, cx| {
-                                                            let _ = copy_text_to_clipboard(&v);
-                                                            t.show_toast(format!("已复制 {v}"), cx);
+                                                            t.copy_value(&v,cx);
                                                         }
                                                     }))
                                                     .child(

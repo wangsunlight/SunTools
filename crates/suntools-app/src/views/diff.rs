@@ -10,19 +10,35 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 use suntools_tools::diff_tool::{
-    DiffLine, DiffStats, DiffTag, compute_json_semantic_diff, compute_line_diff,
-    format_unified_diff,
+    DiffLine, DiffStats, DiffTag, compute_json_semantic_diff, compute_line_diff, export_diff,
 };
 
 const SAMPLE_LEFT: &str = "{\n  \"name\": \"SunTools\",\n  \"version\": \"0.1.0\",\n  \"features\": [\"json\", \"screenshot\"]\n}";
 const SAMPLE_RIGHT: &str = "{\n  \"version\": \"0.2.0\",\n  \"name\": \"SunTools\",\n  \"features\": [\"json\", \"screenshot\", \"regex\", \"diff\"]\n}";
 
+fn change_starts(lines: &[DiffLine]) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            (line.tag != DiffTag::Equal && (i == 0 || lines[i - 1].tag == DiffTag::Equal))
+                .then_some(i)
+        })
+        .collect()
+}
+
 pub struct DiffView {
+    scroll: UniformListScrollHandle,
+    changes: Vec<usize>,
+    active_change: usize,
     embedded: bool,
     left: Entity<TextareaState>,
     right: Entity<TextareaState>,
     json_mode: bool,
     lines: Vec<DiffLine>,
+    pending: bool,
+    compute: Option<Task<()>>,
+    export: Option<Task<()>>,
     stats: DiffStats,
     error: Option<String>,
     toast: ToastState,
@@ -30,6 +46,10 @@ pub struct DiffView {
 }
 
 impl DiffView {
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.left.read(cx).is_composing() || self.right.read(cx).is_composing()
+    }
+
     pub fn new(
         initial_left: Option<String>,
         initial_right: Option<String>,
@@ -66,13 +86,32 @@ impl DiffView {
             right,
             json_mode,
             lines: Vec::new(),
+            scroll: UniformListScrollHandle::default(),
+            changes: Vec::new(),
+            active_change: 0,
+            pending: false,
+            compute: None,
+            export: None,
             stats: DiffStats::default(),
             error: None,
             toast: ToastState::default(),
             _subs: vec![sub_l, sub_r],
         };
         view.recompute(cx);
+        view.focus_input(window, cx);
         view
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.left.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    pub fn detach(&self, cx: &App) -> super::ToolBuilder {
+        let (left, right, json) = self.snapshot(cx);
+        Box::new(move |window, cx| {
+            cx.new(|cx| Self::new(Some(left), Some(right), json, false, window, cx))
+                .into()
+        })
     }
 
     pub fn load(
@@ -104,33 +143,92 @@ impl DiffView {
     fn recompute(&mut self, cx: &mut Context<Self>) {
         let l = self.left.read(cx).value().to_string();
         let r = self.right.read(cx).value().to_string();
+        self.compute = None;
+        self.export = None;
+        self.lines.clear();
+        self.changes.clear();
+        self.active_change = 0;
+        self.stats = DiffStats::default();
+        self.error = None;
+        self.pending = false;
         if l.is_empty() && r.is_empty() {
-            self.lines.clear();
-            self.stats = DiffStats::default();
-            self.error = None;
             cx.notify();
             return;
         }
-        if self.json_mode {
-            match compute_json_semantic_diff(&l, &r) {
-                Ok((lines, stats)) => {
-                    self.lines = lines;
-                    self.stats = stats;
-                    self.error = None;
-                }
-                Err(err) => {
-                    self.lines.clear();
-                    self.stats = DiffStats::default();
-                    self.error = Some(err);
-                }
+        let json = self.json_mode;
+        // Unrelated short lines can also make a Myers diff expensive.
+        let large = l.len() + r.len() > 8192
+            || l.lines().nth(256).is_some()
+            || r.lines().nth(256).is_some();
+        let calculate = move || {
+            if json {
+                compute_json_semantic_diff(&l, &r)
+            } else {
+                Ok(compute_line_diff(&l, &r))
             }
+        };
+        if large {
+            self.pending = true;
+            self.compute = Some(super::background(cx, true, calculate, Self::set_result));
+            cx.notify();
         } else {
-            let (lines, stats) = compute_line_diff(&l, &r);
-            self.lines = lines;
-            self.stats = stats;
-            self.error = None;
+            self.set_result(calculate(), cx);
+        }
+    }
+
+    fn set_result(
+        &mut self,
+        result: Result<(Vec<DiffLine>, DiffStats), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending = false;
+        match result {
+            Ok((lines, stats)) => {
+                self.changes = change_starts(&lines);
+                self.scroll.scroll_to_item_strict(
+                    self.changes.first().copied().unwrap_or_default(),
+                    ScrollStrategy::Center,
+                );
+                self.lines = lines;
+                self.stats = stats;
+            }
+            Err(err) => self.error = Some(err),
         }
         cx.notify();
+    }
+
+    fn jump(&mut self, previous: bool, cx: &mut Context<Self>) {
+        let count = self.changes.len();
+        if count == 0 {
+            return;
+        }
+        self.active_change = if previous {
+            (self.active_change + count - 1) % count
+        } else {
+            (self.active_change + 1) % count
+        };
+        self.scroll
+            .scroll_to_item_strict(self.changes[self.active_change], ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    fn copy_diff(&mut self, cx: &mut Context<Self>) {
+        let (l, r, json) = self.snapshot(cx);
+        self.export = Some(super::background(
+            cx,
+            false,
+            move || export_diff(&l, &r, json),
+            |this, result, cx| match result {
+                Ok(text) if text.is_empty() => {
+                    this.show_toast(ToastKind::Info, "没有可复制的差异", cx)
+                }
+                Ok(text) => match copy_text_to_clipboard(&text) {
+                    Ok(()) => this.show_toast(ToastKind::Success, "已复制 Unified Diff", cx),
+                    Err(err) => this.show_toast(ToastKind::Error, err.to_string(), cx),
+                },
+                Err(err) => this.show_toast(ToastKind::Error, err, cx),
+            },
+        ));
     }
 
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -158,6 +256,12 @@ impl Render for DiffView {
             .flex()
             .flex_col()
             .size_full()
+            .capture_key_down(cx.listener(|this,ev:&KeyDownEvent,_,cx|{
+                if ev.keystroke.key.eq_ignore_ascii_case("f3") && !this.changes.is_empty() {
+                    this.jump(ev.keystroke.modifiers.shift,cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 apple_tool_header(self.embedded, &p)
                     .child(
@@ -222,12 +326,7 @@ impl Render for DiffView {
                             )
                             .child(apple_ghost_btn("diff-copy", "复制 Diff", &p).on_click(
                                 cx.listener(|t, _, _, cx| {
-                                    let l = t.left.read(cx).value().to_string();
-                                    let r = t.right.read(cx).value().to_string();
-                                    let out = format_unified_diff(&l, &r);
-                                    if copy_text_to_clipboard(&out).is_ok() {
-                                        t.show_toast(ToastKind::Success, "已复制 Unified Diff", cx);
-                                    }
+                                    t.copy_diff(cx);
                                 }),
                             ))
                             .child(apple_ghost_btn("diff-sample", "示例", &p).on_click(
@@ -335,19 +434,27 @@ impl Render for DiffView {
                                     .py(px(6.))
                                     .border_b_1()
                                     .border_color(p.border_subtle)
-                                    .child(section_label("差异结果", &p))
+                                    .child(div().flex().items_center().gap(px(SPACE_2))
+                                        .child(section_label("差异结果", &p))
+                                        .when(!self.changes.is_empty(),|el|el
+                                            .child(crate::ui::with_tip(apple_ghost_btn("prev-change","↑",&p),"上一处差异  Shift+F3")
+                                                .on_click(cx.listener(|this,_,_,cx|this.jump(true,cx))))
+                                            .child(div().font_family(font_mono()).text_size(px(TEXT_SM)).text_color(p.text)
+                                                .child(format!("{} / {}",self.active_change+1,self.changes.len())))
+                                            .child(crate::ui::with_tip(apple_ghost_btn("next-change","↓",&p),"下一处差异  F3")
+                                                .on_click(cx.listener(|this,_,_,cx|this.jump(false,cx))))))
                                     .child(
                                         div()
                                             .font_family(font_mono())
                                             .text_size(px(TEXT_2XS))
                                             .text_color(p.text_muted)
-                                            .child(format!(
-                                                "共 {} 行（未变 {} / 新增 {} / 删除 {}）",
-                                                self.lines.len(),
-                                                stats.unchanged,
-                                                stats.added,
-                                                stats.removed
-                                            )),
+                                            .child(if self.pending {"正在对比…".to_string()} else {
+                                                let note=if self.lines.len()<stats.total() {
+                                                    format!(" · 仅预览 {} 行",self.lines.len())
+                                                } else {String::new()};
+                                                format!("共 {} 行  +{}  −{}{note}",stats.total(),stats.added,stats.removed)
+                                            }
+                                    ),
                                     ),
                             )
                             .child(if self.lines.is_empty() {
@@ -359,21 +466,14 @@ impl Render for DiffView {
                                             EmptyStateKind::NoResults,
                                             EmptyStateSize::Row,
                                             LucideIcon::FileDiff,
-                                            "在上方输入左右两段文本即可实时对比",
+                                            if self.pending {"正在计算差异…"} else {"在上方输入左右两段文本即可实时对比"},
                                         )
                                         .render(&p),
                                     )
                                     .into_any_element()
                             } else {
-                                div()
-                                    .id("diff-lines-scroll")
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .py(px(4.))
-                                    .font_family(font_mono())
-                                    .text_size(px(TEXT_SM))
-                                    .children(self.lines.iter().enumerate().map(|(i, line)| {
+                                uniform_list("diff-lines-scroll",self.lines.len(),cx.processor(move |this,range:std::ops::Range<usize>,_,_|{
+                                    range.filter_map(|i|this.lines.get(i).map(|line|(i,line))).map(|(i,line)|{
                                         let (bg, marker, marker_color) = match line.tag {
                                             DiffTag::Equal => (
                                                 Hsla::transparent_black(),
@@ -393,11 +493,14 @@ impl Render for DiffView {
                                             .unwrap_or_else(|| "    ".into());
                                         div()
                                             .id(("dl", i))
+                                            .h(px(22.)).font_family(font_mono()).text_size(px(TEXT_SM)).overflow_hidden().whitespace_nowrap()
                                             .flex()
                                             .items_start()
                                             .gap(px(8.))
                                             .px(px(10.))
                                             .py(px(1.5))
+                                            .border_l_2()
+                                            .border_color(if this.changes.get(this.active_change)==Some(&i){p.brand_text}else{Hsla::transparent_black()})
                                             .bg(bg)
                                             .child(
                                                 div()
@@ -434,7 +537,8 @@ impl Render for DiffView {
                                                         line.text.clone()
                                                     }),
                                             )
-                                    }))
+                                    }).collect::<Vec<_>>()
+                                    })).track_scroll(&self.scroll).flex_1().min_h_0().w_full()
                                     .into_any_element()
                             }),
                     ),
@@ -442,5 +546,40 @@ impl Render for DiffView {
             .when_some(self.toast.active().cloned(), |el, t| {
                 el.child(render_toast_overlay(&t, 60.0, &p))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{change_starts, compute_line_diff};
+    #[test]
+    fn navigate_replacements_as_a_single_change() {
+        let (lines, _) = compute_line_diff("a\nb\nc\nd\n", "x\ny\nc\nz\n");
+        assert_eq!(change_starts(&lines), [0, 5]);
+        assert!(change_starts(&compute_line_diff("a", "a").0).is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod interaction_tests {
+    use crate::ui_tests::{app, render};
+    #[test]
+    fn f3_and_shift_f3_move_between_change_groups() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::DiffView::new(
+                Some("a\nb\nc".into()),
+                Some("A\nb\nC".into()),
+                false,
+                false,
+                w,
+                cx,
+            )
+        });
+        cx.update(|_, cx| assert_eq!(view.read(cx).changes.len(), 2));
+        cx.simulate_keystrokes("f3");
+        cx.update(|_, cx| assert_eq!(view.read(cx).active_change, 1));
+        cx.simulate_keystrokes("shift-f3");
+        cx.update(|_, cx| assert_eq!(view.read(cx).active_change, 0));
     }
 }

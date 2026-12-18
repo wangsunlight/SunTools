@@ -1,30 +1,35 @@
-name = "SunTools"
+name = "suntools"
+productName = "SunTools"
 outDir = "./dist"
+binariesDir = "./target/release"
 identifier = "dev.suntools.app"
 version = "0.1.0"
-description = "Cross-platform pure-Rust (GPUI) productivity launcher and developer/office tool platform"
-longDescription = "SunTools is a fast, local-first, GPU-accelerated productivity launcher and extensible tool platform written in Rust with GPUI. Includes smart search with Chinese pinyin matching, app launcher, JSON toolkit, screenshot & pin with annotations, crypto/encoding (including SM3/SM4), fast file search, inline calculator, and timestamp tools."
-homepage = "https://github.com/suntools-dev/SunTools"
-license = "Apache-2.0"
+description = "Cross-platform, local-first productivity launcher and utility suite"
+longDescription = "SunTools is a local-first desktop productivity launcher and utility suite for Windows and macOS. Includes fuzzy search with Chinese pinyin matching, app launcher, smart clipboard detection, screenshot and pinning with annotations, offline OCR, JSON toolkit, crypto and encoding (including SM3/SM4), regex tester, text/JSON diff, fast file search, inline utilities, and timestamp conversion."
+homepage = "https://github.com/wangsunlight/SunTools"
+licenseFile = "LICENSE"
 authors = ["SunTools Contributors"]
-icons = ["assets/icon.png"]
-formats = ["nsis", "wix", "app", "dmg"]
-beforePackagingCommand = "cargo build --release -p suntools-app"
+publisher = "SunTools Contributors"
+copyright = "Copyright (c) 2026 SunTools Contributors"
+category = "Productivity"
+icons = ["assets/icon.ico", "assets/icon.png"]
+formats = ["nsis", "app", "dmg"]
+beforePackagingCommand = "cargo build --locked --release -p suntools-app"
 
 [[binaries]]
-path = "target/release/suntools"
+path = "suntools"
 main = true
 
 [macos]
 minimumSystemVersion = "12.0"
 infoPlistPath = "assets/macos-info.plist"
 frameworks = []
-dmg = { windowSize = { width = 600, height = 400 } }
+
+[dmg]
+windowSize = { width = 600, height = 400 }
 
 [nsis]
 displayLanguageSelector = true
 installMode = "currentUser"
+installerIcon = "assets/icon.ico"
 languages = ["SimpChinese", "English"]
-
-[wix]
-language = ["en-US", "zh-CN"]

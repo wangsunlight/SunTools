@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
 use suntools_tools::regex_tool::{
-    REGEX_TEMPLATES, RegexFlags, RegexMatch, replace_regex, run_regex,
+    REGEX_TEMPLATES, RegexFlags, RegexMatch, RegexReport, all_matches, evaluate,
 };
 
 const SAMPLE_PATTERN: &str = r"(?P<user>[a-zA-Z0-9._%+-]+)@(?P<host>[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})";
@@ -27,12 +27,22 @@ pub struct RegexView {
     show_replace: bool,
     matches: Vec<RegexMatch>,
     replaced: String,
+    total: usize,
+    pending: bool,
+    compute: Option<Task<()>>,
+    export: Option<Task<()>>,
     error: Option<String>,
     toast: ToastState,
     _subs: Vec<Subscription>,
 }
 
 impl RegexView {
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.pattern.read(cx).is_composing()
+            || self.sample.read(cx).is_composing()
+            || self.replacement.read(cx).is_composing()
+    }
+
     pub fn new(
         initial_pattern: Option<String>,
         initial_text: Option<String>,
@@ -84,6 +94,10 @@ impl RegexView {
             show_replace: false,
             matches: Vec::new(),
             replaced: String::new(),
+            total: 0,
+            pending: false,
+            compute: None,
+            export: None,
             error: None,
             toast: ToastState::default(),
             _subs: vec![sub_p, sub_r, sub_s],
@@ -100,17 +114,38 @@ impl RegexView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let changed = pattern.is_some() || text.is_some();
         if let Some(p) = pattern {
             self.pattern.update(cx, |s, cx| s.set_value(p, window, cx));
         }
         if let Some(t) = text {
             self.sample.update(cx, |s, cx| s.set_value(t, window, cx));
         }
-        self.recompute(cx);
+        if changed {
+            self.recompute(cx);
+        }
         self.pattern.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    pub fn snapshot(&self, cx: &App) -> (String, String) {
+    pub fn detach(&self, cx: &App) -> super::ToolBuilder {
+        let (pattern, text) = self.snapshot(cx);
+        let (flags, show_replace) = (self.flags, self.show_replace);
+        let replacement = self.replacement.read(cx).value().to_string();
+        Box::new(move |window, cx| {
+            cx.new(|cx| {
+                let mut view = Self::new(Some(pattern), Some(text), false, window, cx);
+                view.flags = flags;
+                view.show_replace = show_replace;
+                view.replacement
+                    .update(cx, |s, cx| s.set_value(replacement, window, cx));
+                view.recompute(cx);
+                view
+            })
+            .into()
+        })
+    }
+
+    fn snapshot(&self, cx: &App) -> (String, String) {
         (
             self.pattern.read(cx).value().to_string(),
             self.sample.read(cx).value().to_string(),
@@ -120,24 +155,59 @@ impl RegexView {
     fn recompute(&mut self, cx: &mut Context<Self>) {
         let pat = self.pattern.read(cx).value().to_string();
         let txt = self.sample.read(cx).value().to_string();
-        match run_regex(&pat, &txt, self.flags) {
-            Ok(hits) => {
-                self.matches = hits;
+        self.compute = None;
+        self.export = None;
+        let flags = self.flags;
+        let replacement = self
+            .show_replace
+            .then(|| self.replacement.read(cx).value().to_string());
+        let large = pat.len() > 128 || txt.len() > 4096 || replacement.is_some();
+        let calculate = move || evaluate(&pat, &txt, flags, replacement.as_deref());
+        if large {
+            self.matches.clear();
+            self.replaced.clear();
+            self.total = 0;
+            self.error = None;
+            self.pending = true;
+            self.compute = Some(super::background(cx, true, calculate, Self::set_result));
+            cx.notify();
+        } else {
+            self.set_result(calculate(), cx);
+        }
+    }
+
+    fn set_result(&mut self, result: Result<RegexReport, String>, cx: &mut Context<Self>) {
+        self.pending = false;
+        let report = match result {
+            Ok(report) => {
                 self.error = None;
-                if self.show_replace {
-                    let rep = self.replacement.read(cx).value().to_string();
-                    self.replaced = replace_regex(&pat, &txt, &rep, self.flags).unwrap_or(txt);
-                } else {
-                    self.replaced.clear();
-                }
+                report
             }
             Err(err) => {
-                self.matches.clear();
-                self.replaced.clear();
                 self.error = Some(err);
+                RegexReport::default()
             }
-        }
+        };
+        self.matches = report.matches;
+        self.total = report.total;
+        self.replaced = report.replaced;
         cx.notify();
+    }
+
+    fn copy_matches(&mut self, cx: &mut Context<Self>) {
+        let (pattern, text) = self.snapshot(cx);
+        let flags = self.flags;
+        self.export = Some(super::background(
+            cx,
+            false,
+            move || all_matches(&pattern, &text, flags),
+            |this, result, cx| match result
+                .and_then(|s| copy_text_to_clipboard(&s).map_err(|e| e.to_string()))
+            {
+                Ok(()) => this.show_toast(ToastKind::Success, "已复制全部匹配", cx),
+                Err(e) => this.show_toast(ToastKind::Error, e, cx),
+            },
+        ));
     }
 
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -158,7 +228,7 @@ impl RegexView {
 impl Render for RegexView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let match_count = self.matches.len();
+        let match_count = self.total;
 
         div()
             .relative()
@@ -181,7 +251,7 @@ impl Render for RegexView {
                             )
                             .when(self.error.is_none() && match_count > 0, |el| {
                                 el.child(status_badge(
-                                    format!("{match_count} 处匹配"),
+                                    if !self.show_replace && match_count>self.matches.len() {format!("{match_count} 处 · 预览前 {}",self.matches.len())} else {format!("{match_count} 处匹配")},
                                     p.success,
                                     p.success_soft,
                                 ))
@@ -311,13 +381,14 @@ impl Render for RegexView {
                                 .child(
                                     apple_filled_btn("re-copy-rep", "复制替换结果", &p).on_click(
                                         cx.listener(|t, _, _, cx| {
+                                            if t.pending || t.error.is_some() {return;}
                                             if copy_text_to_clipboard(&t.replaced).is_ok() {
                                                 t.show_toast(
                                                     ToastKind::Success,
                                                     "已复制替换结果",
                                                     cx,
                                                 );
-                                            }
+                                            } else {t.show_toast(ToastKind::Error,"复制失败，请重试",cx);}
                                         }),
                                     ),
                                 ),
@@ -391,25 +462,12 @@ impl Render for RegexView {
                                                         .h(px(22.))
                                                         .text_size(px(TEXT_2XS))
                                                         .on_click(cx.listener(|t, _, _, cx| {
-                                                            let joined = t
-                                                                .matches
-                                                                .iter()
-                                                                .map(|m| m.text.as_str())
-                                                                .collect::<Vec<_>>()
-                                                                .join("\n");
-                                                            if copy_text_to_clipboard(&joined).is_ok()
-                                                            {
-                                                                t.show_toast(
-                                                                    ToastKind::Success,
-                                                                    "已复制全部匹配",
-                                                                    cx,
-                                                                );
-                                                            }
+                                                            t.copy_matches(cx);
                                                         })),
                                                 )
                                             }),
                                     )
-                                    .child(if self.show_replace {
+                                    .child(if self.pending { div().p(px(12.)).child("正在匹配…").into_any_element() } else if self.show_replace {
                                         div()
                                             .id("re-rep-scroll")
                                             .flex_1()
@@ -470,7 +528,7 @@ impl Render for RegexView {
                                                                 "已复制匹配项",
                                                                 cx,
                                                             );
-                                                        }
+                                                        } else {t.show_toast(ToastKind::Error,"复制失败，请重试",cx);}
                                                     }))
                                                     .child(
                                                         div()
@@ -537,5 +595,42 @@ impl Render for RegexView {
             .when_some(self.toast.active().cloned(), |el, t| {
                 el.child(render_toast_overlay(&t, 60.0, &p))
             })
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod interaction_tests {
+    use crate::ui_tests::{app, render};
+    #[test]
+    fn detach_preserves_flags_replacement_and_cleared_text() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::RegexView::new(Some("a".into()), Some("example".into()), true, w, cx)
+        });
+        let build = cx.update(|w, cx| {
+            view.update(cx, |t, cx| {
+                t.flags.case_insensitive = true;
+                t.show_replace = true;
+                t.replacement.update(cx, |s, cx| s.set_value("abc", w, cx));
+                t.sample.update(cx, |s, cx| s.set_value("", w, cx));
+                t.detach(cx)
+            })
+        });
+        let (shell, cx) = render(&mut app, |w, cx| {
+            crate::views::DetachedToolShell::new(build, w, cx)
+        });
+        cx.update(|_, cx| {
+            let entity = shell
+                .read(cx)
+                .inner
+                .clone()
+                .downcast::<super::RegexView>()
+                .ok()
+                .unwrap();
+            let t = entity.read(cx);
+            assert!(t.flags.case_insensitive && t.show_replace);
+            assert_eq!(t.replacement.read(cx).value().to_string(), "abc");
+            assert_eq!(t.snapshot(cx), ("a".into(), String::new()));
+        });
     }
 }

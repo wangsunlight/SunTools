@@ -92,15 +92,30 @@ impl PinView {
                 .set_file_name(&name)
                 .add_filter("PNG", &["png"])
                 .save_file()
+                .map(|p| save_rgba(&img, &p))
         });
-        cx.spawn_in(window, async move |_, cx| {
-            let picked = rx.recv().await.ok().flatten();
-            let _ = cx.update(|window, _| set_native_topmost(window, true));
-            if let Some(p) = picked {
-                let _ = save_rgba(&img, &p);
-            }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.recv().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                set_native_topmost(window, true);
+                this.status_hint = match result {
+                    Ok(Some(Ok(()))) => Some("图片已保存".into()),
+                    Ok(None) => None,
+                    _ => Some("保存失败，请更换目录后重试".into()),
+                };
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    fn copy_status(&mut self, result: anyhow::Result<()>, success: &str, cx: &mut Context<Self>) {
+        self.status_hint = Some(if result.is_ok() {
+            success.into()
+        } else {
+            "复制失败，请重试".into()
+        });
+        cx.notify();
     }
 
     fn enable_click_through(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,9 +146,8 @@ impl PinView {
                 this.ocr_busy = false;
                 match res {
                     Ok(txt) if !txt.trim().is_empty() => {
-                        let _ = copy_text_to_clipboard(&txt);
+                        this.copy_status(copy_text_to_clipboard(&txt), "已复制 OCR 识别文本", cx);
                         this.ocr_result = Some(txt);
-                        this.status_hint = Some("已复制 OCR 识别文本".into());
                     }
                     Ok(_) => {
                         this.status_hint = Some("未识别到文字".into());
@@ -303,10 +317,7 @@ impl Render for PinView {
                             .on_click({
                                 let img = Arc::clone(&rgba_cp);
                                 cx.listener(move |t, _, _, cx| {
-                                    if copy_image_to_clipboard(&img).is_ok() {
-                                        t.status_hint = Some("已复制图片".into());
-                                        cx.notify();
-                                    }
+                                    t.copy_status(copy_image_to_clipboard(&img),"已复制图片",cx);
                                 })
                             }),
                     )
@@ -369,7 +380,7 @@ impl Render for PinView {
                                         .text_size(px(TEXT_XS))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(dark_p.text)
-                                        .child("OCR 识别结果（已复制）"),
+                                        .child("OCR 识别结果"),
                                 )
                                 .child(
                                     Button::new("pin-ocr-x")
@@ -398,10 +409,10 @@ impl Render for PinView {
                                 Button::new("pin-ocr-cp")
                                     .xsmall()
                                     .primary()
-                                    .label("再次复制")
-                                    .on_click(move |_, _, _| {
-                                        let _ = copy_text_to_clipboard(&txt_cp);
-                                    }),
+                                    .label("复制文本")
+                                    .on_click(cx.listener(move |t, _, _,cx| {
+                                        t.copy_status(copy_text_to_clipboard(&txt_cp),"已复制 OCR 识别文本",cx);
+                                    })),
                             ),
                         ),
                 )
@@ -431,10 +442,8 @@ impl Render for PinView {
                         .child(
                             Self::menu_item("pm-cp", "复制图片", &dark_p).on_click(cx.listener(
                                 move |t, _, _, cx| {
-                                    let _ = copy_image_to_clipboard(&img_cp);
                                     t.context_menu = None;
-                                    t.status_hint = Some("已复制图片".into());
-                                    cx.notify();
+                                    t.copy_status(copy_image_to_clipboard(&img_cp),"已复制图片",cx);
                                 },
                             )),
                         )

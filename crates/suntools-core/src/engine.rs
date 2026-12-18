@@ -62,7 +62,7 @@ impl SunToolsEngine {
     }
 
     pub fn top_frecency_ids(&self, limit: usize) -> Vec<String> {
-        self.frecency.top_ids(limit)
+        self.frecency.top_home_ids(limit)
     }
 
     pub fn feature_item_by_id(&self, id: &str) -> Option<SearchItem> {
@@ -298,6 +298,15 @@ impl SunToolsEngine {
     /// Executes slower I/O-bound providers (such as file search) on a debounced worker thread.
     pub fn search_async_io(&self, input: &str, cancel: &AtomicBool) -> Vec<SearchItem> {
         let trimmed = input.trim();
+        self.search_io_pass(trimmed, cancel, false)
+    }
+
+    pub fn search_io_pass(
+        &self,
+        trimmed: &str,
+        cancel: &AtomicBool,
+        preview: bool,
+    ) -> Vec<SearchItem> {
         if trimmed.len() < 2 || trimmed.len() > 256 || trimmed.starts_with('{') {
             return Vec::new();
         }
@@ -316,7 +325,12 @@ impl SunToolsEngine {
             if cancel.load(Ordering::Relaxed) {
                 return Vec::new();
             }
-            for mut item in provider.query(trimmed, cancel) {
+            let hits = if preview {
+                provider.query_preview(trimmed, cancel)
+            } else {
+                provider.query(trimmed, cancel)
+            };
+            for mut item in hits {
                 item.score += self.frecency.bonus(&item.id) * 0.5;
                 results.push(item);
             }

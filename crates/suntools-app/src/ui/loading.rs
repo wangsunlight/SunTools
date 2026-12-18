@@ -15,6 +15,13 @@ pub struct DelayedLoader {
 }
 
 impl DelayedLoader {
+    pub fn reset(&mut self) {
+        self.token += 1;
+        self.busy = false;
+        self.visible = false;
+        self.shown_at = None;
+    }
+
     pub fn begin(&mut self) -> u64 {
         self.token += 1;
         self.busy = true;
@@ -61,6 +68,10 @@ impl DelayedLoader {
         } else {
             false
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 
     pub fn is_visible(&self) -> bool {
@@ -143,4 +154,57 @@ pub fn preview_skeleton() -> Div {
                 .h(px(12.))
                 .rounded(px(RADIUS_CHIP)),
         )
+}
+
+/// Keep index counters current while the scanner is active. One timer per
+/// visible view, stopped on completion or when the view is dropped.
+#[derive(Default)]
+pub(crate) struct IndexProgress(Option<Task<()>>);
+
+impl IndexProgress {
+    pub(crate) fn watch<V: 'static>(&mut self, running: bool, cx: &mut Context<V>) {
+        if !running {
+            self.0 = None;
+            return;
+        }
+        if self.0.is_some() {
+            return;
+        }
+        self.0 = Some(cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(Duration::from_millis(750)).await;
+                if !matches!(
+                    this.update(cx, |_, cx| {
+                        cx.notify();
+                        cx.global::<crate::state::AppState>()
+                            .files
+                            .status()
+                            .indexing
+                    }),
+                    Ok(true)
+                ) {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DelayedLoader;
+    #[test]
+    fn cleared_requests_cannot_show_or_hide_a_later_loader() {
+        let mut state = DelayedLoader::default();
+        let a = state.begin();
+        state.reset();
+        let b = state.begin();
+        assert!(!state.on_delay_elapsed(a));
+        assert!(state.on_delay_elapsed(b));
+        assert!(state.finish(a).is_none());
+        assert!(state.is_busy() && state.is_visible());
+        assert!(!state.hide_if(a));
+        state.reset();
+        assert!(!state.is_visible() && !state.is_busy());
+    }
 }

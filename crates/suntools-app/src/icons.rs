@@ -1,7 +1,10 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
+use std::sync::{Arc, LazyLock};
 use suntools_plugin::ItemKind;
+
+pub(crate) const SMALL_ICON_PNG: &[u8] = include_bytes!("../../../assets/tray.png");
 
 pub fn resolve_icon(name: Option<&str>) -> LucideIcon {
     match name.unwrap_or("sparkles") {
@@ -78,23 +81,11 @@ pub fn render_tinted_badge(size_px: f32, accent_hex: u32, icon: LucideIcon, is_d
         .child(Icon::new(icon).size(px(icon_sz)).text_color(tint))
 }
 
-/// Crisp SunTools brand mark tile.
-pub fn render_app_logo_tile(size_px: f32) -> Div {
-    let radius = (size_px * 0.26).clamp(4.0, 7.0).round();
-    let icon_sz = (size_px * 0.56).round();
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(size_px))
-        .rounded(px(radius))
-        .bg(rgb(0x2563EB))
-        .flex_shrink_0()
-        .child(
-            Icon::new(LucideIcon::Sun)
-                .size(px(icon_sz))
-                .text_color(rgb(0xFFFFFF)),
-        )
+/// Share the small, pixel-aligned mark with the system tray.
+pub fn render_app_logo_tile(size_px: f32) -> impl IntoElement {
+    static LOGO: LazyLock<Arc<Image>> =
+        LazyLock::new(|| Arc::new(Image::from_bytes(ImageFormat::Png, SMALL_ICON_PNG.to_vec())));
+    img(Arc::clone(&LOGO)).size(px(size_px)).flex_shrink_0()
 }
 
 /// Renders a sized badge for a search item or clipboard banner (solid swatch for HEX colors).

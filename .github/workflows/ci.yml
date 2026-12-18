@@ -3,8 +3,29 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README_EN.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README_EN.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +41,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Check version sync
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import pathlib, sys, tomllib
+          c = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          p = tomllib.loads(pathlib.Path("Packager.toml").read_text(encoding="utf-8"))["version"]
+          if c != p:
+              sys.exit(f"Version mismatch: Cargo.toml={c!r}, Packager.toml={p!r}")
+          print(f"Version OK: {c}")
+          '@ | python -
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -35,7 +70,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --features suntools-app/ui-tests -- -D warnings
 
-      - name: Run unit tests
-        run: cargo test --workspace
+      - name: Run unit and headless UI tests
+        run: cargo test --workspace --locked --features suntools-app/ui-tests

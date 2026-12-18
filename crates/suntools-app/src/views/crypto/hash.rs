@@ -1,0 +1,320 @@
+use super::*;
+
+impl CryptoView {
+    pub(super) fn pick_and_hash_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_embedded = self.embedded;
+        if was_embedded {
+            set_native_topmost(window, false);
+        }
+        let rx = spawn_native_dialog(|| rfd::FileDialog::new().pick_file());
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.recv().await.ok().flatten();
+            if was_embedded {
+                let _ = cx.update(|window, _| {
+                    set_native_topmost(window, true);
+                });
+            }
+            let Some(path) = picked else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.hash_file(path, cx));
+        })
+        .detach();
+    }
+
+    pub(super) fn hash_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let id = self.hash.begin(path.clone());
+        self.inline_err = None;
+        self.hash_task = Some(crate::views::background(
+            cx,
+            false,
+            move || hash_all_file(&path),
+            move |this, result, cx| {
+                let Some(result) = this.hash.finish(id, result) else {
+                    return;
+                };
+                match result {
+                    Ok(()) => this.show_toast(ToastKind::Success, "文件哈希计算完成", cx),
+                    Err(err) => {
+                        this.inline_err = Some(format!("读取失败，请重试或选择其他文件。{err}"));
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        cx.notify();
+    }
+
+    #[inline(never)]
+    pub(super) fn render_hash_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let expected = self
+            .expected_hash
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let rows = self.hash.digests.clone();
+        let has_expected = !expected.is_empty();
+        let any_match = has_expected && rows.iter().any(|(_, v)| v.eq_ignore_ascii_case(&expected));
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                apple_tool_header(self.embedded, &p)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_MD + 0.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("哈希校验"),
+                            )
+                            .child(
+                                with_tip(
+                                    apple_filled_btn("pick-file", "选择文件", &p),
+                                    if cfg!(target_os = "macos") {
+                                        "选择文件  ⌘O"
+                                    } else {
+                                        "选择文件  Ctrl+O"
+                                    },
+                                )
+                                .on_click(cx.listener(|t, _, w, cx| t.pick_and_hash_file(w, cx))),
+                            )
+                            .when(
+                                self.hash.path().is_some() && !self.hash.pending && rows.is_empty(),
+                                |el| {
+                                    el.child(apple_ghost_btn("retry-file", "重试", &p).on_click(
+                                        cx.listener(|t, _, _, cx| {
+                                            if let Some(path) = t.hash.path() {
+                                                t.hash_file(path.to_owned(), cx);
+                                            }
+                                        }),
+                                    ))
+                                },
+                            )
+                            .when_some(
+                                self.hash.path().map(|path| {
+                                    path.file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned()
+                                }),
+                                |el, name| {
+                                    el.child(status_badge(
+                                        format!("文件：{name}"),
+                                        p.text_secondary,
+                                        p.fill_secondary,
+                                    ))
+                                    .child(
+                                        apple_ghost_btn("clr-file", "切回文本", &p)
+                                            .h(px(24.))
+                                            .text_size(px(TEXT_XS))
+                                            .on_click(cx.listener(|t, _, w, cx| {
+                                                t.hash_task = None;
+                                                t.hash.reset();
+                                                t.focus_input(w, cx);
+                                                t.inline_err = None;
+                                                t.recompute_auto(cx);
+                                            })),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(div().flex().items_center().when(
+                        has_expected && !self.hash.pending && !rows.is_empty(),
+                        |el| {
+                            el.child(if any_match {
+                                status_badge("校验匹配", p.success, p.success_soft)
+                            } else {
+                                status_badge("校验不匹配", p.danger, p.danger_soft)
+                            })
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(SPACE_5))
+                    .gap(px(SPACE_4))
+                    .child(
+                        apple_field_shell(&p)
+                            .w_full()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.expected_hash)
+                                        .small()
+                                        .appearance(false)
+                                        .cleanable(true),
+                                ),
+                            ),
+                    )
+                    .when_some(self.inline_err.clone(), |el, e| {
+                        el.child(inline_error(e, &p))
+                    })
+                    .when(self.hash.path().is_none(), |el| {
+                        el.child(
+                            surface_card(&p)
+                                .p_0()
+                                .h(px(110.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .h(px(30.))
+                                        .pl(px(14.))
+                                        .pr(px(8.))
+                                        .border_b_1()
+                                        .border_color(p.border_subtle)
+                                        .child(section_label("待计算文本", &p))
+                                        .child(
+                                            apple_ghost_btn("clr-h-in", "清空", &p)
+                                                .h(px(22.))
+                                                .px(px(7.))
+                                                .text_size(px(TEXT_XS))
+                                                .on_click(cx.listener(|t, _, w, cx| {
+                                                    t.clear_input(w, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div().flex_1().min_h_0().px(px(10.)).py(px(4.)).child(
+                                        Textarea::new(&self.input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .h_full(),
+                                    ),
+                                ),
+                        )
+                    })
+                    .child(
+                        surface_card(&p).p_0().flex_1().min_h_0().child(
+                            div()
+                                .id("hash-rows-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .when(self.hash.pending, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(SPACE_2))
+                                            .size_full()
+                                            .text_size(px(TEXT_SM))
+                                            .text_color(p.text_muted)
+                                            .child(Spinner::new().small())
+                                            .child(if self.hash.path().is_some() {
+                                                "正在读取文件并计算摘要…"
+                                            } else {
+                                                "正在计算文本摘要…"
+                                            }),
+                                    )
+                                })
+                                .when(!self.hash.pending && rows.is_empty(), |el| {
+                                    el.child(
+                                        EmptyState::new(
+                                            EmptyStateKind::FirstUse,
+                                            EmptyStateSize::Page,
+                                            LucideIcon::Hash,
+                                            "等待输入或选择文件",
+                                        )
+                                        .description(
+                                            "单次计算 MD5、SHA-1、SHA-256、SHA-512、SM3 与 CRC32。",
+                                        )
+                                        .action(
+                                            apple_filled_btn("empty-pick", "选择文件", &p)
+                                                .on_click(cx.listener(|t, _, w, cx| {
+                                                    t.pick_and_hash_file(w, cx);
+                                                })),
+                                        )
+                                        .render(&p),
+                                    )
+                                })
+                                .when(!self.hash.pending && !rows.is_empty(), |el| {
+                                    el.child(div().flex().flex_col().children(
+                                        rows.into_iter().enumerate().map(|(i, (algo, digest))| {
+                                            let matched = has_expected
+                                                && digest.eq_ignore_ascii_case(&expected);
+                                            let d_cp = digest.clone();
+                                            let d_row = digest.clone();
+                                            let hover_bg = p.surface_hover;
+                                            div()
+                                                .id(("h-row", i))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(SPACE_3))
+                                                .h(px(40.))
+                                                .px(px(14.))
+                                                .when(i > 0, |d| {
+                                                    d.border_t_1().border_color(p.border_subtle)
+                                                })
+                                                .when(matched, |d| d.bg(p.success_soft))
+                                                .when(!matched, |d| {
+                                                    d.hover(move |s| s.bg(hover_bg))
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |t, _, _, cx| {
+                                                    t.copy_with_toast(algo, &d_row, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .w(px(108.))
+                                                        .flex_shrink_0()
+                                                        .text_size(px(TEXT_SM))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if matched {
+                                                            p.success
+                                                        } else {
+                                                            p.text_muted
+                                                        })
+                                                        .child(algo),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .font_family(font_mono())
+                                                        .text_size(px(TEXT_SM))
+                                                        .text_color(p.text)
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .child(digest),
+                                                )
+                                                .child(
+                                                    with_tip(
+                                                        apple_icon_btn(
+                                                            ("cp-h", i),
+                                                            LucideIcon::Copy,
+                                                            &p,
+                                                        ),
+                                                        format!("复制 {algo}"),
+                                                    )
+                                                    .on_click(cx.listener(move |t, _, _, cx| {
+                                                        t.copy_with_toast(algo, &d_cp, cx);
+                                                    })),
+                                                )
+                                        }),
+                                    ))
+                                }),
+                        ),
+                    ),
+            )
+    }
+}

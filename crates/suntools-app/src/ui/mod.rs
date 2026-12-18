@@ -1,5 +1,6 @@
 pub mod empty_state;
 pub mod loading;
+pub(crate) use loading::IndexProgress;
 pub mod toast;
 
 pub use empty_state::{EmptyState, EmptyStateKind, EmptyStateSize};
@@ -810,4 +811,41 @@ pub fn place_following_cursor(
         raw_x.clamp(pad, (vw - box_w - pad).max(pad)),
         raw_y.clamp(pad, (vh - box_h - pad).max(pad)),
     )
+}
+
+/// Arrow keys wrap, whereas paging stops at the first or last result.
+pub(crate) fn result_index(current: usize, len: usize, key: &str, rows: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let i = current.min(len - 1);
+    let page = rows.saturating_sub(1).max(1);
+    Some(match key {
+        "up" => {
+            if i == 0 {
+                len - 1
+            } else {
+                i - 1
+            }
+        }
+        "down" => (i + 1) % len,
+        "pageup" => i.saturating_sub(page),
+        "pagedown" => i.saturating_add(page).min(len - 1),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::result_index;
+    #[test]
+    fn paging_keeps_one_row_of_context_and_does_not_wrap() {
+        assert_eq!(result_index(0, 0, "down", 5), None);
+        assert_eq!(result_index(0, 10, "up", 5), Some(9));
+        assert_eq!(result_index(9, 10, "down", 5), Some(0));
+        assert_eq!(result_index(2, 10, "pagedown", 5), Some(6));
+        assert_eq!(result_index(9, 10, "pagedown", 5), Some(9));
+        assert_eq!(result_index(1, 10, "pageup", 5), Some(0));
+        assert_eq!(result_index(1, 10, "left", 5), None);
+    }
 }

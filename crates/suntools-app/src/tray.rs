@@ -1,10 +1,9 @@
+use crate::icons::SMALL_ICON_PNG;
 use crate::state::AppEvent;
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-const TRAY_PNG: &[u8] = include_bytes!("../../../assets/tray.png");
 
 const ID_OPEN: &str = "tray.open";
 const ID_SCREENSHOT: &str = "tray.screenshot";
@@ -21,7 +20,7 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn new(events_tx: Sender<AppEvent>) -> Result<Self> {
-        let img = image::load_from_memory(TRAY_PNG)
+        let img = image::load_from_memory(SMALL_ICON_PNG)
             .context("failed to decode embedded tray icon")?
             .to_rgba8();
         let (w, h) = img.dimensions();

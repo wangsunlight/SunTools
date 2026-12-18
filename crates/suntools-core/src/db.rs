@@ -3,16 +3,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const SCHEMA_V1: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 3000;
-
-CREATE TABLE IF NOT EXISTS schema_meta (
-    version INTEGER PRIMARY KEY
-);
-
+const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -33,11 +24,13 @@ CREATE TABLE IF NOT EXISTS file_index (
     ext TEXT NOT NULL DEFAULT '',
     size INTEGER NOT NULL DEFAULT 0,
     modified_at INTEGER NOT NULL DEFAULT 0,
-    is_dir INTEGER NOT NULL DEFAULT 0
+    is_dir INTEGER NOT NULL DEFAULT 0,
+    scan_gen INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_file_index_ext ON file_index(ext);
 CREATE INDEX IF NOT EXISTS idx_file_index_name ON file_index(name);
+CREATE INDEX IF NOT EXISTS idx_file_index_scan_gen ON file_index(scan_gen);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS file_index_fts USING fts5(
     name,
@@ -49,21 +42,41 @@ CREATE VIRTUAL TABLE IF NOT EXISTS file_index_fts USING fts5(
     tokenize='unicode61 remove_diacritics 1'
 );
 
+CREATE VIRTUAL TABLE IF NOT EXISTS file_substrings USING fts5(
+    name,
+    name_pinyin,
+    name_initials,
+    content='file_index',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
 CREATE TRIGGER IF NOT EXISTS file_index_ai AFTER INSERT ON file_index BEGIN
     INSERT INTO file_index_fts(rowid, name, name_pinyin, name_initials, path)
     VALUES (new.id, new.name, new.name_pinyin, new.name_initials, new.path);
+    INSERT INTO file_substrings(rowid, name, name_pinyin, name_initials)
+    VALUES (new.id, new.name, new.name_pinyin, new.name_initials);
 END;
 
 CREATE TRIGGER IF NOT EXISTS file_index_ad AFTER DELETE ON file_index BEGIN
     INSERT INTO file_index_fts(file_index_fts, rowid, name, name_pinyin, name_initials, path)
     VALUES ('delete', old.id, old.name, old.name_pinyin, old.name_initials, old.path);
+    INSERT INTO file_substrings(file_substrings, rowid, name, name_pinyin, name_initials)
+    VALUES ('delete', old.id, old.name, old.name_pinyin, old.name_initials);
 END;
 
-CREATE TRIGGER IF NOT EXISTS file_index_au AFTER UPDATE ON file_index BEGIN
+-- Updating only a file's scan generation or metadata leaves both indexes intact.
+CREATE TRIGGER IF NOT EXISTS file_index_au AFTER UPDATE ON file_index
+WHEN old.name != new.name OR old.name_pinyin != new.name_pinyin
+  OR old.name_initials != new.name_initials OR old.path != new.path BEGIN
     INSERT INTO file_index_fts(file_index_fts, rowid, name, name_pinyin, name_initials, path)
     VALUES ('delete', old.id, old.name, old.name_pinyin, old.name_initials, old.path);
+    INSERT INTO file_substrings(file_substrings, rowid, name, name_pinyin, name_initials)
+    VALUES ('delete', old.id, old.name, old.name_pinyin, old.name_initials);
     INSERT INTO file_index_fts(rowid, name, name_pinyin, name_initials, path)
     VALUES (new.id, new.name, new.name_pinyin, new.name_initials, new.path);
+    INSERT INTO file_substrings(rowid, name, name_pinyin, name_initials)
+    VALUES (new.id, new.name, new.name_pinyin, new.name_initials);
 END;
 "#;
 
@@ -75,27 +88,30 @@ pub struct Database {
 }
 
 impl Database {
-    /// Opens or creates a SQLite database on disk and runs idempotent migrations.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
-        let db = Self {
-            path: Some(path.to_path_buf()),
-            conn: Arc::new(Mutex::new(conn)),
-        };
-        db.migrate()?;
-        Ok(db)
+        Self::initialize(conn, Some(path.to_path_buf()))
     }
 
-    /// Opens an in-memory SQLite database (useful for unit tests).
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        let db = Self {
-            path: None,
+        Self::initialize(Connection::open_in_memory()?, None)
+    }
+
+    fn initialize(mut conn: Connection, path: Option<PathBuf>) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 3000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        tx.commit()?;
+        Ok(Self {
+            path,
             conn: Arc::new(Mutex::new(conn)),
-        };
-        db.migrate()?;
-        Ok(db)
+        })
     }
 
     /// Opens a dedicated read-only WAL connection for concurrent background searches
@@ -113,32 +129,6 @@ impl Database {
 
     pub fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().expect("sqlite mutex poisoned")
-    }
-
-    fn migrate(&self) -> Result<()> {
-        let conn = self.lock();
-        conn.execute_batch(SCHEMA_V1)?;
-        let current: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_meta", [], |r| r.get(0))
-            .optional()?
-            .flatten()
-            .unwrap_or(0);
-        if current < 1 {
-            conn.execute("INSERT OR IGNORE INTO schema_meta(version) VALUES (1)", [])?;
-        }
-        if current < 2 {
-            // Track rebuild generation so stale entries deleted from disk are pruned after a full scan.
-            let _ = conn.execute(
-                "ALTER TABLE file_index ADD COLUMN scan_gen INTEGER NOT NULL DEFAULT 0",
-                [],
-            );
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_file_index_scan_gen ON file_index(scan_gen)",
-                [],
-            )?;
-            conn.execute("INSERT OR IGNORE INTO schema_meta(version) VALUES (2)", [])?;
-        }
-        Ok(())
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -167,13 +157,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrations_are_idempotent() {
+    fn initializing_again_keeps_settings_and_usage_unchanged() {
         let db = Database::open_in_memory().unwrap();
-        db.migrate().unwrap();
-        db.migrate().unwrap();
         db.set_setting("k", "v1").unwrap();
+        {
+            let conn = db.lock();
+            conn.execute("INSERT INTO frecency VALUES ('app:editor', 3, 100)", [])
+                .unwrap();
+            let before = conn.total_changes();
+            conn.execute_batch(SCHEMA).unwrap();
+            assert_eq!(conn.total_changes(), before);
+        }
         assert_eq!(db.get_setting("k").unwrap().as_deref(), Some("v1"));
         db.set_setting("k", "v2").unwrap();
         assert_eq!(db.get_setting("k").unwrap().as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn fresh_database_keeps_both_search_indexes_in_sync() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.lock();
+        let hits = |word: &str| {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM file_index_fts WHERE file_index_fts MATCH ?1),
+                        (SELECT count(*) FROM file_substrings WHERE file_substrings MATCH ?1)",
+                [word],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        conn.execute(
+            "INSERT INTO file_index(path, name) VALUES ('one.txt', 'alpha')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(hits("alpha"), (1, 1));
+        assert_eq!(hits("lph"), (0, 1));
+        conn.execute("UPDATE file_index SET scan_gen = 1 WHERE scan_gen = 0", [])
+            .unwrap();
+        assert_eq!(hits("alpha"), (1, 1));
+        conn.execute(
+            "UPDATE file_index SET name = 'bravo' WHERE scan_gen = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(hits("alpha"), (0, 0));
+        assert_eq!(hits("bravo"), (1, 1));
+        conn.execute("DELETE FROM file_index WHERE scan_gen = 1", [])
+            .unwrap();
+        assert_eq!(hits("bravo"), (0, 0));
     }
 }

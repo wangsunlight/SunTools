@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">SunTools</title>
+  <defs>
+    <linearGradient id="midnight" x1="0.35" y1="0" x2="0.65" y2="1">
+      <stop stop-color="#213157"/>
+      <stop offset=".25" stop-color="#121D3A"/>
+      <stop offset=".7" stop-color="#0B122B"/>
+      <stop offset="1" stop-color="#070D21"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#6076A2"/>
+      <stop offset=".16" stop-color="#2E4066"/>
+      <stop offset="1" stop-color="#172039"/>
+    </linearGradient>
+    <linearGradient id="sun" gradientUnits="userSpaceOnUse" x1="176" y1="156" x2="334" y2="354">
+      <stop stop-color="#FFF453"/>
+      <stop offset=".31" stop-color="#FFD41B"/>
+      <stop offset=".66" stop-color="#FFA511"/>
+      <stop offset="1" stop-color="#FF6710"/>
+    </linearGradient>
+    <linearGradient id="rays" gradientUnits="userSpaceOnUse" x1="128" y1="98" x2="363" y2="421">
+      <stop stop-color="#FFEC3F"/>
+      <stop offset=".56" stop-color="#FFC51A"/>
+      <stop offset="1" stop-color="#FF9210"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#midnight)" stroke="url(#edge)" stroke-width="2"
+        d="M176 21H336C390 21 416 21 439 34C456 43 469 56 478 73C491 96 491 122 491 176
+           V336C491 390 491 416 478 439C469 456 456 469 439 478C416 491 390 491 336 491
+           H176C122 491 96 491 73 478C56 469 43 456 34 439C21 416 21 390 21 336
+           V176C21 122 21 96 34 73C43 56 56 43 73 34C96 21 122 21 176 21Z"/>
+  <path fill="none" stroke="url(#rays)" stroke-linecap="round" stroke-width="32"
+        d="M256 78V100 M256 412V434 M78 256H100 M412 256H434
+           M130 130L146 146 M366 366L382 382 M130 382L146 366 M366 146L382 130"/>
+  <!-- The arrow is cut out of the disc, exposing the tile underneath. -->
+  <path fill="url(#sun)"
+        d="M159.38 327.165A120 120 0 1 1 184.835 352.62
+           L286 251.456V273A18 18 0 0 0 322 273V208A18 18 0 0 0 304 190
+           H239A18 18 0 0 0 239 226H260.544Z"/>
+</svg>

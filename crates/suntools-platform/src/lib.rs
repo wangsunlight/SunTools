@@ -147,6 +147,35 @@ pub fn configure_overlay_window(handle: RawWindowHandle, screen_saver_level: boo
     let _ = (handle, screen_saver_level);
 }
 
+/// Switches a Windows overlay/pin window to a frameless `WS_POPUP` and pins it to exact physical
+/// virtual-screen coordinates (bypassing `SetWindowPlacement` workspace clamping and mixed-DPI
+/// `WM_DPICHANGED` resizing). Must be called outside GPUI's mutable `App` borrow.
+pub fn set_overlay_physical_bounds(
+    handle: RawWindowHandle,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    activate: bool,
+) {
+    #[cfg(target_os = "windows")]
+    windows::set_overlay_physical_bounds(handle, x, y, width, height, activate);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (handle, x, y, width, height, activate);
+}
+
+/// Returns the mouse cursor position in physical virtual-screen coordinates on Windows.
+pub fn cursor_screen_position() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::cursor_screen_position()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Enables or disables mouse click-through on an overlay/pin window.
 pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
     #[cfg(target_os = "windows")]
@@ -236,10 +265,42 @@ pub fn is_clipboard_concealed() -> bool {
     {
         windows::is_clipboard_concealed()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_clipboard_concealed()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         false
     }
+}
+
+fn ignored_source(sources: impl IntoIterator<Item = String>, ignored: &[String]) -> bool {
+    sources.into_iter().any(|source| {
+        let name = source.to_lowercase();
+        ignored.iter().any(|rule| {
+            let rule = rule.trim().to_lowercase();
+            let rule = rule.strip_suffix(".exe").unwrap_or(&rule);
+            !rule.is_empty() && name.contains(rule)
+        })
+    })
+}
+
+/// Use both the last foreground app and the actual clipboard owner when available.
+pub fn clipboard_source_ignored(ignored: &[String]) -> bool {
+    if ignored.is_empty() {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    let owner = windows::clipboard_owner_app_name();
+    #[cfg(not(target_os = "windows"))]
+    let owner = None;
+    ignored_source(
+        [owner, previous_foreground_app_name()]
+            .into_iter()
+            .flatten(),
+        ignored,
+    )
 }
 
 /// Discovers installed desktop applications using default locations only.
@@ -426,5 +487,23 @@ pub fn open_screen_recording_settings() -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::ignored_source;
+    #[test]
+    fn clipboard_owner_and_previous_window_are_both_checked() {
+        let ignored = vec![" PasswordTool.exe ".into(), String::new()];
+        assert!(ignored_source(
+            ["passwordtool".into(), "editor".into()],
+            &ignored
+        ));
+        assert!(ignored_source(
+            ["editor".into(), "PasswordTool".into()],
+            &ignored
+        ));
+        assert!(!ignored_source(["editor".into()], &ignored));
     }
 }

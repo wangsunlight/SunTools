@@ -120,6 +120,11 @@ pub trait ToolProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Cheap results for providers with a deferred substring pass.
+    fn query_preview(&self, _input: &str, _cancel: &AtomicBool) -> Vec<SearchItem> {
+        Vec::new()
+    }
+
     /// Indicates whether this provider performs potentially slow I/O (e.g. file search)
     /// and should be dispatched on a debounced background search phase.
     fn is_async_io(&self) -> bool {

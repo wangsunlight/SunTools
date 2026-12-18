@@ -15,7 +15,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["SunTools Contributors"]
-repository = "https://github.com/suntools-dev/SunTools"
+repository = "https://github.com/wangsunlight/SunTools"
 
 [workspace.dependencies]
 # Internal crates
@@ -34,7 +34,7 @@ smallvec = "1.13"
 # Core utilities
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -96,6 +96,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Shutdown",
@@ -123,6 +124,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImage",
     "NSImageRep",
     "NSResponder",
+    "NSPasteboard",
     "NSRunningApplication",
     "NSScreen",
     "NSView",

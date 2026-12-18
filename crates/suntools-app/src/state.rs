@@ -18,6 +18,7 @@ use suntools_tools::crypto_tool::EncodingKind;
 pub enum AppEvent {
     ToggleLauncher,
     ShowLauncher,
+    OpenTool(ActiveTool),
     StartScreenshot,
     PinClipboard,
     ToggleAllPins,
@@ -227,22 +228,21 @@ impl AppState {
 
     pub fn save_config(&self, cfg: AppConfig, cx: &mut App) -> Result<()> {
         let prev = self.engine.config();
-        self.engine.update_config(cfg.clone())?;
+        save_with_auto_launch(prev.auto_start, cfg.auto_start, sync_auto_launch, || {
+            self.engine.update_config(cfg.clone())
+        })?;
         apply_theme(cfg.theme, cx);
         self.files
             .set_use_everything(cfg.use_everything_if_available);
         self.files.set_max_results(cfg.max_file_results);
-        if prev.index_roots != cfg.index_roots {
-            self.files.set_roots(cfg.index_roots.clone());
-        } else if prev.ignored_index_dirs != cfg.ignored_index_dirs {
-            self.files.set_extra_ignored(cfg.ignored_index_dirs.clone());
+        if prev.index_roots != cfg.index_roots || prev.ignored_index_dirs != cfg.ignored_index_dirs
+        {
+            self.files
+                .set_scope(cfg.index_roots.clone(), cfg.ignored_index_dirs.clone());
         }
         if prev.extra_app_dirs != cfg.extra_app_dirs {
             self.apps.set_extra_dirs(cfg.extra_app_dirs.clone());
             let _ = self.events_tx.try_send(AppEvent::RescanApps);
-        }
-        if prev.auto_start != cfg.auto_start {
-            let _ = sync_auto_launch(cfg.auto_start);
         }
         if prev.launcher_hotkey != cfg.launcher_hotkey
             || prev.screenshot_hotkey != cfg.screenshot_hotkey
@@ -321,7 +321,28 @@ pub fn apply_native_chrome(window: &Window, is_dark: bool, round_corners: bool) 
     }
 }
 
-pub fn sync_auto_launch(enabled: bool) -> Result<()> {
+fn save_with_auto_launch(
+    previous: bool,
+    enabled: bool,
+    sync: impl Fn(bool) -> Result<()>,
+    save: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if previous == enabled {
+        return save();
+    }
+    if let Err(err) = sync(enabled)
+        .context("开机自启动未生效")
+        .and_then(|_| save())
+    {
+        if let Err(rollback) = sync(previous) {
+            anyhow::bail!("{err}，未能恢复系统自启动设置，请手动检查（{rollback}）");
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn sync_auto_launch(enabled: bool) -> Result<()> {
     let exe = std::env::current_exe().context("cannot resolve current executable")?;
     let exe_str = exe.to_string_lossy().to_string();
     let auto = auto_launch::AutoLaunchBuilder::new()
@@ -329,11 +350,14 @@ pub fn sync_auto_launch(enabled: bool) -> Result<()> {
         .set_app_path(&exe_str)
         .set_args(&["--silent"])
         .build()?;
-    if enabled {
-        auto.enable()?;
-    } else if auto.is_enabled().unwrap_or(false) {
-        auto.disable()?;
+    if auto.is_enabled()? != enabled {
+        if enabled {
+            auto.enable()?;
+        } else {
+            auto.disable()?;
+        }
     }
+    anyhow::ensure!(auto.is_enabled()? == enabled, "系统未应用自启动设置");
     Ok(())
 }
 
@@ -422,6 +446,7 @@ pub fn apply_launcher_native_style(window: &Window, is_dark: bool) {
 }
 
 /// Configures a GPUI `Window` as an overlay (pin or screenshot).
+#[cfg(not(target_os = "windows"))]
 pub fn apply_overlay_native_style(window: &Window, screen_saver_level: bool) {
     if let Ok(wh) = HasWindowHandle::window_handle(window) {
         suntools_platform::configure_overlay_window(wh.as_raw(), screen_saver_level);
@@ -476,5 +501,44 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::save_with_auto_launch;
+    use std::cell::Cell;
+
+    #[test]
+    fn failed_auto_start_does_not_persist_or_claim_success() {
+        assert!(
+            save_with_auto_launch(
+                false,
+                true,
+                |enable| {
+                    anyhow::ensure!(!enable, "denied");
+                    Ok(())
+                },
+                || panic!("must not save")
+            )
+            .is_err()
+        );
+        let system = Cell::new(false);
+        assert!(
+            save_with_auto_launch(
+                false,
+                true,
+                |enable| {
+                    system.set(enable);
+                    Ok(())
+                },
+                || {
+                    assert!(system.get());
+                    anyhow::bail!("storage error")
+                }
+            )
+            .is_err()
+        );
+        assert!(!system.get());
     }
 }
