@@ -277,8 +277,17 @@ pub fn open_detached_with(
 /// Opens (or focuses) the Settings window.
 pub fn open_settings_window(cx: &mut App) {
     let state = cx.global::<AppState>().clone();
-    if let Some(existing) = state.windows.lock().unwrap().settings {
+    let (existing, existing_view) = {
+        let reg = state.windows.lock().unwrap();
+        (reg.settings, reg.settings_view.clone())
+    };
+    if let Some(existing) = existing {
         let ok = cx.update_window(existing, |_, window, cx| {
+            if let Some(view) = existing_view {
+                view.update(cx, |v, cx| {
+                    v.select_page(views::settings::SettingsPage::General, cx)
+                });
+            }
             window.activate_window();
             cx.activate(true);
         });
@@ -309,8 +318,10 @@ pub fn open_settings_window(cx: &mut App) {
         cx.new(|cx| SettingsView::new(false, window, cx))
     });
     cx.spawn(async move |_| {
-        if let Ok((handle, _)) = task.await {
-            state.windows.lock().unwrap().settings = Some(handle);
+        if let Ok((handle, view)) = task.await {
+            let mut reg = state.windows.lock().unwrap();
+            reg.settings = Some(handle);
+            reg.settings_view = Some(view);
         }
     })
     .detach();

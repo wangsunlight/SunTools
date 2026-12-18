@@ -25,6 +25,8 @@ pub enum AppEvent {
     RestoreAllPinsClickThrough,
     RescanApps,
     OpenSettings,
+    CheckForUpdates,
+    UpdateStatusChanged,
     ReloadHotkeys,
     Quit,
 }
@@ -201,6 +203,7 @@ pub struct WindowRegistry {
     /// Timestamp when the launcher was last shown, used to ignore transient blur and skip redundant re-centering.
     pub last_shown_at: Option<Instant>,
     pub settings: Option<AnyWindowHandle>,
+    pub settings_view: Option<Entity<crate::views::SettingsView>>,
     pub detached: Vec<AnyWindowHandle>,
     pub screenshots: Vec<AnyWindowHandle>,
     pub pins: Vec<AnyWindowHandle>,
@@ -216,6 +219,7 @@ pub struct AppState {
     pub files: Arc<FileSearchEngine>,
     pub windows: Arc<Mutex<WindowRegistry>>,
     pub hotkey_warnings: Arc<Mutex<Vec<String>>>,
+    pub updater: crate::updater::UpdateManager,
     pub events_tx: Sender<AppEvent>,
 }
 

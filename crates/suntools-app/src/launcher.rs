@@ -773,6 +773,7 @@ impl Render for LauncherView {
                 .as_ref()
                 .is_some_and(|i| i.kind == ItemKind::File);
             let now_ts = Local::now().timestamp().to_string();
+            let update_badge = state.updater.visible_badge(cfg.skipped_version.as_deref());
 
             let ts_hover = p.fill_secondary;
 
@@ -926,6 +927,21 @@ impl Render for LauncherView {
                                         div()
                                             .text_color(p.text_placeholder)
                                             .child(format!("· {} 文件", file_status.indexed_count)),
+                                    )
+                                })
+                                .when_some(update_badge, |el, label| {
+                                    el.child(
+                                        with_tip(
+                                            crate::ui::apple_ghost_btn("footer-update", label, &p)
+                                                .h(px(22.))
+                                                .px(px(7.))
+                                                .text_size(px(TEXT_2XS + 0.5))
+                                                .text_color(p.brand_text),
+                                            "点击查看版本更新",
+                                        )
+                                        .on_click(cx.listener(|t, _, w, cx| {
+                                            t.open_tool(ActiveTool::Settings, w, cx);
+                                        })),
                                     )
                                 }),
                         )

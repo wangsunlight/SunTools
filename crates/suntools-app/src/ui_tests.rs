@@ -34,6 +34,7 @@ pub fn app() -> TestAppContext {
             files: FileSearchEngine::new(db, Vec::new(), false),
             windows: Default::default(),
             hotkey_warnings: Default::default(),
+            updater: crate::updater::UpdateManager::new(),
             events_tx: async_channel::unbounded().0,
         });
     });

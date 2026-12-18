@@ -9,6 +9,7 @@ mod tray;
 mod ui;
 #[cfg(all(test, feature = "ui-tests"))]
 mod ui_tests;
+mod updater;
 mod views;
 mod window_manager;
 
@@ -179,6 +180,7 @@ fn main() {
         files,
         windows: Arc::new(Mutex::new(WindowRegistry::default())),
         hotkey_warnings: Arc::new(Mutex::new(Vec::new())),
+        updater: updater::UpdateManager::new(),
         events_tx: events_tx.clone(),
     };
 
@@ -232,6 +234,16 @@ fn main() {
             }
 
             // Event pump receiving OS hotkey, tray menu, and single-instance wake events.
+            if app_state.config().auto_check_updates {
+                let updater = app_state.updater.clone();
+                let tx = events_tx.clone();
+                cx.spawn(async move |_| {
+                    smol::Timer::after(std::time::Duration::from_secs(6)).await;
+                    updater.check(tx, true);
+                })
+                .detach();
+            }
+
             cx.spawn(async move |cx| {
                 let _keep_tray = _tray_ctrl;
                 let _keep_log = _log_guard;
@@ -251,6 +263,12 @@ fn main() {
                         }
                         AppEvent::OpenTool(tool) => window_manager::open_detached_tool(tool, cx),
                         AppEvent::OpenSettings => window_manager::open_settings_window(cx),
+                        AppEvent::CheckForUpdates => {
+                            window_manager::open_settings_window(cx);
+                            let st = cx.global::<AppState>().clone();
+                            st.updater.check(st.events_tx.clone(), false);
+                        }
+                        AppEvent::UpdateStatusChanged => cx.refresh_windows(),
                         AppEvent::ReloadHotkeys => {
                             if let Some(ctrl) = hotkey_ctrl.as_mut() {
                                 let st = cx.global::<AppState>().clone();

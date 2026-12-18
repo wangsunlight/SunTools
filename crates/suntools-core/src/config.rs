@@ -95,6 +95,10 @@ pub struct AppConfig {
     pub clipboard_smart_detect: bool,
     #[serde(default = "default_ignored_clipboard_apps")]
     pub ignored_clipboard_apps: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -120,6 +124,8 @@ impl Default for AppConfig {
             onboarding_done: false,
             clipboard_smart_detect: true,
             ignored_clipboard_apps: default_ignored_clipboard_apps(),
+            auto_check_updates: true,
+            skipped_version: None,
         }
     }
 }

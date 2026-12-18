@@ -1,6 +1,7 @@
 mod general;
 mod index;
 mod privacy;
+mod update;
 use crate::hotkeys;
 use crate::icons::render_setting_icon;
 use crate::state::{
@@ -231,7 +232,8 @@ impl Render for SettingsView {
         let body = match self.page {
             SettingsPage::General => body
                 .child(self.general_section(&cfg, &p, cx))
-                .child(self.hotkeys_section(&cfg, &p, cx)),
+                .child(self.hotkeys_section(&cfg, &p, cx))
+                .child(self.update_section(&cfg, &p, cx)),
             SettingsPage::Search => body
                 .when(!cfg!(target_os = "macos"), |el| {
                     el.child(self.index_section(&cfg, &p, cx))
@@ -457,6 +459,57 @@ mod interaction_tests {
         cx.simulate_keystrokes("f8");
         cx.update(|_, cx| {
             assert_eq!(cx.global::<AppState>().config().launcher_hotkey, "F8");
+        });
+    }
+
+    #[test]
+    fn update_section_toggles_auto_check_and_skips_available_version() {
+        use crate::updater::{RELEASES_PAGE_URL, ReleaseAsset, ReleaseInfo, UpdateStatus};
+        use std::path::PathBuf;
+
+        let mut app = app();
+        let (_, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        cx.simulate_resize(size(px(720.), px(900.)));
+        cx.update(|w, cx| {
+            let state = cx.global::<AppState>().clone();
+            assert!(state.config().auto_check_updates);
+            w.render_frame(cx);
+            assert!(w.find("btn-check-update").visible());
+            w.click("sw-auto-update", cx);
+            assert!(!state.config().auto_check_updates);
+
+            let info = ReleaseInfo {
+                version: "0.2.0".into(),
+                tag: "v0.2.0".into(),
+                notes: "- 新增更新功能".into(),
+                html_url: RELEASES_PAGE_URL.into(),
+                published_date: Some("2026-12-19".into()),
+                asset: Some(ReleaseAsset {
+                    name: "suntools_0.2.0_x64-setup.exe".into(),
+                    download_url: "https://example.com/suntools_0.2.0_x64-setup.exe".into(),
+                    size: 11_000_000,
+                }),
+                checksums_url: None,
+            };
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::Available(info.clone()));
+            cx.refresh_windows();
+            w.render_frame(cx);
+            assert!(w.find("btn-download-update").visible());
+            w.click("btn-skip-update", cx);
+            assert_eq!(state.config().skipped_version.as_deref(), Some("0.2.0"));
+            assert!(state.updater.visible_badge(Some("0.2.0")).is_none());
+
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::ReadyToInstall {
+                    info,
+                    path: PathBuf::from("suntools_0.2.0_x64-setup.exe"),
+                });
+            cx.refresh_windows();
+            w.render_frame(cx);
+            assert!(w.find("btn-install-update").visible());
         });
     }
 }

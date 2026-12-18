@@ -11,6 +11,7 @@ const ID_PIN_CLIP: &str = "tray.pin_clip";
 const ID_TOGGLE_PINS: &str = "tray.toggle_pins";
 const ID_RESTORE_PINS: &str = "tray.restore_pins";
 const ID_SETTINGS: &str = "tray.settings";
+const ID_CHECK_UPDATES: &str = "tray.check_updates";
 const ID_QUIT: &str = "tray.quit";
 
 /// Holds the native system tray / menu bar icon alive for the lifetime of the application.
@@ -39,6 +40,8 @@ impl TrayController {
         let item_restore_pins =
             MenuItem::with_id(MenuId::new(ID_RESTORE_PINS), "取消全部贴图穿透", true, None);
         let item_settings = MenuItem::with_id(MenuId::new(ID_SETTINGS), "设置...", true, None);
+        let item_updates =
+            MenuItem::with_id(MenuId::new(ID_CHECK_UPDATES), "检查更新...", true, None);
         let item_quit = MenuItem::with_id(MenuId::new(ID_QUIT), "退出 SunTools", true, None);
         let _ = menu.append(&item_open);
         let _ = menu.append(&item_shot);
@@ -48,6 +51,7 @@ impl TrayController {
         let _ = menu.append(&item_restore_pins);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_settings);
+        let _ = menu.append(&item_updates);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
@@ -72,6 +76,7 @@ impl TrayController {
                         ID_TOGGLE_PINS => Some(AppEvent::ToggleAllPins),
                         ID_RESTORE_PINS => Some(AppEvent::RestoreAllPinsClickThrough),
                         ID_SETTINGS => Some(AppEvent::OpenSettings),
+                        ID_CHECK_UPDATES => Some(AppEvent::CheckForUpdates),
                         ID_QUIT => Some(AppEvent::Quit),
                         _ => None,
                     };
