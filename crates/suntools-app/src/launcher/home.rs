@@ -17,7 +17,7 @@ pub(crate) fn home_height(tile_count: usize, has_clipboard: bool) -> f32 {
     } else {
         0.
     };
-    let frame = if cfg!(target_os = "macos") { 2. } else { 0. };
+    let frame = SHELL_BORDER * 2.;
     (HEADER_HEIGHT + frame + INSET * 2. + grid_height(tile_count) + banner).min(520.)
 }
 

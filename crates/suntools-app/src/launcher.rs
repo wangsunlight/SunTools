@@ -41,6 +41,7 @@ use suntools_tools::{
 
 const HOME_COLS: usize = 3;
 const HEADER_HEIGHT: f32 = 56.;
+const SHELL_BORDER: f32 = if cfg!(target_os = "macos") { 1. } else { 0. };
 const SEARCH_SPLIT_HEIGHT: f32 = 408.0;
 const ONBOARDING_HEIGHT: f32 = 516.0;
 const SIDEBAR_WIDTH: f32 = 188.0;
@@ -827,9 +828,8 @@ impl Render for LauncherView {
             .font_family(font_sans())
             .rounded(px(shell_radius))
             .bg(p.shell_top)
-            .when(cfg!(target_os = "macos"), |el| {
-                el.border_1().border_color(p.border_strong)
-            })
+            .border(px(SHELL_BORDER))
+            .border_color(p.border_strong)
             .text_color(p.text)
             .overflow_hidden()
             // GPUI resolves text input bindings before raw key-down listeners.
@@ -1036,19 +1036,22 @@ impl Render for LauncherView {
                 let anchored_pos = menu.anchor.map(|pos| {
                     let max_x = (f32::from(win_size.width) - menu_w - 8.0).max(8.0);
                     let max_y = (f32::from(win_size.height) - menu_h - 8.0).max(8.0);
+                    // Keep a fractional click inside the panel when layout snaps to pixels.
                     (
-                        f32::from(pos.x).clamp(8.0, max_x),
-                        f32::from(pos.y).clamp(8.0, max_y),
+                        f32::from(pos.x).floor().clamp(8.0, max_x),
+                        f32::from(pos.y).floor().clamp(8.0, max_y),
                     )
                 });
                 el.child(
                     div()
                         .id("action-menu-layer")
                         .absolute()
-                        .inset_0()
+                        // Mouse positions are window-relative, including the macOS border.
+                        .inset(px(-SHELL_BORDER))
                         .child(
                             div()
                                 .id("action-menu-panel")
+                                .test_support()
                                 .absolute()
                                 .on_mouse_down_out(cx.listener(|t, ev: &MouseDownEvent, w, cx| {
                                     t.action_menu = None;
@@ -1922,7 +1925,7 @@ mod interaction_tests {
 
     #[test]
     fn home_menu_handles_repeat_and_click_away_without_launching_a_tile() {
-        use gpui_kit::{MouseButton, px, size, test::TestWindowExt};
+        use gpui_kit::{MouseButton, point, px, size, test::TestWindowExt};
         let mut app = app();
         let (view, cx) = render(&mut app, super::LauncherView::new);
         cx.simulate_resize(size(px(720.), px(super::home_height(6, false))));
@@ -1933,10 +1936,13 @@ mod interaction_tests {
                 w.find(("home-tile", 0usize)).bounds().center(),
             )
         });
+        let fractional = point(px(f32::from(json.x).floor() + 0.75), json.y);
         for (position, button, expected) in [
             (qr, MouseButton::Right, Some("builtin.qr")),
             (json, MouseButton::Right, Some("builtin.json")),
             (json, MouseButton::Right, None),
+            (fractional, MouseButton::Right, Some("builtin.json")),
+            (fractional, MouseButton::Right, None),
             (qr, MouseButton::Right, Some("builtin.qr")),
             (json, MouseButton::Left, None),
         ] {
@@ -1945,6 +1951,10 @@ mod interaction_tests {
             cx.update(|w, cx| {
                 w.render_frame(cx);
                 let v = view.read(cx);
+                if v.action_menu.is_some() {
+                    let panel = w.find("action-menu-panel").bounds();
+                    assert!(panel.contains(&position), "{panel:?} missed {position:?}");
+                }
                 assert_eq!(
                     v.action_menu.as_ref().map(|m| m.item.plugin_id.as_str()),
                     expected
