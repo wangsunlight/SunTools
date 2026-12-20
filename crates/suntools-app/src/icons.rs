@@ -11,7 +11,6 @@ pub fn resolve_icon(name: Option<&str>) -> LucideIcon {
         "braces" => LucideIcon::Braces,
         "scissors" => LucideIcon::Scissors,
         "key-round" => LucideIcon::KeyRound,
-        "folder-search" => LucideIcon::FolderSearch,
         "calculator" => LucideIcon::Calculator,
         "clock" => LucideIcon::Clock,
         "terminal" => LucideIcon::Terminal,
@@ -30,11 +29,7 @@ pub fn resolve_icon(name: Option<&str>) -> LucideIcon {
         "search" => LucideIcon::Search,
         "settings" => LucideIcon::Settings,
         "dices" => LucideIcon::Dices,
-        "regex" => LucideIcon::Regex,
-        "file-diff" => LucideIcon::FileDiff,
         "qr-code" => LucideIcon::QrCode,
-        "scan-text" => LucideIcon::ScanText,
-        "pin" => LucideIcon::Pin,
         "shield" => LucideIcon::Shield,
         _ => LucideIcon::Sparkles,
     }
@@ -43,23 +38,20 @@ pub fn resolve_icon(name: Option<&str>) -> LucideIcon {
 /// Returns restrained semantic accent hex `(dark_fg, light_fg)` for flat-tinted precision icons.
 pub fn icon_accent(kind: ItemKind, icon_name: Option<&str>) -> (u32, u32) {
     match (kind, icon_name.unwrap_or("")) {
-        (_, "braces") => (0xF59E0B, 0xD97706),    // amber
-        (_, "scissors") => (0xF43F5E, 0xE11D48),  // rose
-        (_, "key-round") => (0x10B981, 0x059669), // emerald
-        (_, "folder-search") | (_, "folder") => (0x3B82F6, 0x2563EB), // blue
-        (_, "clock") => (0xA855F7, 0x7C3AED),     // violet
-        (_, "calculator") => (0xF59E0B, 0xD97706), // amber
-        (_, "globe") => (0x06B6D4, 0x0891B2),     // cyan
-        (_, "palette") => (0xEC4899, 0xDB2777),   // pink
-        (_, "dices") => (0xF97316, 0xEA580C),     // orange
-        (_, "regex") => (0x8B5CF6, 0x7C3AED),     // violet
-        (_, "file-diff") => (0x0EA5E9, 0x0284C7), // sky
-        (_, "qr-code") => (0x14B8A6, 0x0D9488),   // teal
-        (_, "settings") => (0x9CA3AF, 0x4B5563),  // slate
-        (ItemKind::App, _) => (0x6366F1, 0x4F46E5), // indigo
-        (ItemKind::File, _) => (0x9CA3AF, 0x6B7280), // slate
+        (_, "braces") => (0xF59E0B, 0xD97706),         // amber
+        (_, "scissors") => (0xF43F5E, 0xE11D48),       // rose
+        (_, "key-round") => (0x10B981, 0x059669),      // emerald
+        (_, "folder") => (0x3B82F6, 0x2563EB),         // blue
+        (_, "clock") => (0xA855F7, 0x7C3AED),          // violet
+        (_, "calculator") => (0xF59E0B, 0xD97706),     // amber
+        (_, "globe") => (0x06B6D4, 0x0891B2),          // cyan
+        (_, "palette") => (0xEC4899, 0xDB2777),        // pink
+        (_, "dices") => (0xF97316, 0xEA580C),          // orange
+        (_, "qr-code") => (0x14B8A6, 0x0D9488),        // teal
+        (_, "settings") => (0x9CA3AF, 0x4B5563),       // slate
+        (ItemKind::App, _) => (0x6366F1, 0x4F46E5),    // indigo
         (ItemKind::System, _) => (0x9CA3AF, 0x4B5563), // slate
-        _ => (0x3B82F6, 0x2563EB),                // blue
+        _ => (0x3B82F6, 0x2563EB),                     // blue
     }
 }
 
@@ -109,14 +101,14 @@ pub fn render_item_badge_with_path(
     is_dark: bool,
 ) -> Div {
     let radius = (size_px * 0.24).clamp(5.0, 10.0).round();
-    if let Some(hex) = hex_swatch.and_then(parse_hex_rgb) {
+    if let Some(color) = hex_swatch.and_then(swatch_color) {
         return div()
             .flex()
             .items_center()
             .justify_center()
             .size(px(size_px))
             .rounded(px(radius))
-            .bg(rgb(hex))
+            .bg(color)
             .border_1()
             .border_color(if is_dark {
                 Hsla::from(rgb(0xFFFFFF)).opacity(0.24)
@@ -156,7 +148,7 @@ pub fn render_item_badge_with_path(
     render_tinted_badge(size_px, accent, resolve_icon(icon_name), is_dark)
 }
 
-/// Renders a subtle 24×24 neutral-tinted icon badge for settings rows.
+/// Renders a subtle 26×26 neutral-tinted icon badge for settings rows.
 pub fn render_setting_icon(icon: LucideIcon, is_dark: bool) -> Div {
     div()
         .flex()
@@ -183,20 +175,9 @@ pub fn render_setting_icon(icon: LucideIcon, is_dark: bool) -> Div {
         }))
 }
 
-fn parse_hex_rgb(raw: &str) -> Option<u32> {
-    let s = raw.trim().strip_prefix('#')?;
-    match s.len() {
-        3 | 4 => {
-            let b = s.as_bytes();
-            let expand = |c: u8| -> Option<u32> {
-                let v = (c as char).to_digit(16)?;
-                Some(v * 17)
-            };
-            Some((expand(b[0])? << 16) | (expand(b[1])? << 8) | (expand(b[2])?))
-        }
-        6 | 8 => u32::from_str_radix(&s[..6], 16).ok(),
-        _ => None,
-    }
+fn swatch_color(raw: &str) -> Option<Hsla> {
+    let color = suntools_tools::color_tool::parse_hex_color(raw)?;
+    Some(rgba(u32::from_be_bytes([color.r, color.g, color.b, color.a])).into())
 }
 
 pub fn kind_label(kind: ItemKind) -> &'static str {
@@ -205,7 +186,6 @@ pub fn kind_label(kind: ItemKind) -> &'static str {
         ItemKind::SmartTool => "智能推荐",
         ItemKind::Tool => "工具",
         ItemKind::App => "应用",
-        ItemKind::File => "文件",
         ItemKind::System => "系统命令",
     }
 }

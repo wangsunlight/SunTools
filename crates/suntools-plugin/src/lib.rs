@@ -1,90 +1,42 @@
+pub mod builtin;
+pub mod json;
 pub mod matcher;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 pub use matcher::{FuzzyScorer, PinyinText, SmartMatchKind, detect_smart_kind, to_pinyin_text};
 
-/// Declared capability required by a built-in or external plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Permission {
-    ClipboardRead,
-    ClipboardWrite,
-    FsRead,
-    FsWrite,
-    ScreenCapture,
-    SystemCommand,
-    ShellOpen,
-}
-
-/// How a feature can be triggered from the launcher input box.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CmdMatcher {
-    /// Standard keyword / alias matched with fuzzy + Chinese pinyin scoring.
-    Keyword { value: String },
-    /// Linear-time Rust regex match against raw input (no ReDoS).
-    Regex {
-        label: String,
-        pattern: String,
-        #[serde(default)]
-        min_len: Option<usize>,
-    },
-    /// Long/free-form text fallback trigger (e.g. arbitrary pasted JSON).
-    Over {
-        label: String,
-        #[serde(default)]
-        min_len: Option<usize>,
-        #[serde(default)]
-        max_len: Option<usize>,
-    },
-    /// File path / extension trigger.
-    Files {
-        label: String,
-        #[serde(default)]
-        extensions: Vec<String>,
-    },
-}
-
 /// A single entry point exposed by a plugin.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct FeatureDef {
     pub code: String,
     pub title: String,
     pub explain: String,
-    pub cmds: Vec<CmdMatcher>,
+    pub cmds: Vec<String>,
 }
 
 /// Unified metadata manifest shared by built-in tools and future external plugins.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PluginManifest {
     pub id: String,
-    pub name: String,
-    pub version: String,
-    pub description: String,
     pub icon: String,
-    #[serde(default)]
-    pub permissions: Vec<Permission>,
     pub features: Vec<FeatureDef>,
 }
 
 /// Category used to group or badge search results in the launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
+    /// Enter copies the title as text, or the rendered image for a QR result.
     Inline,
     SmartTool,
     Tool,
     App,
-    File,
     System,
 }
 
 /// An actionable result row returned to the launcher UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SearchItem {
     pub id: String,
     pub plugin_id: String,
@@ -96,39 +48,73 @@ pub struct SearchItem {
     /// Optional path to a cached PNG/SVG icon on disk (e.g. extracted app icon).
     pub icon_path: Option<String>,
     pub score: f64,
-    /// Inline computed answer (e.g. calculator or timestamp conversion) copyable on Enter.
-    pub inline_result: Option<String>,
     /// Arbitrary feature-specific payload (e.g. initial input text or file path).
-    #[serde(default)]
     pub payload: Value,
 }
 
 impl SearchItem {
+    pub fn open_target(&self) -> Option<&str> {
+        self.payload.get("open")?.as_str().filter(|s| !s.is_empty())
+    }
+
+    /// A path or URL doubles as its own caption unless a provider supplies a label.
+    pub fn display_subtitle(&self) -> Option<&str> {
+        self.subtitle.as_deref().or_else(|| self.open_target())
+    }
+
+    pub fn qr_text(&self) -> Option<&str> {
+        self.payload.get("qr_text")?.as_str()
+    }
+
     /// Returns true if this item represents a full tool view that should be opened inside the launcher.
     pub fn opens_tool_view(&self) -> bool {
         matches!(self.kind, ItemKind::Tool | ItemKind::SmartTool)
     }
 }
 
-/// Core contract implemented by every built-in provider (tools, apps, files, system commands).
+pub const RESULT_LIMIT: usize = 40;
+
+/// A single classification and a stable usage snapshot per search.
+pub struct SearchQuery<'a> {
+    pub text: &'a str,
+    pub kind: Option<SmartMatchKind>,
+    pub bonus: &'a dyn Fn(&str) -> f64,
+}
+
+impl<'a> SearchQuery<'a> {
+    pub fn new(input: &'a str) -> Self {
+        let text = input.trim();
+        Self {
+            text,
+            kind: detect_smart_kind(text),
+            bonus: &|_| 0.,
+        }
+    }
+
+    pub fn is_url(&self) -> bool {
+        matches!(self.kind, Some(SmartMatchKind::Url(_)))
+    }
+}
+
+/// Use exactly the same tie breakers when pruning apps and merging all providers.
+pub fn compare_rank(a: (f64, &str, &str), b: (f64, &str, &str)) -> std::cmp::Ordering {
+    b.0.total_cmp(&a.0)
+        .then_with(|| a.1.cmp(b.1))
+        .then_with(|| a.2.cmp(b.2))
+}
+
+/// Core contract implemented by every built-in provider (tools, apps, system commands).
 pub trait ToolProvider: Send + Sync {
     fn manifest(&self) -> &PluginManifest;
 
-    /// Returns dynamic/inline items for a query (e.g. calculator output, file hits, apps).
-    fn query(&self, input: &str, cancel: &AtomicBool) -> Vec<SearchItem> {
-        let _ = (input, cancel);
-        Vec::new()
+    /// A provider can expose features for lookup by ID while hiding them from search.
+    fn match_manifest_in_search(&self) -> bool {
+        !self.manifest().features.is_empty()
     }
 
-    /// Cheap results for providers with a deferred substring pass.
-    fn query_preview(&self, _input: &str, _cancel: &AtomicBool) -> Vec<SearchItem> {
+    /// Returns dynamic/inline items for a query (e.g. calculator output, apps).
+    fn query(&self, _query: &SearchQuery<'_>) -> Vec<SearchItem> {
         Vec::new()
-    }
-
-    /// Indicates whether this provider performs potentially slow I/O (e.g. file search)
-    /// and should be dispatched on a debounced background search phase.
-    fn is_async_io(&self) -> bool {
-        false
     }
 }
 
@@ -143,22 +129,19 @@ impl PluginRegistry {
         Self::default()
     }
 
-    pub fn register<P: ToolProvider + 'static>(&mut self, provider: P) {
-        self.providers.push(Arc::new(provider));
-    }
-
     pub fn register_arc(&mut self, provider: Arc<dyn ToolProvider>) {
-        self.providers.push(provider);
+        if let Some(pos) = self
+            .providers
+            .iter()
+            .position(|p| p.manifest().id == provider.manifest().id)
+        {
+            self.providers[pos] = provider;
+        } else {
+            self.providers.push(provider);
+        }
     }
 
     pub fn providers(&self) -> &[Arc<dyn ToolProvider>] {
         &self.providers
-    }
-
-    pub fn find_manifest(&self, plugin_id: &str) -> Option<&PluginManifest> {
-        self.providers
-            .iter()
-            .map(|p| p.manifest())
-            .find(|m| m.id == plugin_id)
     }
 }

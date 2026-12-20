@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,11 @@ pub const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/wangsunlight/SunTools/releases/latest";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/wangsunlight/SunTools/releases";
 
+const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,12 +86,18 @@ impl UpdateStatus {
     }
 }
 
+#[derive(Default)]
+struct UpdateInner {
+    status: UpdateStatus,
+    generation: u64,
+    last_events_tx: Option<Sender<AppEvent>>,
+}
+
 /// Coordinates background update checks and verified installer downloads.
 #[derive(Clone, Default)]
 pub struct UpdateManager {
-    status: Arc<Mutex<UpdateStatus>>,
+    inner: Arc<Mutex<UpdateInner>>,
     cancel_flag: Arc<AtomicBool>,
-    generation: Arc<AtomicU64>,
 }
 
 impl UpdateManager {
@@ -98,19 +106,24 @@ impl UpdateManager {
     }
 
     pub fn status(&self) -> UpdateStatus {
-        self.status.lock().unwrap().clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
     }
 
-    /// Returns a compact label and status when a non-skipped update is actionable for the launcher footer.
+    /// Compact link to an actionable, non-skipped update in Settings.
     pub fn visible_badge(&self, skipped_version: Option<&str>) -> Option<String> {
-        let st = self.status.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &guard.status;
         let info = st.active_release()?;
-        if matches!(&*st, UpdateStatus::Available(_))
+        if matches!(st, UpdateStatus::Available(_))
             && skipped_version.is_some_and(|s| s == info.version)
         {
             return None;
         }
-        let label = match &*st {
+        let label = match st {
             UpdateStatus::Available(_) => format!("新版本 v{}", info.version),
             UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. } => {
                 format!("更新 v{}…", info.version)
@@ -123,36 +136,49 @@ impl UpdateManager {
 
     #[cfg(test)]
     pub fn set_status_for_test(&self, next: UpdateStatus) {
-        *self.status.lock().unwrap() = next;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.status = next;
     }
 
     fn set_if_current(&self, token: u64, next: UpdateStatus, events_tx: &Sender<AppEvent>) -> bool {
-        if self.generation.load(Ordering::SeqCst) != token {
-            return false;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation != token {
+                return false;
+            }
+            guard.status = next;
         }
-        *self.status.lock().unwrap() = next;
         let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
         true
     }
 
     /// Starts a background check against GitHub Releases. When `silent` is true (e.g. on startup),
-    /// transient network errors leave the state idle instead of displaying an error.
+    /// it only runs while status is `Idle` and leaves status unchanged on transient network errors.
     pub fn check(&self, events_tx: Sender<AppEvent>, silent: bool) {
-        {
-            let mut st = self.status.lock().unwrap();
-            if st.is_busy() {
+        let (token, prev_status) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if silent {
+                if !matches!(guard.status, UpdateStatus::Idle) {
+                    return;
+                }
+            } else if guard.status.is_busy() {
                 return;
             }
+            let prev = guard.status.clone();
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.last_events_tx = Some(events_tx.clone());
             if !silent {
-                *st = UpdateStatus::Checking;
+                guard.status = UpdateStatus::Checking;
             }
-        }
+            (guard.generation, prev)
+        };
         if !silent {
             let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
         }
-        let token = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mgr = self.clone();
-        std::thread::Builder::new()
+        let tx_for_err = events_tx.clone();
+        if let Err(err) = std::thread::Builder::new()
             .name("suntools-update-check".into())
             .spawn(move || match fetch_latest_release() {
                 Ok(Some(info)) => {
@@ -172,36 +198,69 @@ impl UpdateManager {
                     }
                 }
             })
-            .ok();
+        {
+            tracing::warn!("failed to spawn update check thread: {err}");
+            let fallback = if silent {
+                prev_status
+            } else {
+                UpdateStatus::Error(format!("无法启动更新检查线程：{err}"))
+            };
+            self.set_if_current(token, fallback, &tx_for_err);
+        }
     }
 
-    /// Downloads the release installer into `updates_dir`, verifying `SHA256SUMS.txt` when present.
+    /// Downloads the release installer into `updates_dir`, requiring a matching SHA-256 entry.
     pub fn download(&self, info: ReleaseInfo, updates_dir: PathBuf, events_tx: Sender<AppEvent>) {
         let Some(asset) = info.asset.clone() else {
             return;
         };
-        if !is_https_url(&asset.download_url) {
-            *self.status.lock().unwrap() = UpdateStatus::Error("下载地址不是 HTTPS，已拒绝".into());
-            let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
+        if info
+            .checksums_url
+            .as_deref()
+            .is_none_or(|u| !is_allowed_release_url(u))
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.status.is_busy() {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.status = UpdateStatus::Error(
+                    "缺少可信的 SHA256SUMS.txt 校验文件，已拒绝内置下载".into(),
+                );
+                drop(guard);
+                let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
+            }
             return;
         }
-        {
-            let mut st = self.status.lock().unwrap();
-            if st.is_busy() {
+        if !is_allowed_release_url(&asset.download_url) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.status.is_busy() {
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.status =
+                    UpdateStatus::Error("下载地址不是受信任的 HTTPS 地址，已拒绝".into());
+                drop(guard);
+                let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
+            }
+            return;
+        }
+        let token = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.status.is_busy() {
                 return;
             }
-            *st = UpdateStatus::Downloading {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.last_events_tx = Some(events_tx.clone());
+            guard.status = UpdateStatus::Downloading {
                 info: info.clone(),
                 downloaded: 0,
                 total: asset.size,
             };
-        }
-        self.cancel_flag.store(false, Ordering::SeqCst);
-        let token = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            guard.generation
+        };
         let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
 
         let mgr = self.clone();
-        std::thread::Builder::new()
+        let tx_for_err = events_tx.clone();
+        if let Err(err) = std::thread::Builder::new()
             .name("suntools-update-download".into())
             .spawn(
                 move || match mgr.run_download(token, &info, &asset, &updates_dir, &events_tx) {
@@ -221,11 +280,32 @@ impl UpdateManager {
                     }
                 },
             )
-            .ok();
+        {
+            tracing::warn!("failed to spawn update download thread: {err}");
+            self.set_if_current(
+                token,
+                UpdateStatus::Error(format!("无法启动下载线程：{err}")),
+                &tx_for_err,
+            );
+        }
     }
 
     pub fn cancel_download(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
+        let notify = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let UpdateStatus::Downloading { info, .. } = &guard.status {
+                let info = info.clone();
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.status = UpdateStatus::Available(info);
+                guard.last_events_tx.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = notify {
+            let _ = tx.try_send(AppEvent::UpdateStatusChanged);
+        }
     }
 
     fn run_download(
@@ -239,26 +319,23 @@ impl UpdateManager {
         let filename = safe_asset_filename(&asset.name).context("安装包文件名无效")?;
         fs::create_dir_all(updates_dir).context("无法创建更新缓存目录")?;
         let final_path = updates_dir.join(&filename);
-        let part_path = updates_dir.join(format!("{filename}.part"));
+        let part_path = updates_dir.join(format!("{filename}.{token}.part"));
 
-        let expected_sha = if let Some(sums_url) = info.checksums_url.as_deref() {
-            if !is_https_url(sums_url) {
-                bail!("校验文件地址不是 HTTPS，已拒绝");
-            }
-            let sums_text = fetch_text_bounded(sums_url, MAX_CHECKSUMS_BYTES)
-                .context("无法下载 SHA256SUMS.txt 校验文件")?;
-            let Some(hash) = parse_sha256_for_asset(&sums_text, &asset.name) else {
-                bail!("校验文件中未找到 {filename} 的哈希值");
-            };
-            Some(hash)
-        } else {
-            None
-        };
+        let sums_url = info
+            .checksums_url
+            .as_deref()
+            .context("缺少 SHA256SUMS.txt，无法校验安装包")?;
+        if !is_allowed_release_url(sums_url) {
+            bail!("校验文件地址不是受信任的 HTTPS 地址，已拒绝");
+        }
+        let sums_text = fetch_text_bounded(sums_url, MAX_CHECKSUMS_BYTES)
+            .context("无法下载 SHA256SUMS.txt 校验文件")?;
+        let expected_sha = parse_sha256_for_asset(&sums_text, &asset.name)
+            .with_context(|| format!("校验文件中未找到 {filename} 的哈希值"))?;
 
         // Reuse an already-downloaded file only when its SHA-256 matches the published checksum.
-        if let Some(expected) = expected_sha.as_deref()
-            && final_path.is_file()
-            && sha256_file(&final_path).is_ok_and(|actual| actual == expected)
+        if final_path.is_file()
+            && sha256_file(&final_path).is_ok_and(|actual| actual == expected_sha)
         {
             return Ok(DownloadOutcome::Ready(final_path));
         }
@@ -267,7 +344,7 @@ impl UpdateManager {
             return Ok(DownloadOutcome::Cancelled);
         }
 
-        let client = build_client(Duration::from_secs(600))?;
+        let client = build_client(DOWNLOAD_READ_TIMEOUT)?;
         let mut resp = client
             .get(&asset.download_url)
             .send()
@@ -302,7 +379,7 @@ impl UpdateManager {
                 file.write_all(&buf[..n]).context("写入下载文件失败")?;
                 hasher.update(&buf[..n]);
                 if last_notify.elapsed() >= PROGRESS_NOTIFY_INTERVAL {
-                    self.set_if_current(
+                    if !self.set_if_current(
                         token,
                         UpdateStatus::Downloading {
                             info: info.clone(),
@@ -310,7 +387,9 @@ impl UpdateManager {
                             total: total.max(downloaded),
                         },
                         events_tx,
-                    );
+                    ) {
+                        return Ok(());
+                    }
                     last_notify = Instant::now();
                 }
             }
@@ -328,29 +407,48 @@ impl UpdateManager {
             return Ok(DownloadOutcome::Cancelled);
         }
 
-        self.set_if_current(
+        if !self.set_if_current(
             token,
             UpdateStatus::Verifying { info: info.clone() },
             events_tx,
-        );
-        if let Some(expected) = expected_sha.as_deref() {
-            let actual = hex::encode(hasher.finalize());
-            if actual != expected {
-                let _ = fs::remove_file(&part_path);
-                bail!("校验失败：文件 SHA-256 不匹配，已删除下载文件");
-            }
+        ) {
+            let _ = fs::remove_file(&part_path);
+            return Ok(DownloadOutcome::Cancelled);
         }
-
-        if final_path.exists() {
-            let _ = fs::remove_file(&final_path);
-        }
-        fs::rename(&part_path, &final_path).context("保存安装包失败")?;
-        Ok(DownloadOutcome::Ready(final_path))
+        finish_download(
+            &part_path,
+            final_path,
+            &expected_sha,
+            &hex::encode(hasher.finalize()),
+        )
     }
 
     fn is_cancelled(&self, token: u64) -> bool {
-        self.cancel_flag.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != token
+        self.cancel_flag.load(Ordering::SeqCst)
+            || self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                != token
     }
+}
+
+fn finish_download(
+    part: &Path,
+    destination: PathBuf,
+    expected: &str,
+    actual: &str,
+) -> Result<DownloadOutcome> {
+    if actual != expected {
+        let _ = fs::remove_file(part);
+        bail!("校验失败：文件 SHA-256 不匹配，已拒绝安装");
+    }
+    if destination.exists() {
+        fs::remove_file(&destination).context("无法替换旧安装包")?;
+    }
+    fs::rename(part, &destination).context("保存安装包失败")?;
+    Ok(DownloadOutcome::Ready(destination))
 }
 
 enum DownloadOutcome {
@@ -404,14 +502,41 @@ pub fn open_https_url(url: &str) -> Result<()> {
 }
 
 fn is_https_url(url: &str) -> bool {
-    url.starts_with("https://")
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+}
+
+fn is_allowed_release_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h.ends_with(".github.com")
+        || h == "githubusercontent.com"
+        || h.ends_with(".githubusercontent.com")
+}
+
+fn is_allowed_release_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(is_allowed_release_host))
 }
 
 fn build_client(timeout: Duration) -> Result<Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("重定向次数过多");
+        }
+        let next = attempt.url();
+        if next.scheme() != "https" {
+            return attempt.error("拒绝重定向到非 HTTPS 地址");
+        }
+        if !next.host_str().is_some_and(is_allowed_release_host) {
+            return attempt.error("拒绝重定向到不受信任的域名");
+        }
+        attempt.follow()
+    });
     Client::builder()
         .user_agent(format!("SunTools/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(12))
         .timeout(timeout)
+        .redirect(redirect_policy)
         .build()
         .context("无法初始化网络客户端")
 }
@@ -443,7 +568,14 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
     if !status.is_success() {
         bail!("检查更新失败（HTTP {}）", status.as_u16());
     }
-    let body = resp.text().context("读取版本信息失败")?;
+    let mut raw = Vec::new();
+    resp.take((MAX_API_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .context("读取版本信息失败")?;
+    if raw.len() > MAX_API_RESPONSE_BYTES {
+        bail!("GitHub API 响应体积超出安全限制");
+    }
+    let body = String::from_utf8(raw).context("版本信息编码无效")?;
     parse_latest_release(
         &body,
         CURRENT_VERSION,
@@ -528,11 +660,41 @@ pub fn safe_asset_filename(name: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
+        || trimmed.ends_with('.')
         || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
     {
+        return None;
+    }
+    // Reject Windows reserved device names (with or without extensions, e.g. CON, NUL.exe, COM1).
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
         return None;
     }
     Some(trimmed.to_string())
@@ -545,7 +707,9 @@ pub fn select_platform_asset(
 ) -> Option<ReleaseAsset> {
     let https_assets: Vec<&ReleaseAsset> = assets
         .iter()
-        .filter(|a| is_https_url(&a.download_url) && safe_asset_filename(&a.name).is_some())
+        .filter(|a| {
+            is_allowed_release_url(&a.download_url) && safe_asset_filename(&a.name).is_some()
+        })
         .collect();
     let find = |pred: &dyn Fn(&str) -> bool| -> Option<ReleaseAsset> {
         https_assets
@@ -557,7 +721,14 @@ pub fn select_platform_asset(
     match (os, arch) {
         ("windows", "x86_64") => {
             find(&|n| n.ends_with("-setup.exe") && (n.contains("x64") || n.contains("x86_64")))
-                .or_else(|| find(&|n| n.ends_with("-setup.exe")))
+                .or_else(|| {
+                    find(&|n| {
+                        n.ends_with("-setup.exe")
+                            && !n.contains("arm64")
+                            && !n.contains("aarch64")
+                            && !n.contains("i686")
+                    })
+                })
                 .or_else(|| {
                     find(&|n| {
                         n.ends_with("-portable.zip") && (n.contains("x64") || n.contains("x86_64"))
@@ -566,7 +737,11 @@ pub fn select_platform_asset(
         }
         ("windows", "aarch64") => {
             find(&|n| n.ends_with("-setup.exe") && (n.contains("arm64") || n.contains("aarch64")))
-                .or_else(|| find(&|n| n.ends_with("-setup.exe")))
+                .or_else(|| {
+                    find(&|n| {
+                        n.ends_with("-setup.exe") && !n.contains("x64") && !n.contains("x86_64")
+                    })
+                })
         }
         ("macos", "aarch64") => {
             find(&|n| n.ends_with(".dmg") && (n.contains("aarch64") || n.contains("arm64")))
@@ -596,12 +771,47 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
     None
 }
 
+fn is_macos_install_note_heading(trimmed: &str) -> bool {
+    if !trimmed.starts_with('#') {
+        return false;
+    }
+    let heading = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+    heading.contains("macos install note") || heading.contains("macos 安装说明")
+}
+
 pub fn summarize_release_notes(body: &str, max_lines: usize, max_chars: usize) -> String {
     let mut lines = Vec::new();
     let mut total = 0usize;
     let mut truncated = false;
+    let mut skip_section = false;
+    let mut in_code_fence = false;
+
     for raw in body.replace("\r\n", "\n").lines() {
         let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            if skip_section {
+                continue;
+            }
+        }
+        if !in_code_fence {
+            if is_macos_install_note_heading(trimmed) {
+                skip_section = true;
+                continue;
+            }
+            if skip_section {
+                if trimmed.starts_with('#') || trimmed == "---" || trimmed == "***" {
+                    skip_section = false;
+                    if trimmed == "---" || trimmed == "***" {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+        } else if skip_section {
+            continue;
+        }
         if trimmed.is_empty() && lines.is_empty() {
             continue;
         }
@@ -658,10 +868,14 @@ pub fn parse_latest_release(
         .collect();
     let checksums_url = assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt") && is_https_url(&a.download_url))
+        .find(|a| {
+            a.name.eq_ignore_ascii_case("SHA256SUMS.txt") && is_allowed_release_url(&a.download_url)
+        })
         .map(|a| a.download_url.clone());
-    let asset = select_platform_asset(&assets, os, arch);
-    let html_url = if is_https_url(&rel.html_url) {
+    let asset = checksums_url
+        .as_ref()
+        .and_then(|_| select_platform_asset(&assets, os, arch));
+    let html_url = if is_allowed_release_url(&rel.html_url) {
         rel.html_url
     } else {
         RELEASES_PAGE_URL.to_string()
@@ -692,22 +906,22 @@ mod tests {
         vec![
             ReleaseAsset {
                 name: "SHA256SUMS.txt".into(),
-                download_url: "https://example.com/SHA256SUMS.txt".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/SHA256SUMS.txt".into(),
                 size: 286,
             },
             ReleaseAsset {
                 name: "SunTools_0.2.0_aarch64.dmg".into(),
-                download_url: "https://example.com/SunTools_0.2.0_aarch64.dmg".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/SunTools_0.2.0_aarch64.dmg".into(),
                 size: 13_000_000,
             },
             ReleaseAsset {
                 name: "suntools_0.2.0_x64-portable.zip".into(),
-                download_url: "https://example.com/suntools_0.2.0_x64-portable.zip".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_x64-portable.zip".into(),
                 size: 15_000_000,
             },
             ReleaseAsset {
                 name: "suntools_0.2.0_x64-setup.exe".into(),
-                download_url: "https://example.com/suntools_0.2.0_x64-setup.exe".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_x64-setup.exe".into(),
                 size: 11_000_000,
             },
         ]
@@ -743,10 +957,26 @@ mod tests {
 
         let insecure = vec![ReleaseAsset {
             name: "suntools_0.2.0_x64-setup.exe".into(),
-            download_url: "http://example.com/suntools_0.2.0_x64-setup.exe".into(),
+            download_url: "http://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_x64-setup.exe".into(),
             size: 100,
         }];
         assert!(select_platform_asset(&insecure, "windows", "x86_64").is_none());
+
+        let untrusted = vec![ReleaseAsset {
+            name: "suntools_0.2.0_x64-setup.exe".into(),
+            download_url: "https://evil.example.com/suntools_0.2.0_x64-setup.exe".into(),
+            size: 100,
+        }];
+        assert!(select_platform_asset(&untrusted, "windows", "x86_64").is_none());
+
+        // Windows x86_64 fallback must NOT select an arm64 installer.
+        let arm_only = vec![ReleaseAsset {
+            name: "suntools_0.2.0_arm64-setup.exe".into(),
+            download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_arm64-setup.exe".into(),
+            size: 100,
+        }];
+        assert!(select_platform_asset(&arm_only, "windows", "x86_64").is_none());
+        assert!(select_platform_asset(&arm_only, "windows", "aarch64").is_some());
     }
 
     #[test]
@@ -763,12 +993,86 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_download_never_replaces_cached_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "suntools-update-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let final_file = dir.join("fixture.bin");
+        let part = dir.join("fixture.part");
+        fs::write(&final_file, b"old").unwrap();
+        fs::write(&part, b"new").unwrap();
+        let digest = sha256_file(&part).unwrap();
+        assert!(finish_download(&part, final_file.clone(), &"0".repeat(64), &digest).is_err());
+        assert!(!part.exists());
+        assert_eq!(fs::read(&final_file).unwrap(), b"old");
+        fs::write(&part, b"new").unwrap();
+        let expected =
+            parse_sha256_for_asset(&format!("{digest}  fixture.bin"), "fixture.bin").unwrap();
+        assert!(
+            matches!(finish_download(&part,final_file.clone(),&expected,&digest).unwrap(), DownloadOutcome::Ready(path) if path==final_file)
+        );
+        assert_eq!(fs::read(&final_file).unwrap(), b"new");
+        fs::remove_file(final_file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_unsafe_asset_filenames() {
         assert!(safe_asset_filename("suntools_0.2.0_x64-setup.exe").is_some());
         assert!(safe_asset_filename("../evil.exe").is_none());
         assert!(safe_asset_filename("dir/evil.exe").is_none());
         assert!(safe_asset_filename("dir\\evil.exe").is_none());
+        assert!(safe_asset_filename("evil.exe:ads").is_none());
+        assert!(safe_asset_filename("CON.exe").is_none());
+        assert!(safe_asset_filename("nul").is_none());
+        assert!(safe_asset_filename("trailing.").is_none());
         assert!(safe_asset_filename("").is_none());
+    }
+
+    #[test]
+    fn summarize_release_notes_strips_macos_install_note_section() {
+        let body = "\
+### macOS 安装说明 / macOS Install Note
+当前 macOS `.dmg` 仅含免费 ad-hoc 签名。
+```bash
+# comment inside fence should stay skipped
+xattr -dr com.apple.quarantine /Applications/SunTools.app
+```
+
+## What's Changed
+- 修复单实例 IPC
+- 新增剪贴板脱敏";
+        let notes = summarize_release_notes(body, 12, 600);
+        assert!(!notes.contains("quarantine"));
+        assert!(notes.contains("What's Changed"));
+        assert!(notes.contains("修复单实例 IPC"));
+    }
+
+    #[test]
+    fn silent_check_does_not_overwrite_ready_to_install() {
+        let mgr = UpdateManager::new();
+        let (tx, _rx) = async_channel::unbounded();
+        let info = ReleaseInfo {
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            notes: String::new(),
+            html_url: RELEASES_PAGE_URL.into(),
+            published_date: None,
+            asset: None,
+            checksums_url: None,
+        };
+        mgr.set_status_for_test(UpdateStatus::ReadyToInstall {
+            info,
+            path: PathBuf::from("installer.exe"),
+        });
+        mgr.check(tx, true);
+        assert!(matches!(mgr.status(), UpdateStatus::ReadyToInstall { .. }));
     }
 
     #[test]
@@ -781,8 +1085,8 @@ mod tests {
             "prerelease": false,
             "published_at": "2026-12-19T08:00:00Z",
             "assets": [
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt", "size": 100},
-                {"name": "suntools_0.2.0_x64-setup.exe", "browser_download_url": "https://example.com/suntools_0.2.0_x64-setup.exe", "size": 1024}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/SHA256SUMS.txt", "size": 100},
+                {"name": "suntools_0.2.0_x64-setup.exe", "browser_download_url": "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_x64-setup.exe", "size": 1024}
             ]
         }"#;
         let info = parse_latest_release(json, "0.1.0", "windows", "x86_64")
@@ -799,6 +1103,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let missing = json.replace("SHA256SUMS.txt", "notes.txt");
+        let release = parse_latest_release(&missing, "0.1.0", "windows", "x86_64")
+            .unwrap()
+            .unwrap();
+        assert!(release.checksums_url.is_none());
+        assert!(release.asset.is_none());
         let draft = json.replace("\"draft\": false", "\"draft\": true");
         assert!(
             parse_latest_release(&draft, "0.1.0", "windows", "x86_64")

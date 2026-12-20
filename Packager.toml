@@ -3,17 +3,20 @@ productName = "SunTools"
 outDir = "./dist"
 binariesDir = "./target/release"
 identifier = "dev.suntools.app"
-version = "0.1.1"
+version = "0.1.2"
 description = "Cross-platform, local-first productivity launcher and utility suite"
-longDescription = "SunTools is a local-first desktop productivity launcher and utility suite for Windows and macOS. Includes fuzzy search with Chinese pinyin matching, app launcher, smart clipboard detection, screenshot and pinning with annotations, offline OCR, JSON toolkit, crypto and encoding (including SM3/SM4), regex tester, text/JSON diff, fast file search, inline utilities, and timestamp conversion."
+longDescription = "SunTools is a local-first desktop productivity launcher and utility suite for Windows and macOS. Includes fuzzy search with Chinese pinyin matching, app launcher, smart clipboard detection, screenshot and pinning with annotations, offline OCR, JSON toolkit, crypto and encoding (including SM3/SM4), inline utilities, and timestamp conversion."
 homepage = "https://github.com/wangsunlight/SunTools"
+# Used by Windows NSIS; macOS release DMGs are built directly via hdiutil in
+# .github/workflows/release.yml to avoid cargo-packager's hardcoded-English EULA dialog.
 licenseFile = "LICENSE"
 authors = ["SunTools Contributors"]
 publisher = "SunTools Contributors"
 copyright = "Copyright (c) 2026 SunTools Contributors"
 category = "Productivity"
 icons = ["assets/icon.icns", "assets/icon.ico", "assets/icon.png"]
-formats = ["nsis", "app", "dmg"]
+# Pass `--formats nsis` on Windows or `--formats app` on macOS (macOS DMG is assembled via hdiutil).
+formats = ["nsis", "app"]
 beforePackagingCommand = "cargo build --locked --release -p suntools-app"
 
 [[binaries]]
@@ -24,9 +27,6 @@ main = true
 minimumSystemVersion = "12.0"
 infoPlistPath = "assets/macos-info.plist"
 frameworks = []
-
-[dmg]
-windowSize = { width = 600, height = 400 }
 
 [nsis]
 displayLanguageSelector = true

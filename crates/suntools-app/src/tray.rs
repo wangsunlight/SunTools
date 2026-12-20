@@ -21,6 +21,29 @@ pub struct TrayController {
 
 impl TrayController {
     pub fn new(events_tx: Sender<AppEvent>) -> Result<Self> {
+        // Both tray and pin menus use muda's single application-wide dispatcher.
+        // Pin commands must still work if the tray icon cannot be created.
+        let tx = events_tx.clone();
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let event = match ev.id.0.as_str() {
+                ID_OPEN => AppEvent::ShowLauncher,
+                ID_SCREENSHOT => AppEvent::StartScreenshot,
+                ID_PIN_CLIP => AppEvent::PinClipboard,
+                ID_TOGGLE_PINS => AppEvent::ToggleAllPins,
+                ID_RESTORE_PINS => AppEvent::RestoreAllPinsClickThrough,
+                ID_SETTINGS => AppEvent::OpenSettings,
+                ID_CHECK_UPDATES => AppEvent::CheckForUpdates,
+                ID_QUIT => AppEvent::Quit,
+                id => {
+                    let Some((target, cmd)) = crate::views::pin::PinCommand::from_menu_id(id)
+                    else {
+                        return;
+                    };
+                    AppEvent::PinCommand(target, cmd)
+                }
+            };
+            let _ = tx.try_send(event);
+        }));
         let img = image::load_from_memory(SMALL_ICON_PNG)
             .context("failed to decode embedded tray icon")?
             .to_rgba8();
@@ -62,30 +85,6 @@ impl TrayController {
             .with_menu_on_left_click(false)
             .build()
             .context("failed to create system tray icon")?;
-
-        let tx_menu = events_tx.clone();
-        std::thread::Builder::new()
-            .name("suntools-tray-menu".into())
-            .spawn(move || {
-                let rx = MenuEvent::receiver();
-                while let Ok(ev) = rx.recv() {
-                    let event = match ev.id.0.as_str() {
-                        ID_OPEN => Some(AppEvent::ShowLauncher),
-                        ID_SCREENSHOT => Some(AppEvent::StartScreenshot),
-                        ID_PIN_CLIP => Some(AppEvent::PinClipboard),
-                        ID_TOGGLE_PINS => Some(AppEvent::ToggleAllPins),
-                        ID_RESTORE_PINS => Some(AppEvent::RestoreAllPinsClickThrough),
-                        ID_SETTINGS => Some(AppEvent::OpenSettings),
-                        ID_CHECK_UPDATES => Some(AppEvent::CheckForUpdates),
-                        ID_QUIT => Some(AppEvent::Quit),
-                        _ => None,
-                    };
-                    if let Some(e) = event {
-                        let _ = tx_menu.try_send(e);
-                    }
-                }
-            })
-            .ok();
 
         std::thread::Builder::new()
             .name("suntools-tray-click".into())

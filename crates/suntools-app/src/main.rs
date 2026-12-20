@@ -15,13 +15,13 @@ mod window_manager;
 
 use gpui_kit::*;
 use std::sync::{Arc, Mutex};
-use suntools_core::{Database, SunToolsEngine, ThemeMode};
+use suntools_core::{SunToolsEngine, ThemeMode};
 use suntools_platform::AppPaths;
-use suntools_search::{AppSearchProvider, FileSearchEngine, FileSearchProvider};
+use suntools_search::AppSearchProvider;
 use suntools_tools::{
     ScreenshotProvider, calculator::CalculatorProvider, color_tool::ColorToolProvider,
-    crypto_tool::CryptoToolProvider, diff_tool::DiffToolProvider, generator::GeneratorProvider,
-    json_tool::JsonToolProvider, qr_tool::QrToolProvider, regex_tool::RegexToolProvider,
+    crypto_tool::CryptoToolProvider, generator::GeneratorProvider, ip_tool::IpProvider,
+    json_tool::JsonToolProvider, password::PasswordProvider, qr_tool::QrToolProvider,
     system_cmd::SystemCommandProvider, timestamp::TimestampProvider,
 };
 use tracing_appender::non_blocking::WorkerGuard;
@@ -123,61 +123,80 @@ fn install_panic_hook() {
     }));
 }
 
+fn register_builtin_providers(engine: &SunToolsEngine, apps: &Arc<AppSearchProvider>) {
+    engine.register_provider(JsonToolProvider::new());
+    engine.register_provider(ScreenshotProvider::new());
+    engine.register_provider(CryptoToolProvider::new());
+    engine.register_provider(TimestampProvider::new());
+    engine.register_provider(CalculatorProvider::new());
+    engine.register_provider(GeneratorProvider::new());
+    engine.register_provider(PasswordProvider::default());
+    engine.register_provider(IpProvider::default());
+    engine.register_provider(ColorToolProvider::new());
+    engine.register_provider(QrToolProvider::new());
+    engine.register_provider(SystemCommandProvider::new());
+    engine.register_provider_arc(Arc::clone(apps) as Arc<dyn suntools_plugin::ToolProvider>);
+}
+
 fn main() {
     let args = parse_launch_args(std::env::args().skip(1));
     let (events_tx, events_rx) = async_channel::unbounded::<AppEvent>();
-    if !args.skip_single_instance && instance::forward_or_listen(args.action, events_tx.clone()) {
-        return;
-    }
+    let instance_guard = if args.skip_single_instance {
+        None
+    } else {
+        match instance::forward_or_listen(args.action, events_tx.clone()) {
+            instance::InstanceRole::Forwarded => return,
+            instance::InstanceRole::Primary(guard) => guard,
+        }
+    };
 
     let paths = Arc::new(AppPaths::resolve().expect("failed to resolve SunTools data directory"));
-    let _log_guard = init_logging(&paths.logs_dir);
+    let log_guard = init_logging(&paths.logs_dir);
     tracing::info!(
         "starting SunTools v{} on {}",
         env!("CARGO_PKG_VERSION"),
         suntools_platform::os_version_summary()
     );
 
-    let db = Database::open(&paths.db_path).expect("failed to open SunTools SQLite database");
-    let engine = Arc::new(SunToolsEngine::new(db.clone()).expect("failed to initialize engine"));
+    let engine = match SunToolsEngine::open(&paths.data_dir) {
+        Ok(engine) => Arc::new(engine),
+        Err(err) => {
+            tracing::error!("cannot initialize SunTools storage: {err:#}");
+            if !matches!(args.action, LaunchAction::Silent) {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("SunTools 无法读取本地数据")
+                    .set_description(format!(
+                        "请检查数据目录的权限、磁盘空间和应用版本，保留原文件后重试。\n\n数据目录  {}\n日志目录  {}",
+                        paths.data_dir.display(), paths.logs_dir.display()
+                    ))
+                    .show();
+            }
+            return;
+        }
+    };
     let cfg = engine.config();
 
     let apps = Arc::new(AppSearchProvider::with_extra_dirs(
         paths.icons_dir.clone(),
-        cfg.extra_app_dirs.clone(),
+        cfg.extra_app_dirs,
     ));
-    let files = FileSearchEngine::with_options(
-        db,
-        cfg.index_roots.clone(),
-        cfg.ignored_index_dirs.clone(),
-        cfg.use_everything_if_available,
-        cfg.max_file_results,
-    );
 
-    // Register all built-in tool providers via the unified PluginRegistry contract.
-    engine.register_provider(JsonToolProvider::new());
-    engine.register_provider(ScreenshotProvider::new());
-    engine.register_provider(CryptoToolProvider::new());
-    engine.register_provider(FileSearchProvider::new(Arc::clone(&files)));
-    engine.register_provider(TimestampProvider::new());
-    engine.register_provider(CalculatorProvider::new());
-    engine.register_provider(GeneratorProvider::new());
-    engine.register_provider(RegexToolProvider::new());
-    engine.register_provider(DiffToolProvider::new());
-    engine.register_provider(ColorToolProvider::new());
-    engine.register_provider(QrToolProvider::new());
-    engine.register_provider(SystemCommandProvider::new());
-    engine.register_provider_arc(Arc::clone(&apps) as Arc<dyn suntools_plugin::ToolProvider>);
+    register_builtin_providers(&engine, &apps);
 
-    // Refresh installed applications & start background file indexing off the UI thread.
-    spawn_app_scan(Arc::clone(&apps));
-    files.start_watcher_or_initial_index();
+    let scan_events = events_tx.clone();
+    let scanner = apps
+        .start_scanner(move || {
+            let _ = scan_events.try_send(AppEvent::AppsRefreshed);
+        })
+        .map_err(|err| tracing::warn!("failed to start application scanner: {err}"))
+        .ok();
 
     let app_state = AppState {
+        scanner,
         paths,
         engine,
         apps,
-        files,
         windows: Arc::new(Mutex::new(WindowRegistry::default())),
         hotkey_warnings: Arc::new(Mutex::new(Vec::new())),
         updater: updater::UpdateManager::new(),
@@ -197,19 +216,22 @@ fn main() {
             cx.set_global(app_state.clone());
 
             // Must initialize global hotkey & tray icon on the main/UI thread.
-            let mut hotkey_ctrl = match HotkeyController::new(events_tx.clone()) {
+            match HotkeyController::new(events_tx.clone()) {
                 Ok(mut ctrl) => {
-                    let warns = ctrl.apply_config(&app_state.config());
+                    let warns = ctrl
+                        .apply_config(None, &app_state.config(), || Ok(()))
+                        .unwrap_or_else(|err| vec![err.to_string()]);
                     *app_state.hotkey_warnings.lock().unwrap() = warns;
-                    Some(ctrl)
+                    cx.set_global(ctrl);
                 }
                 Err(err) => {
                     tracing::error!("global hotkeys unavailable: {err:#}");
-                    None
+                    *app_state.hotkey_warnings.lock().unwrap() =
+                        vec!["全局热键不可用，请重启后重试".into()];
                 }
-            };
+            }
 
-            let _tray_ctrl = match TrayController::new(events_tx.clone()) {
+            let tray_ctrl = match TrayController::new(events_tx.clone()) {
                 Ok(ctrl) => Some(ctrl),
                 Err(err) => {
                     tracing::error!("system tray unavailable: {err:#}");
@@ -219,14 +241,9 @@ fn main() {
 
             // Open requested initial surface (respects `--silent` for quiet auto-start).
             match args.action.event() {
-                Some(AppEvent::ShowLauncher) => {
-                    window_manager::open_launcher_window(true, None, cx)
-                }
-                Some(AppEvent::OpenTool(tool)) => {
-                    window_manager::open_launcher_window(true, Some(tool), cx)
-                }
+                Some(AppEvent::ShowLauncher) => window_manager::open_launcher_window(true, cx),
                 event => {
-                    window_manager::open_launcher_window(false, None, cx);
+                    window_manager::open_launcher_window(false, cx);
                     if let Some(event) = event {
                         app_state.emit(event);
                     }
@@ -236,31 +253,36 @@ fn main() {
             // Event pump receiving OS hotkey, tray menu, and single-instance wake events.
             if app_state.config().auto_check_updates {
                 let updater = app_state.updater.clone();
+                let engine = app_state.engine.clone();
                 let tx = events_tx.clone();
                 cx.spawn(async move |_| {
                     smol::Timer::after(std::time::Duration::from_secs(6)).await;
-                    updater.check(tx, true);
+                    if engine.config().auto_check_updates {
+                        updater.check(tx, true);
+                    }
                 })
                 .detach();
             }
 
             cx.spawn(async move |cx| {
-                let _keep_tray = _tray_ctrl;
-                let _keep_log = _log_guard;
+                let mut keep_tray = tray_ctrl;
+                let mut keep_instance = instance_guard;
+                let mut keep_log = log_guard;
                 while let Ok(event) = events_rx.recv().await {
+                    let mut should_quit = false;
                     cx.update(|cx| match event {
                         AppEvent::ToggleLauncher => window_manager::toggle_launcher(cx),
                         AppEvent::ShowLauncher => window_manager::show_launcher(cx),
                         AppEvent::StartScreenshot => window_manager::start_screenshot_session(cx),
                         AppEvent::PinClipboard => window_manager::pin_clipboard_content(cx),
+                        AppEvent::PinCommand(id, command) => {
+                            window_manager::run_pin_command(id, command, cx)
+                        }
                         AppEvent::ToggleAllPins => window_manager::toggle_all_pins(cx),
                         AppEvent::RestoreAllPinsClickThrough => {
                             window_manager::restore_all_pins_click_through(cx)
                         }
-                        AppEvent::RescanApps => {
-                            let apps = Arc::clone(&cx.global::<AppState>().apps);
-                            spawn_app_scan(apps);
-                        }
+                        AppEvent::AppsRefreshed => window_manager::apps_refreshed(cx),
                         AppEvent::OpenTool(tool) => window_manager::open_detached_tool(tool, cx),
                         AppEvent::OpenSettings => window_manager::open_settings_window(cx),
                         AppEvent::CheckForUpdates => {
@@ -269,30 +291,26 @@ fn main() {
                             st.updater.check(st.events_tx.clone(), false);
                         }
                         AppEvent::UpdateStatusChanged => cx.refresh_windows(),
-                        AppEvent::ReloadHotkeys => {
-                            if let Some(ctrl) = hotkey_ctrl.as_mut() {
-                                let st = cx.global::<AppState>().clone();
-                                let warns = ctrl.apply_config(&st.config());
-                                *st.hotkey_warnings.lock().unwrap() = warns;
-                                cx.refresh_windows();
-                            }
-                        }
                         AppEvent::Quit => {
+                            if let Err(err) = cx.global::<AppState>().engine.flush_usage() {
+                                tracing::warn!("failed to save usage on exit: {err:#}");
+                            }
                             window_manager::close_all_screenshots(cx);
+                            if cx.has_global::<HotkeyController>() {
+                                drop(cx.remove_global::<HotkeyController>());
+                            }
+                            drop(keep_tray.take());
+                            drop(keep_instance.take());
+                            drop(keep_log.take());
                             cx.quit();
+                            should_quit = true;
                         }
                     });
+                    if should_quit {
+                        break;
+                    }
                 }
             })
             .detach();
         });
-}
-
-fn spawn_app_scan(apps: Arc<AppSearchProvider>) {
-    std::thread::Builder::new()
-        .name("suntools-app-scanner".into())
-        .spawn(move || {
-            apps.refresh();
-        })
-        .ok();
 }

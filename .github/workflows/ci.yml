@@ -30,6 +30,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
 
 jobs:
   check-and-test:
@@ -68,6 +69,9 @@ jobs:
       - name: Check formatting
         if: matrix.os == 'windows-latest'
         run: cargo fmt --all -- --check
+
+      - name: Check default features build (without ui-tests)
+        run: cargo check --workspace --locked --bins
 
       - name: Clippy
         run: cargo clippy --workspace --locked --all-targets --features suntools-app/ui-tests -- -D warnings

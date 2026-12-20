@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["SunTools Contributors"]
@@ -34,25 +34,25 @@ smallvec = "1.13"
 # Core utilities
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order", "raw_value"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6.0"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"
 async-channel = "2.3"
 smol = "2.0"
 uuid = { version = "1", features = ["v4", "v7", "fast-rng"] }
 rand = "0.9"
-similar = "2.7"
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
 
 # Storage & Search
-rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3.27"
 nucleo-matcher = "0.3"
 pinyin = "0.10"
 regex = "1.11"
-ignore = "0.4"
-notify = "8.0"
 
 # Desktop & OS integration
 global-hotkey = "0.7"
@@ -62,12 +62,12 @@ auto-launch = "0.6"
 arboard = "3.4"
 rfd = "0.15"
 interprocess = "2.2"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "system-proxy"] }
 semver = "1.0"
 
 # Capture & Imaging
 xcap = "0.10"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
 tiny-skia = "0.11"
 ab_glyph = "0.2"
 rqrr = "0.11"
@@ -77,17 +77,16 @@ qrcode = { version = "0.15", default-features = false }
 aes = "0.8"
 aes-gcm = "0.10"
 cbc = { version = "0.1", features = ["alloc"] }
-chacha20poly1305 = "0.10"
 cipher = { version = "0.4", features = ["block-padding"] }
 sm3 = "0.4"
 sm4 = "0.5"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
-hmac = "0.12"
 crc32fast = "1.4"
 base64 = "0.22"
 hex = "0.4"
+url = "2.5"
 urlencoding = "2.1"
 html-escape = "0.2"
 
@@ -96,26 +95,26 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
-    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
     "Win32_System_Power",
+    "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_Threading",
-    "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.61", features = [
     "Foundation",
     "Foundation_Collections",
-    "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
     "Security_Cryptography",
     "Storage_Streams",
-    "Win32_System_Com",
     "Win32_System_WinRT",
 ] }
 objc2 = "0.6"
@@ -126,12 +125,10 @@ objc2-app-kit = { version = "0.3", features = [
     "NSImage",
     "NSImageRep",
     "NSResponder",
-    "NSPasteboard",
     "NSRunningApplication",
     "NSScreen",
     "NSView",
     "NSWindow",
-    "NSWindowScripting",
     "NSWorkspace",
     "objc2-core-foundation",
 ] }
@@ -142,6 +139,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSError",
     "NSGeometry",
     "NSString",
+    "NSURL",
 ] }
 objc2-vision = { version = "0.3", features = [
     "VNRequest",

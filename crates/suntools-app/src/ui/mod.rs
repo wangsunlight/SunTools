@@ -1,10 +1,9 @@
 pub mod empty_state;
-pub mod loading;
-pub(crate) use loading::IndexProgress;
+mod output;
 pub mod toast;
 
 pub use empty_state::{EmptyState, EmptyStateKind, EmptyStateSize};
-pub use loading::{DelayedLoader, file_list_skeleton, preview_skeleton};
+pub use output::{preview_line, preview_text, readonly_line, readonly_output};
 pub use toast::{ToastKind, ToastState, render_toast_overlay};
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -34,13 +33,35 @@ pub const OVERLAY_EDGE_PAD: f32 = 16.0;
 pub const OVERLAY_GAP: f32 = 8.0;
 
 // --- Unified Single-Bar Tool Header Height ---
+/// Height of the draggable header of a tool embedded in the frameless launcher window.
 pub const TOOL_HEADER_H: f32 = 52.0;
-/// Right padding reserved inside embedded tool headers for floating detach/hide buttons.
+/// Height of the compact, non-draggable toolbar used when a tool lives in its own
+/// native-titlebar window (detached tools, standalone Settings window).
+pub const DETACHED_TOOL_HEADER_H: f32 = 44.0;
+/// Right padding reserved inside embedded tool headers for the floating detach + close buttons.
 pub const EMBEDDED_HEADER_PR: f32 = 84.0;
+/// Right padding for embedded tool headers that only float a close button (no detach button).
+pub const EMBEDDED_HEADER_PR_NO_DETACH: f32 = 48.0;
 
-// --- Typography (runtime selection of cleanest installed Apple-like font; zero missing-font warnings) ---
+// --- Typography (runtime selection of the cleanest installed native UI font) ---
 static FONT_SANS_RESOLVED: OnceLock<SharedString> = OnceLock::new();
 static FONT_MONO_RESOLVED: OnceLock<SharedString> = OnceLock::new();
+
+/// Per-OS fonts that always exist; used as the `init_fonts` fallback and before it runs
+/// (e.g. headless UI tests), so no platform ever requests a missing family.
+#[cfg(target_os = "macos")]
+const SANS_DEFAULT: &str = ".AppleSystemUIFont";
+#[cfg(target_os = "windows")]
+const SANS_DEFAULT: &str = "Segoe UI";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const SANS_DEFAULT: &str = "Noto Sans";
+
+#[cfg(target_os = "macos")]
+const MONO_DEFAULT: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONO_DEFAULT: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONO_DEFAULT: &str = "DejaVu Sans Mono";
 
 pub fn init_fonts(cx: &App) {
     let available = cx.text_system().all_font_names();
@@ -54,30 +75,46 @@ pub fn init_fonts(cx: &App) {
     };
 
     #[cfg(target_os = "macos")]
-    let (sans_list, sans_fb, mono_list, mono_fb): (&[&str], &str, &[&str], &str) = (
+    let (sans_list, mono_list): (&[&str], &[&str]) = (
         &["PingFang SC", "SF Pro Text", "SF Pro", ".AppleSystemUIFont"],
-        ".AppleSystemUIFont",
         &["SF Mono", "Menlo", "Monaco"],
-        "Menlo",
     );
 
-    #[cfg(not(target_os = "macos"))]
-    let (sans_list, sans_fb, mono_list, mono_fb): (&[&str], &str, &[&str], &str) = (
+    // Native Windows UI faces first; CJK glyphs fall back through DirectWrite.
+    #[cfg(target_os = "windows")]
+    let (sans_list, mono_list): (&[&str], &[&str]) = (
         &[
+            "Segoe UI Variable Text",
+            "Microsoft YaHei UI",
+            "Segoe UI",
             "PingFang SC",
             "MiSans",
             "HarmonyOS Sans SC",
             "Noto Sans SC",
-            "Segoe UI Variable Text",
-            "Microsoft YaHei UI",
         ],
-        "Microsoft YaHei UI",
-        &["SF Mono", "JetBrains Mono", "Cascadia Mono", "Consolas"],
-        "Consolas",
+        &["Cascadia Mono", "JetBrains Mono", "SF Mono", "Consolas"],
     );
 
-    let sans = pick(sans_list, sans_fb);
-    let mono = pick(mono_list, mono_fb);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (sans_list, mono_list): (&[&str], &[&str]) = (
+        &[
+            "Noto Sans SC",
+            "Noto Sans CJK SC",
+            "PingFang SC",
+            "MiSans",
+            "HarmonyOS Sans SC",
+            "Noto Sans",
+        ],
+        &[
+            "JetBrains Mono",
+            "Cascadia Mono",
+            "SF Mono",
+            "DejaVu Sans Mono",
+        ],
+    );
+
+    let sans = pick(sans_list, SANS_DEFAULT);
+    let mono = pick(mono_list, MONO_DEFAULT);
     tracing::info!("resolved UI font: sans='{sans}', mono='{mono}'");
     let _ = FONT_SANS_RESOLVED.set(sans);
     let _ = FONT_MONO_RESOLVED.set(mono);
@@ -87,17 +124,14 @@ pub fn font_sans() -> SharedString {
     FONT_SANS_RESOLVED
         .get()
         .cloned()
-        .unwrap_or_else(|| SharedString::from(".SystemUIFont"))
+        .unwrap_or_else(|| SharedString::from(SANS_DEFAULT))
 }
 
 pub fn font_mono() -> SharedString {
-    FONT_MONO_RESOLVED.get().cloned().unwrap_or_else(|| {
-        SharedString::from(if cfg!(target_os = "macos") {
-            "Menlo"
-        } else {
-            "Consolas"
-        })
-    })
+    FONT_MONO_RESOLVED
+        .get()
+        .cloned()
+        .unwrap_or_else(|| SharedString::from(MONO_DEFAULT))
 }
 
 pub const TEXT_2XS: f32 = 10.5;
@@ -135,14 +169,15 @@ pub struct Palette {
     pub border: Hsla,
     pub border_subtle: Hsla,
     pub border_strong: Hsla,
-    pub specular_top: Hsla,
     // Ink hierarchy
     pub text: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
     pub text_placeholder: Hsla,
-    // Accents & semantics
+    // Accents & semantics (`brand*` is the single primary-blue source for buttons and theme)
     pub brand: Hsla,
+    pub brand_hover: Hsla,
+    pub brand_active: Hsla,
     pub brand_text: Hsla,
     pub brand_soft: Hsla,
     pub brand_border: Hsla,
@@ -194,12 +229,13 @@ impl Palette {
                 border: rgb(0x262930).into(),
                 border_subtle: rgb(0x202228).into(),
                 border_strong: rgb(0x323640).into(),
-                specular_top: Hsla::transparent_black(),
                 text: rgb(0xF1F3F5).into(),
                 text_secondary: rgb(0xB4BAC4).into(),
                 text_muted: rgb(0x7D8590).into(),
-                text_placeholder: rgb(0x525864).into(),
+                text_placeholder: rgb(0x8993A1).into(),
                 brand,
+                brand_hover: rgb(0x2563EB).into(),
+                brand_active: rgb(0x1D4ED8).into(),
                 brand_text: rgb(0x60A5FA).into(),
                 brand_soft: brand.opacity(0.14),
                 brand_border: brand.opacity(0.45),
@@ -242,12 +278,13 @@ impl Palette {
                 border: rgb(0xE2E5EA).into(),
                 border_subtle: rgb(0xEAECEF).into(),
                 border_strong: rgb(0xD1D5DB).into(),
-                specular_top: Hsla::transparent_black(),
                 text: rgb(0x111827).into(),
                 text_secondary: rgb(0x374151).into(),
                 text_muted: rgb(0x6B7280).into(),
-                text_placeholder: rgb(0x9CA3AF).into(),
+                text_placeholder: rgb(0x636C7A).into(),
                 brand,
+                brand_hover: rgb(0x1D4ED8).into(),
+                brand_active: rgb(0x1E40AF).into(),
                 brand_text: rgb(0x1D4ED8).into(),
                 brand_soft: brand.opacity(0.09),
                 brand_border: rgb(0x93C5FD).into(),
@@ -342,9 +379,9 @@ pub fn apply_suntools_theme(mode: ThemeMode, cx: &mut App) -> bool {
             Hsla::from(rgb(0x000000)).opacity(0.34)
         };
 
-        let pri: Hsla = rgb(0x2563EB).into();
-        let pri_hover: Hsla = rgb(0x1D4ED8).into();
-        let pri_active: Hsla = rgb(0x1E40AF).into();
+        let pri = p.brand;
+        let pri_hover = p.brand_hover;
+        let pri_active = p.brand_active;
         let pri_fg: Hsla = rgb(0xFFFFFF).into();
         theme.colors.primary = pri;
         theme.colors.primary_hover = pri_hover;
@@ -380,7 +417,7 @@ pub fn apply_suntools_theme(mode: ThemeMode, cx: &mut App) -> bool {
         hl.style.editor_active_line = Some(if is_dark {
             Hsla::from(rgb(0xFFFFFF)).opacity(0.03)
         } else {
-            Hsla::from(rgb(0x2563EB)).opacity(0.035)
+            p.brand.opacity(0.035)
         });
         hl.style.editor_line_number = Some(p.text_placeholder);
         hl.style.editor_active_line_number = Some(p.text_secondary);
@@ -427,12 +464,9 @@ pub fn apple_primary_btn(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> Stateful<Div> {
-    let bg: Hsla = rgb(0x2563EB).into();
-    let hover: Hsla = if p.is_dark {
-        rgb(0x3B82F6).into()
-    } else {
-        rgb(0x1D4ED8).into()
-    };
+    let bg = p.brand;
+    let hover = p.brand_hover;
+    let active = p.brand_active;
     div()
         .id(id)
         .flex()
@@ -444,6 +478,7 @@ pub fn apple_primary_btn(
         .rounded(px(6.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(active))
         .cursor_pointer()
         .text_size(px(TEXT_SM))
         .font_weight(FontWeight::MEDIUM)
@@ -487,22 +522,7 @@ pub fn icon_label_btn(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> Stateful<Div> {
-    let hover = p.fill_secondary;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(px(28.))
-        .px(px(9.))
-        .rounded(px(6.))
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
-        .text_size(px(TEXT_SM))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text_secondary)
-        .whitespace_nowrap()
+    ghost_button(id, p)
         .child(Icon::new(icon).size(px(13.5)).text_color(p.text_muted))
         .child(label.into())
 }
@@ -513,6 +533,10 @@ pub fn apple_ghost_btn(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> Stateful<Div> {
+    ghost_button(id, p).child(label.into())
+}
+
+fn ghost_button(id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
     let hover = p.fill_secondary;
     div()
         .id(id)
@@ -529,7 +553,6 @@ pub fn apple_ghost_btn(
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_secondary)
         .whitespace_nowrap()
-        .child(label.into())
 }
 
 /// Attaches a `gpui-component` tooltip to any `Stateful<Div>`.
@@ -607,26 +630,56 @@ pub fn apple_field_shell(p: &Palette) -> Div {
         .border_color(p.border)
 }
 
-/// Single unified draggable macOS tool header (`52px` tall).
-pub fn apple_tool_header(embedded: bool, p: &Palette) -> Div {
-    let pr = if embedded {
-        EMBEDDED_HEADER_PR
+/// A drag surface for a frameless window. Windows asks for the non-client hit
+/// before dispatching mouse events, so interactive children must use `.occlude()`.
+pub(crate) fn window_drag_region() -> Div {
+    #[cfg(target_os = "windows")]
+    {
+        div().window_control_area(WindowControlArea::Drag)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        div().on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+    }
+}
+
+/// Tool header height for the given hosting mode (see [`apple_tool_header_pr`]).
+pub fn tool_header_h(embedded: bool) -> f32 {
+    if embedded {
+        TOOL_HEADER_H
     } else {
-        SPACE_4
+        DETACHED_TOOL_HEADER_H
+    }
+}
+
+/// Unified tool header reserving [`EMBEDDED_HEADER_PR`] for the launcher's detach + close buttons.
+pub fn apple_tool_header(embedded: bool, p: &Palette) -> Div {
+    apple_tool_header_pr(embedded, EMBEDDED_HEADER_PR, p)
+}
+
+/// Unified tool header with an explicit right padding for the embedded case.
+///
+/// - `embedded == true`: `52px` bar inside the frameless launcher; it doubles as the window drag
+///   region and reserves `right_pad` for the launcher's floating buttons (use
+///   [`EMBEDDED_HEADER_PR`] or [`EMBEDDED_HEADER_PR_NO_DETACH`]).
+/// - `embedded == false`: the tool sits in its own window with a native titlebar, so this is a
+///   compact `44px` toolbar that is not draggable and ignores `right_pad` (no floating buttons).
+pub fn apple_tool_header_pr(embedded: bool, right_pad: f32, p: &Palette) -> Div {
+    let bar = if embedded {
+        window_drag_region()
+    } else {
+        div()
     };
-    div()
-        .flex()
+    bar.flex()
+        .flex_shrink_0()
         .items_center()
         .justify_between()
         .gap(px(SPACE_3))
-        .h(px(TOOL_HEADER_H))
+        .h(px(tool_header_h(embedded)))
         .pl(px(SPACE_5))
-        .pr(px(pr))
         .border_b_1()
         .border_color(p.border_subtle)
-        .on_mouse_down(MouseButton::Left, |_, window, _| {
-            window.start_window_move();
-        })
+        .pr(px(if embedded { right_pad } else { SPACE_4 }))
 }
 
 /// Quiet minimalist macOS keycap badge (soft translucent tint, never bulky).
@@ -649,23 +702,11 @@ pub fn kbd_chip(label: impl Into<SharedString>, p: &Palette) -> Div {
         .child(label.into())
 }
 
-/// Subtle borderless highlight (flat modern style — no synthetic gloss).
-pub fn active_row_shadow(_p: &Palette) -> Vec<BoxShadow> {
-    Vec::new()
-}
-
 /// Soft ambient shadow for floating HUD cards (toast, screenshot toolbar, magnifier).
 pub fn floating_shadow(p: &Palette) -> Vec<BoxShadow> {
     let alpha = if p.is_dark { 0.44 } else { 0.09 };
     let tight = if p.is_dark { 0.28 } else { 0.05 };
     vec![
-        BoxShadow {
-            color: p.specular_top,
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.),
-            inset: true,
-        },
         BoxShadow {
             color: Hsla::from(rgb(0x000000)).opacity(tight),
             offset: point(px(0.), px(2.)),
@@ -719,12 +760,13 @@ pub fn inline_error(msg: impl Into<SharedString>, p: &Palette) -> Div {
         .child(
             Icon::new(LucideIcon::CircleAlert)
                 .size(px(14.))
+                .flex_shrink_0()
                 .text_color(p.danger),
         )
-        .child(div().flex_1().child(msg.into()))
+        .child(div().flex_1().min_w_0().child(msg.into()))
 }
 
-/// Compact semantic badge pill (`rounded_full`).
+/// Compact semantic status badge.
 pub fn status_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
     div()
         .flex()
@@ -740,32 +782,19 @@ pub fn status_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
         .child(label.into())
 }
 
-/// Computes a viewport-safe `(x, y)` for a floating box anchored around `anchor` `(x, y, w, h)`.
-pub fn place_below_or_flip(
-    anchor: (f32, f32, f32, f32),
-    box_size: (f32, f32),
-    viewport: (f32, f32),
-) -> (f32, f32) {
-    let (anchor_x, anchor_y, anchor_w, anchor_h) = anchor;
-    let (box_w, box_h) = box_size;
-    let (vw, vh) = viewport;
+/// Prefer the space below a selection. If neither side fits, stay inside the crop.
+pub fn toolbar_top(y: f32, height: f32, bar_height: f32, viewport_height: f32) -> f32 {
     let pad = OVERLAY_EDGE_PAD;
-    let gap = OVERLAY_GAP;
-    let max_x = (vw - box_w - pad).max(pad);
-    let max_y = (vh - box_h - pad).max(pad);
-
-    let x = (anchor_x + anchor_w - box_w).clamp(pad, max_x);
-    let below_y = anchor_y + anchor_h + gap;
-    let above_y = anchor_y - box_h - gap;
-
-    let y = if below_y <= max_y {
-        below_y
-    } else if above_y >= pad {
-        above_y
+    let max_y = (viewport_height - bar_height - pad).max(pad);
+    let below = y + height + OVERLAY_GAP;
+    let above = y - bar_height - OVERLAY_GAP;
+    if below <= max_y {
+        below
+    } else if above >= pad {
+        above
     } else {
-        (anchor_y + anchor_h - box_h - gap).clamp(pad, max_y)
-    };
-    (x, y)
+        (y + height - bar_height - OVERLAY_GAP).clamp(pad, max_y)
+    }
 }
 
 /// Places a pointer-following floating box with 24px flip hysteresis so it never jitters near edges.
@@ -836,8 +865,12 @@ pub(crate) fn result_index(current: usize, len: usize, key: &str, rows: usize) -
 }
 
 #[cfg(test)]
-mod navigation_tests {
-    use super::result_index;
+mod tests {
+    use super::{
+        DETACHED_TOOL_HEADER_H, Palette, TOOL_HEADER_H, font_mono, font_sans, result_index,
+        tool_header_h,
+    };
+
     #[test]
     fn paging_keeps_one_row_of_context_and_does_not_wrap() {
         assert_eq!(result_index(0, 0, "down", 5), None);
@@ -847,5 +880,21 @@ mod navigation_tests {
         assert_eq!(result_index(9, 10, "pagedown", 5), Some(9));
         assert_eq!(result_index(1, 10, "pageup", 5), Some(0));
         assert_eq!(result_index(1, 10, "left", 5), None);
+    }
+
+    #[test]
+    fn fallback_fonts_and_header_metrics_are_valid_without_init() {
+        let sans = font_sans();
+        let mono = font_mono();
+        assert!(!sans.is_empty());
+        assert!(!mono.is_empty());
+        assert_ne!(sans.as_ref(), ".SystemUIFont");
+        assert_eq!(tool_header_h(true), TOOL_HEADER_H);
+        assert_eq!(tool_header_h(false), DETACHED_TOOL_HEADER_H);
+        for dark in [false, true] {
+            let p = Palette::from_dark(dark);
+            assert_ne!(p.brand, p.brand_hover);
+            assert_ne!(p.brand_hover, p.brand_active);
+        }
     }
 }

@@ -1,13 +1,18 @@
 use crate::state::{ActiveTool, AppEvent};
 use async_channel::Sender;
+use interprocess::ConnectWaitMode;
 use interprocess::local_socket::{
-    GenericNamespaced, ListenerOptions, NameType, prelude::*, traits::ListenerExt,
+    ConnectOptions, ListenerOptions, Name, prelude::*, traits::ListenerExt,
 };
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The wire format admits exactly one action byte. No file names, command lines
-/// or tool input can be supplied by the sender. 'S' also accepts legacy SHOW.
+/// or tool input can be supplied by the sender.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LaunchAction {
@@ -21,10 +26,10 @@ pub enum LaunchAction {
     Hash = b'h',
     Cipher = b'c',
     Jwt = b'w',
-    Files = b'f',
     Timestamp = b't',
-    Regex = b'r',
-    Diff = b'd',
+    Qr = b'q',
+    Password = b'p',
+    Ip = b'i',
 }
 
 impl LaunchAction {
@@ -38,10 +43,10 @@ impl LaunchAction {
         Self::Hash,
         Self::Cipher,
         Self::Jwt,
-        Self::Files,
         Self::Timestamp,
-        Self::Regex,
-        Self::Diff,
+        Self::Qr,
+        Self::Password,
+        Self::Ip,
     ];
 
     fn decode(byte: u8) -> Option<Self> {
@@ -55,109 +60,255 @@ impl LaunchAction {
             "hash" => Self::Hash,
             "cipher" => Self::Cipher,
             "jwt" => Self::Jwt,
-            "file" | "files" => Self::Files,
             "timestamp" | "ts" => Self::Timestamp,
-            "regex" | "re" => Self::Regex,
-            "diff" => Self::Diff,
+            "qr" | "qrcode" => Self::Qr,
+            "password" | "pwd" => Self::Password,
+            "ip" => Self::Ip,
             "settings" | "prefs" => Self::Settings,
             _ => return None,
         })
     }
 
     pub fn event(self) -> Option<AppEvent> {
-        let crypto = |initial_tab| ActiveTool::Crypto {
-            initial_tab,
-            initial: None,
-            initial_enc: None,
-        };
-        let tool = match self {
+        use suntools_plugin::builtin::ToolRoute;
+        let route = match self {
             Self::Show => return Some(AppEvent::ShowLauncher),
             Self::Screenshot => return Some(AppEvent::StartScreenshot),
             Self::Settings => return Some(AppEvent::OpenSettings),
             Self::Silent => return None,
-            Self::Json => ActiveTool::Json { initial: None },
-            Self::Crypto => crypto(0),
-            Self::Hash => crypto(1),
-            Self::Cipher => crypto(2),
-            Self::Jwt => crypto(3),
-            Self::Files => ActiveTool::Files {
-                initial_query: None,
-            },
-            Self::Timestamp => ActiveTool::Timestamp { initial: None },
-            Self::Regex => ActiveTool::Regex {
-                pattern: None,
-                text: None,
-            },
-            Self::Diff => ActiveTool::Diff {
-                left: None,
-                right: None,
-                json_mode: false,
-            },
+            Self::Json => ToolRoute::Json,
+            Self::Crypto => ToolRoute::Crypto,
+            Self::Hash => ToolRoute::Hash,
+            Self::Cipher => ToolRoute::Cipher,
+            Self::Jwt => ToolRoute::Jwt,
+            Self::Timestamp => ToolRoute::Timestamp,
+            Self::Qr => ToolRoute::Qr,
+            Self::Password => ToolRoute::Password,
+            Self::Ip => ToolRoute::Ip,
         };
-        Some(AppEvent::OpenTool(tool))
+        ActiveTool::from_route(route, &serde_json::Value::Null).map(AppEvent::OpenTool)
     }
 }
 
-const SOCKET_NAME: &str = "dev.suntools.app.ipc";
+pub enum InstanceRole {
+    /// Forwarded the action to an already-running SunTools instance; caller should exit.
+    Forwarded,
+    /// This process is the primary instance. Keep the guard alive until shutdown so the IPC
+    /// listener stops cleanly and removes its socket file on exit.
+    Primary(Option<InstanceGuard>),
+}
 
-fn socket_name() -> Option<interprocess::local_socket::Name<'static>> {
-    if GenericNamespaced::is_supported() {
-        SOCKET_NAME.to_ns_name::<GenericNamespaced>().ok()
-    } else {
-        None
+pub struct InstanceGuard {
+    shutdown: Arc<AtomicBool>,
+    wake_name: Name<'static>,
+    #[cfg(unix)]
+    sock_path: Option<PathBuf>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Windows discards a pipe connection that closes before accept(). Keep
+        // the wake-up client alive while the listener finishes its current read.
+        let wake = ConnectOptions::new()
+            .name(self.wake_name.clone())
+            .wait_mode(ConnectWaitMode::Timeout(Duration::from_millis(500)))
+            .connect_sync();
+        if let Some(handle) = self.handle.take() {
+            match wake {
+                Ok(_client) => {
+                    let _ = handle.join();
+                }
+                Err(err) => tracing::warn!("could not wake instance listener: {err}"),
+            }
+        }
+        #[cfg(unix)]
+        if let Some(path) = &self.sock_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
+}
+
+struct IpcEndpoint {
+    name: Name<'static>,
+    #[cfg(unix)]
+    sock_path: PathBuf,
+}
+
+#[cfg(windows)]
+fn resolve_endpoint() -> Option<IpcEndpoint> {
+    use interprocess::local_socket::{GenericNamespaced, NameType};
+    if !GenericNamespaced::is_supported() {
+        return None;
+    }
+    let user_id = suntools_platform::current_user_ipc_id();
+    let label = format!("dev.suntools.app.ipc.{user_id}");
+    let name = label.to_ns_name::<GenericNamespaced>().ok()?;
+    Some(IpcEndpoint { name })
+}
+
+#[cfg(unix)]
+fn resolve_endpoint() -> Option<IpcEndpoint> {
+    use interprocess::local_socket::GenericFilePath;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Unix domain socket paths have a 104-byte limit on macOS (`sun_path`). Prefer the user's
+    // cache directory when short enough, falling back to the per-user `$TMPDIR`.
+    let candidate_dir = suntools_platform::AppPaths::resolve()
+        .ok()
+        .map(|p| p.cache_dir.join("run"))
+        .filter(|dir| dir.join("ipc.sock").as_os_str().len() <= 96)
+        .unwrap_or_else(|| {
+            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+            let clean: String = user
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(16)
+                .collect();
+            let suffix = if clean.is_empty() { "user" } else { &clean };
+            std::env::temp_dir().join(format!("suntools-ipc-{suffix}"))
+        });
+
+    std::fs::create_dir_all(&candidate_dir).ok()?;
+    // Lock down the directory to 0700 before binding so no other local user can access the socket.
+    let _ = std::fs::set_permissions(&candidate_dir, std::fs::Permissions::from_mode(0o700));
+    let sock_path = candidate_dir.join("ipc.sock");
+    let name = sock_path.clone().to_fs_name::<GenericFilePath>().ok()?;
+    Some(IpcEndpoint { name, sock_path })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn resolve_endpoint() -> Option<IpcEndpoint> {
+    None
 }
 
 // Named pipes do not support receive timeouts. Poll only while the launch
 // request is in flight, so an idle connection cannot stall subsequent launches.
-fn receive(mut stream: LocalSocketStream) -> Option<LaunchAction> {
+fn receive(mut stream: LocalSocketStream, shutdown: &AtomicBool) -> Option<LaunchAction> {
     stream.set_nonblocking(true).ok()?;
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut byte = [0];
     loop {
         match stream.read(&mut byte) {
             Ok(1) => return LaunchAction::decode(byte[0]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(232) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.raw_os_error() == Some(232) => {}
             // A connected, empty Windows pipe may return a zero-byte read.
             Ok(0) if cfg!(windows) => {}
             _ => return None,
         }
-        if Instant::now() >= deadline {
+        if shutdown.load(Ordering::SeqCst) || Instant::now() >= deadline {
             return None;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-pub fn forward_or_listen(action: LaunchAction, events_tx: Sender<AppEvent>) -> bool {
-    let Some(name) = socket_name() else {
-        return false;
-    };
-    let forward = || {
-        LocalSocketStream::connect(name.clone())
-            .and_then(|mut stream| stream.write_all(&[action as u8]))
-            .is_ok()
-    };
-    if forward() {
-        return true;
+fn try_forward(name: &Name<'static>, action: LaunchAction) -> std::io::Result<()> {
+    let mut stream = LocalSocketStream::connect(name.clone())?;
+    stream.write_all(&[action as u8])
+}
+
+fn bind_listener(endpoint: &IpcEndpoint) -> std::io::Result<LocalSocketListener> {
+    #[cfg(windows)]
+    {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+        use interprocess::os::windows::security_descriptor::{
+            AsSecurityDescriptorExt as _, BorrowedSecurityDescriptor,
+        };
+        let mut opts = ListenerOptions::new().name(endpoint.name.clone());
+        if let Some(sd) = suntools_platform::with_current_user_security_descriptor(|ptr| unsafe {
+            BorrowedSecurityDescriptor::from_ptr(ptr).to_owned_sd().ok()
+        })
+        .flatten()
+        {
+            opts = opts.security_descriptor(sd);
+        }
+        opts.create_sync()
     }
-    let Ok(listener) = ListenerOptions::new().name(name.clone()).create_sync() else {
-        return forward();
-    };
-    std::thread::Builder::new()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Note: `interprocess` 2.4's `ListenerOptionsExt::mode()` returns `Unsupported` on macOS
+        // because `fchmod` on unbound sockets is not supported there. The parent dir is already
+        // `0700`, and we immediately restrict the socket file itself to `0600` upon bind.
+        let listener = ListenerOptions::new()
+            .name(endpoint.name.clone())
+            .create_sync()?;
+        let _ =
+            std::fs::set_permissions(&endpoint.sock_path, std::fs::Permissions::from_mode(0o600));
+        Ok(listener)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        ListenerOptions::new()
+            .name(endpoint.name.clone())
+            .create_sync()
+    }
+}
+
+fn spawn_listener(
+    listener: LocalSocketListener,
+    endpoint: IpcEndpoint,
+    events_tx: Sender<AppEvent>,
+) -> Option<InstanceGuard> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_bg = Arc::clone(&shutdown);
+    let handle = std::thread::Builder::new()
         .name("suntools-single-instance".into())
         .spawn(move || {
-            for conn in listener.incoming().flatten() {
-                if let Some(event) = receive(conn).and_then(LaunchAction::event)
+            for conn in listener.incoming() {
+                if shutdown_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(conn) = conn else {
+                    continue;
+                };
+                if let Some(event) = receive(conn, &shutdown_bg).and_then(LaunchAction::event)
                     && events_tx.try_send(event).is_err()
                 {
                     break;
                 }
             }
+            drop(listener);
         })
-        .expect("cannot start single-instance listener");
-    false
+        .ok()?;
+    Some(InstanceGuard {
+        shutdown,
+        wake_name: endpoint.name,
+        #[cfg(unix)]
+        sock_path: Some(endpoint.sock_path),
+        handle: Some(handle),
+    })
+}
+
+pub fn forward_or_listen(action: LaunchAction, events_tx: Sender<AppEvent>) -> InstanceRole {
+    let Some(endpoint) = resolve_endpoint() else {
+        return InstanceRole::Primary(None);
+    };
+
+    match try_forward(&endpoint.name, action) {
+        Ok(()) => return InstanceRole::Forwarded,
+        #[cfg(unix)]
+        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+            // Stale socket left behind by an unclean exit or crash: remove ONLY when connect()
+            // actively refused (confirming no live process is listening on it).
+            let _ = std::fs::remove_file(&endpoint.sock_path);
+        }
+        Err(_) => {}
+    }
+
+    match bind_listener(&endpoint) {
+        Ok(listener) => InstanceRole::Primary(spawn_listener(listener, endpoint, events_tx)),
+        Err(_) => {
+            // Another instance may have won a startup race between connect() and bind().
+            if try_forward(&endpoint.name, action).is_ok() {
+                InstanceRole::Forwarded
+            } else {
+                InstanceRole::Primary(None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +322,21 @@ mod tests {
         }
         assert_eq!(LaunchAction::decode(0), None);
         let launch = |arg: &str| crate::parse_launch_args([arg.to_owned()]).action.event();
+        assert!(matches!(
+            launch("--open=qr"),
+            Some(AppEvent::OpenTool(ActiveTool::Qr {
+                initial: None,
+                scan: false
+            }))
+        ));
+        assert!(matches!(
+            launch("--open=password"),
+            Some(AppEvent::OpenTool(ActiveTool::Password))
+        ));
+        assert!(matches!(
+            launch("--open=ip"),
+            Some(AppEvent::OpenTool(ActiveTool::Ip { initial: None }))
+        ));
         assert!(matches!(
             launch("--open=hash"),
             Some(AppEvent::OpenTool(ActiveTool::Crypto {
@@ -192,22 +358,96 @@ mod tests {
 
     #[test]
     fn local_socket_round_trip() {
-        let label = format!("dev.suntools.test.{}", std::process::id());
-        let name = label.as_str().to_ns_name::<GenericNamespaced>().unwrap();
+        #[cfg(windows)]
+        let name = {
+            use interprocess::local_socket::GenericNamespaced;
+            format!("dev.suntools.test.{}", std::process::id())
+                .to_ns_name::<GenericNamespaced>()
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let (name, sock_path) = {
+            use interprocess::local_socket::GenericFilePath;
+            let p = std::env::temp_dir().join(format!("suntools-test-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            (p.clone().to_fs_name::<GenericFilePath>().unwrap(), p)
+        };
+
         let listener = ListenerOptions::new()
             .name(name.clone())
             .create_sync()
             .unwrap();
+        let client_name = name.clone();
         let sender = std::thread::spawn(move || {
-            let mut client = LocalSocketStream::connect(
-                label.as_str().to_ns_name::<GenericNamespaced>().unwrap(),
-            )
-            .unwrap();
+            let mut client = LocalSocketStream::connect(client_name).unwrap();
             std::thread::sleep(Duration::from_millis(30));
-            client.write_all(&[LaunchAction::Diff as u8]).unwrap();
+            client.write_all(&[LaunchAction::Json as u8]).unwrap();
         });
         let conn = listener.accept().unwrap();
-        assert_eq!(receive(conn), Some(LaunchAction::Diff));
+        assert_eq!(
+            receive(conn, &AtomicBool::new(false)),
+            Some(LaunchAction::Json)
+        );
         sender.join().unwrap();
+        drop(listener);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    #[test]
+    fn instance_guard_shuts_down_listener_cleanly() {
+        #[cfg(windows)]
+        let endpoint = {
+            use interprocess::local_socket::GenericNamespaced;
+            let name = format!("dev.suntools.shutdown.{}", std::process::id())
+                .to_ns_name::<GenericNamespaced>()
+                .unwrap();
+            IpcEndpoint { name }
+        };
+        #[cfg(unix)]
+        let endpoint = {
+            use interprocess::local_socket::GenericFilePath;
+            let sock_path =
+                std::env::temp_dir().join(format!("suntools-shutdown-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock_path);
+            let name = sock_path.clone().to_fs_name::<GenericFilePath>().unwrap();
+            IpcEndpoint { name, sock_path }
+        };
+
+        let listener = bind_listener(&endpoint).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let wake_name = endpoint.name.clone();
+        let guard = spawn_listener(listener, endpoint, tx).unwrap();
+        try_forward(&wake_name, LaunchAction::Settings).unwrap();
+        let ev = rx.recv_blocking().unwrap();
+        assert!(matches!(ev, AppEvent::OpenSettings));
+        drop(guard);
+        // After clean shutdown, connecting should fail instead of hanging.
+        assert!(try_forward(&wake_name, LaunchAction::Show).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_while_another_client_is_still_sending() {
+        use interprocess::local_socket::GenericNamespaced;
+        use std::sync::mpsc;
+
+        let name = format!("dev.suntools.busy.{}", std::process::id())
+            .to_ns_name::<GenericNamespaced>()
+            .unwrap();
+        let endpoint = IpcEndpoint { name: name.clone() };
+        let listener = bind_listener(&endpoint).unwrap();
+        let (tx, _rx) = async_channel::unbounded();
+        let guard = spawn_listener(listener, endpoint, tx).unwrap();
+        // Leave the listener reading the first client when shutdown starts.
+        let _busy = LocalSocketStream::connect(name).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        let (done, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(guard);
+            let _ = done.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(3))
+            .expect("shutdown blocked waiting for a second wake-up");
     }
 }

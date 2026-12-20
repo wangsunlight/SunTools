@@ -1,6 +1,38 @@
 use super::*;
+use crate::ui::{preview_line, preview_text};
+use gpui_kit::component::Sizable as _;
 
 impl LauncherView {
+    pub(crate) fn apps_refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .action_menu
+            .as_ref()
+            .is_some_and(|menu| menu.item.kind == ItemKind::App)
+        {
+            self.action_menu = None;
+        }
+        if self.query.trim().is_empty() {
+            self.clamp_home_focus(cx);
+        } else {
+            let selected_id = self.results.get(self.selected).map(|item| item.id.clone());
+            // Refresh only apps, keeping generated values and displaced tools intact.
+            let results = cx
+                .global::<AppState>()
+                .engine
+                .refresh_apps(&self.query, std::mem::take(&mut self.results));
+            self.replace_results(results);
+            let selected =
+                selected_id.and_then(|id| self.results.iter().position(|item| item.id == id));
+            if selected.is_none() {
+                self.pending_confirm = None;
+            }
+            self.selected = selected.unwrap_or(0);
+            self.scroll_handle.scroll_to_item(self.selected);
+        }
+        self.sync_window_size(window, true, cx);
+        cx.notify();
+    }
+
     pub(super) fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -14,161 +46,173 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.query = query.clone();
-        self.pending_confirm_id = None;
+        if self.query != query {
+            self.qr_cache = None;
+        }
+        let was_empty = self.query.trim().is_empty();
+        self.query = query;
+        if was_empty && !self.query.trim().is_empty() {
+            self.clear_clipboard_suggestion();
+        } else if !was_empty
+            && self.query.trim().is_empty()
+            && self.active_tool.is_none()
+            && self.onboarding.is_none()
+        {
+            self.refresh_clipboard(window, cx);
+        }
+        self.pending_confirm = None;
         self.action_menu = None;
-        self.search_gen += 1;
-        self.searching = false;
-        self.selection_moved = false;
-        let current_gen = self.search_gen;
-        self.async_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.async_cancel = Arc::clone(&cancel);
-
-        let engine = Arc::clone(&cx.global::<AppState>().engine);
-        let fast = engine.search_fast(&query, &cancel);
-        let has_exact_inline = fast
-            .first()
-            .is_some_and(|i| i.kind == ItemKind::Inline && i.score >= 2400.0);
-        self.results = fast;
+        self.show_link_details = false;
+        let results = cx.global::<AppState>().engine.search_fast(&self.query);
+        self.replace_results(results);
         self.selected = 0;
-        self.clip_selected = false;
+        self.home_focus = HomeFocus::Tile(0);
         self.scroll_handle.scroll_to_item(0);
 
-        let trimmed = query.trim().to_string();
-        let is_pure_calc_or_ts = has_exact_inline
-            && (trimmed
-                .chars()
-                .any(|c| matches!(c, '+' | '*' | '/' | '^' | '%' | '('))
-                || (matches!(trimmed.len(), 10 | 13)
-                    && trimmed.bytes().all(|b| b.is_ascii_digit())));
-        if trimmed.len() >= 2
-            && trimmed.len() <= 200
-            && !is_pure_calc_or_ts
-            && !trimmed.starts_with('{')
-            && !trimmed.starts_with('[')
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-        {
-            let max_cfg = cx
-                .global::<AppState>()
-                .config()
-                .max_file_results
-                .clamp(5, 200);
-            self.searching = true;
-            let staged = cx.global::<AppState>().files.needs_second_pass(&trimmed);
-            let file_cap = if has_exact_inline { 4 } else { max_cfg.min(24) };
-            cx.spawn_in(window, async move |this, cx| {
-                for &preview in if staged {
-                    &[true, false][..]
-                } else {
-                    &[false][..]
-                } {
-                    let delay = if staged && !preview { 150 } else { 80 };
-                    smol::Timer::after(Duration::from_millis(delay)).await;
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let cancel_bg = cancel.clone();
-                    let engine = engine.clone();
-                    let trimmed = trimmed.clone();
-                    let mut io_hits = cx
-                        .background_executor()
-                        .spawn(async move { engine.search_io_pass(&trimmed, &cancel_bg, preview) })
-                        .await;
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if preview && io_hits.is_empty() {
-                        continue;
-                    }
-                    let complete = !preview || io_hits.len() >= file_cap;
-                    io_hits.truncate(file_cap);
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this.search_gen != current_gen
-                            || !cx
-                                .global::<AppState>()
-                                .windows
-                                .lock()
-                                .unwrap()
-                                .launcher_visible
-                        {
-                            return;
-                        }
-                        this.searching = !complete;
-                        let selected_id = if this.selection_moved
-                            || this.action_menu.is_some()
-                            || this.pending_confirm_id.is_some()
-                            || (staged && !preview)
-                        {
-                            this.results.get(this.selected).map(|i| i.id.clone())
-                        } else {
-                            None
-                        };
-                        this.results.retain(|item| item.kind != ItemKind::File);
-                        for hit in io_hits {
-                            if !this.results.iter().any(|r| r.id == hit.id) {
-                                this.results.push(hit);
-                            }
-                        }
-                        this.results.sort_by(|a, b| {
-                            b.score
-                                .partial_cmp(&a.score)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        this.results.truncate(32);
-                        if let Some(id) = selected_id {
-                            this.selected =
-                                this.results.iter().position(|i| i.id == id).unwrap_or(0);
-                            this.scroll_handle.scroll_to_item(this.selected);
-                        }
-                        if this.active_tool.is_none() {
-                            this.sync_window_size(window, true, cx);
-                        }
-                        cx.notify();
-                    });
-                    if complete {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
-        // Do not shrink to the empty-state height during the debounce period.
-        if !self.searching || !self.results.is_empty() {
-            self.sync_window_size(window, true, cx);
-        }
+        self.sync_window_size(window, true, cx);
         cx.notify();
     }
 
-    pub(super) fn ensure_qr_preview(
-        &mut self,
+    pub(super) fn replace_results(&mut self, results: suntools_core::engine::SearchResults) {
+        // Ignore callbacks from an earlier frame, even if the new rows reuse the same IDs.
+        self.result_version = self.result_version.wrapping_add(1);
+        self.results = results;
+    }
+
+    pub(super) fn ensure_qr_preview<'a>(
+        cache: &'a mut Option<QrPreview>,
         text: &str,
-    ) -> Option<(image::RgbaImage, Arc<RenderImage>)> {
-        if let Some((cached_txt, rgba, render)) = &self.qr_cache
-            && cached_txt == text
+        cx: &mut Context<Self>,
+    ) -> &'a mut QrPreview {
+        if cache
+            .as_ref()
+            .is_none_or(|preview| preview.text.as_ref() != text)
         {
-            return Some((rgba.clone(), Arc::clone(render)));
+            let text: Arc<str> = text.into();
+            let input = Arc::clone(&text);
+            let generation = Arc::clone(&text);
+            let task = views::background(
+                cx,
+                text.len() > 256,
+                move || views::qr::Preview::generate(&input),
+                move |this, result, cx| {
+                    // Replacing the query drops the previous task. Recheck the row as
+                    // well: a rescan or keyboard movement can change the selection.
+                    let Some(preview) = this.qr_cache.as_mut() else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&preview.text, &generation) {
+                        return;
+                    }
+                    preview.result = Some(result.map_err(|err| err.to_string()));
+                    let copy = std::mem::take(&mut preview.copy_on_ready);
+                    if copy
+                        && this.active_tool.is_none()
+                        && let Some(row) = this.results.get(this.selected)
+                        && row.qr_text() == Some(&preview.text)
+                    {
+                        let id = row.id.clone();
+                        this.copy_ready_qr(&id, cx);
+                    }
+                    cx.notify();
+                },
+            );
+            *cache = Some(QrPreview {
+                text,
+                result: None,
+                copy_on_ready: false,
+                _task: task,
+            });
         }
-        let rgba = suntools_tools::qr_tool::generate_qr_rgba(text, 6, 2).ok()?;
-        let render = rgba_to_render_image(&rgba);
-        self.qr_cache = Some((text.to_string(), rgba.clone(), Arc::clone(&render)));
-        Some((rgba, render))
+        cache.as_mut().unwrap()
+    }
+
+    pub(super) fn copy_ready_qr(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.qr_cache else {
+            return;
+        };
+        let Some(result) = &preview.result else {
+            preview.copy_on_ready = true;
+            return;
+        };
+        let result = match result {
+            Ok(code) => {
+                #[cfg(test)]
+                {
+                    self.copied_qr = Some(Arc::clone(&code.pixels));
+                    Ok(())
+                }
+                #[cfg(not(test))]
+                crate::state::copy_image_to_clipboard(&code.pixels).map_err(|err| err.to_string())
+            }
+            Err(message) => Err(message.clone()),
+        };
+        match result {
+            Ok(()) => {
+                cx.global::<AppState>().engine.record_use(id);
+                self.show_toast(ToastKind::Success, "已复制二维码图片", cx);
+            }
+            Err(message) => self.show_toast(ToastKind::Error, message, cx),
+        }
+    }
+
+    fn color_row(
+        index: usize,
+        label: &'static str,
+        value: String,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hover_bg = p.surface_hover;
+        div()
+            .id(("color-val", index))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .pl(px(6.))
+            .pr(px(2.))
+            .py(px(1.))
+            .rounded(px(5.))
+            .font_family(font_mono())
+            .text_size(px(TEXT_2XS))
+            .hover(move |s| s.bg(hover_bg))
+            .child(div().text_color(p.text_muted).flex_shrink_0().child(label))
+            .child(
+                div()
+                    .id(("color-output", index))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        preview_line(label, label, &value, window, cx)
+                            .text_right()
+                            .small()
+                            .text_size(px(TEXT_2XS))
+                            .text_color(p.text_secondary),
+                    ),
+            )
+            .child(
+                with_tip(
+                    apple_icon_btn(("color-copy", index), LucideIcon::Copy, p).size(px(20.)),
+                    format!("复制 {label}"),
+                )
+                .on_click(cx.listener(move |t, _, _, cx| {
+                    match copy_text_to_clipboard(&value) {
+                        Ok(()) => t.show_toast(ToastKind::Success, format!("已复制 {value}"), cx),
+                        Err(err) => t.show_toast(ToastKind::Error, format!("复制失败：{err}"), cx),
+                    }
+                })),
+            )
     }
 
     #[inline(never)]
-    pub(super) fn render_search_body(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
-        if self.searching && self.results.is_empty() {
-            return div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .text_size(px(TEXT_BASE))
-                .text_color(p.text_muted)
-                .child("正在搜索文件…");
-        }
+    pub(super) fn render_search_body(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if self.results.is_empty() {
             let q_display: String = if self.query.trim().chars().count() > 24 {
                 format!(
@@ -186,19 +230,19 @@ impl LauncherView {
                     format!("没有匹配「{q_display}」的结果"),
                 )
                 .action(
-                    apple_pill_chip("clear-search", "清空搜索", false, &p).on_click(cx.listener(
+                    apple_pill_chip("clear-search", "清空搜索", false, p).on_click(cx.listener(
                         |this, _, w, cx| {
                             this.clear_query(w, cx);
                         },
                     )),
                 )
-                .render(&p),
+                .render(p),
             );
         }
 
         let selected = self.selected.min(self.results.len() - 1);
-        let pending_confirm = self.pending_confirm_id.clone();
-        let selected_item = self.results[selected].clone();
+        let version = self.result_version;
+        let selected_item = &self.results[selected];
 
         let rows: Vec<AnyElement> = self
             .results
@@ -206,14 +250,8 @@ impl LauncherView {
             .enumerate()
             .map(|(idx, item)| {
                 let is_sel = idx == selected;
-                let item_clone = item.clone();
                 let swatch = item.payload.get("color").and_then(|v| v.as_str());
                 let hover_bg = p.surface_hover;
-                let inline_badge = item
-                    .inline_result
-                    .as_ref()
-                    .filter(|v| v.trim() != item.title.trim())
-                    .cloned();
                 div()
                     .id(("result-row", idx))
                     .flex()
@@ -239,40 +277,32 @@ impl LauncherView {
                     .when(!is_sel, |el| el.hover(move |s| s.bg(hover_bg)))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        if this.pointer_actually_moved(ev.position)
+                        if this.result_version == version
+                            && ev.pressed_button.is_none()
+                            && this.pointer_actually_moved(ev.position)
                             && this.selected != idx
                             && this.action_menu.is_none()
                         {
-                            this.selection_moved = true;
                             this.selected = idx;
-                            this.pending_confirm_id = None;
+                            this.pending_confirm = None;
                             cx.notify();
                         }
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener({
-                            let it_ctx = item.clone();
-                            move |this, _, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.result_version == version
+                                && let Some(item) = this.results.get(idx).cloned()
+                            {
                                 this.selected = idx;
-                                this.open_action_menu(it_ctx.clone(), cx);
+                                this.open_action_menu(item, Some(ev.position), cx);
                                 cx.stop_propagation();
                             }
                         }),
                     )
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        let secondary = match ev {
-                            ClickEvent::Mouse(m) => m.down.modifiers.secondary(cx),
-                            _ => false,
-                        };
-                        if this
-                            .results
-                            .get(idx)
-                            .is_some_and(|item| item.id == item_clone.id)
-                        {
-                            this.selected = idx;
-                            this.selection_moved = true;
-                            this.execute_item(item_clone.clone(), secondary, window, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.result_version == version {
+                            this.execute_index(idx, window, cx);
                         }
                     }))
                     .child(
@@ -310,116 +340,114 @@ impl LauncherView {
                                             .text_ellipsis()
                                             .child(item.title.clone()),
                                     )
-                                    .when_some(item.subtitle.clone(), |el, sub| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(TEXT_2XS))
-                                                .text_color(p.text_muted)
-                                                .whitespace_nowrap()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .child(sub),
-                                        )
-                                    }),
+                                    .when_some(
+                                        item.display_subtitle().map(str::to_owned),
+                                        |el, sub| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(TEXT_2XS))
+                                                    .text_color(p.text_muted)
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .child(sub),
+                                            )
+                                        },
+                                    ),
                             ),
                     )
-                    .when_some(inline_badge, |el, val| {
-                        el.child(
-                            div()
-                                .font_family(font_mono())
-                                .text_size(px(TEXT_XS))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.brand_text)
-                                .max_w(px(100.))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(val),
-                        )
-                    })
+                    .test_support()
                     .into_any_element()
             })
             .collect();
 
         // Right-hand preview inspector
-        let is_confirm = pending_confirm.as_deref() == Some(selected_item.id.as_str());
+        let is_confirm = self
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|p| p.id == selected_item.id);
         let swatch = selected_item.payload.get("color").and_then(|v| v.as_str());
-        let qr_text = selected_item
-            .payload
-            .get("qr_text")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let qr_rendered = qr_text.as_deref().and_then(|t| self.ensure_qr_preview(t));
-        let exec_item = selected_item.clone();
-        let preview =
-            if let Some((qr_rgba, qr_img)) = qr_rendered {
-                let qr_cp = qr_rgba.clone();
-                let qr_save = qr_rgba;
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .size_full()
-                    .px(px(20.))
-                    .gap(px(10.))
-                    .child(status_badge("二维码预览", p.brand_text, p.brand_soft))
-                    .child(
-                        div()
-                            .p(px(10.))
-                            .rounded(px(10.))
-                            .bg(rgb(0xFFFFFF))
-                            .border_1()
-                            .border_color(p.border)
-                            .child(img(qr_img).size(px(176.)).object_fit(ObjectFit::Contain)),
-                    )
-                    .child(
-                        div()
-                            .font_family(font_mono())
-                            .text_size(px(TEXT_2XS))
-                            .text_color(p.text_muted)
-                            .text_center()
-                            .max_w_full()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(compact_snippet(qr_text.as_deref().unwrap_or(""), 36)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(apple_primary_btn("qr-cp", "复制图片", &p).on_click(
-                                cx.listener(move |t, _, _, cx| {
-                                    if copy_image_to_clipboard(&qr_cp).is_ok() {
-                                        t.show_toast(ToastKind::Success, "已复制二维码图片", cx);
-                                    } else {
-                                        t.show_toast(ToastKind::Error, "复制失败，请重试", cx);
+        let qr_text = selected_item.qr_text();
+        let qr_rendered = qr_text.and_then(|text| {
+            Self::ensure_qr_preview(&mut self.qr_cache, text, cx)
+                .result
+                .as_ref()
+        });
+        let preview = if let Some(Ok(code)) = qr_rendered {
+            let qr_save = Arc::clone(&code.pixels);
+            let qr_img = Arc::clone(&code.image);
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(20.))
+                .gap(px(10.))
+                .child(status_badge("二维码预览", p.brand_text, p.brand_soft))
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(img(qr_img).size(px(176.)).object_fit(ObjectFit::Contain)),
+                )
+                .child(
+                    div()
+                        .id("qr-preview-text")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            preview_text("二维码内容", qr_text.unwrap_or(""), 2, window, cx)
+                                .small()
+                                .font_family(font_mono())
+                                .text_size(px(TEXT_2XS))
+                                .text_color(p.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            apple_primary_btn("qr-cp", "复制图片", p).on_click(cx.listener(
+                                move |t, _, w, cx| {
+                                    if t.result_version == version && t.selected == selected {
+                                        t.execute_index(selected, w, cx);
                                     }
-                                }),
-                            ))
-                            .child(apple_filled_btn("qr-save", "保存 PNG", &p).on_click(
-                                cx.listener(move |t, _, w, cx| {
-                                    if t.saving_qr {
+                                },
+                            )),
+                        )
+                        .child(
+                            apple_filled_btn("qr-save", "保存 PNG", p).on_click(cx.listener(
+                                move |t, _, w, cx| {
+                                    if t.result_version != version
+                                        || t.selected != selected
+                                        || t.saving_qr
+                                    {
                                         return;
                                     }
                                     t.saving_qr = true;
-                                    let img = qr_save.clone();
                                     set_native_topmost(w, false);
-                                    let rx = spawn_native_dialog(move || {
-                                        rfd::FileDialog::new()
-                                            .set_file_name("SunTools_QR.png")
-                                            .add_filter("PNG", &["png"])
-                                            .save_file()
-                                            .map(|path| suntools_capture::save_rgba(&img, &path))
-                                    });
+                                    let rx = views::qr::save_png(qr_save.clone());
                                     cx.spawn_in(w, async move |this, cx| {
                                         let result = rx.recv().await;
                                         let _ = this.update_in(cx, |t, w, cx| {
                                             t.saving_qr = false;
-                                            set_native_topmost(w, true);
-                                            t.focus_search(w, cx);
+                                            let visible = cx
+                                                .global::<AppState>()
+                                                .windows
+                                                .lock()
+                                                .unwrap()
+                                                .launcher_visible;
+                                            if visible {
+                                                set_native_topmost(w, true);
+                                                t.focus_search(w, cx);
+                                            }
                                             match result {
                                                 Ok(Some(Ok(()))) => t.show_toast(
                                                     ToastKind::Success,
@@ -436,195 +464,235 @@ impl LauncherView {
                                         });
                                     })
                                     .detach();
-                                }),
+                                },
                             )),
-                    )
-            } else if let Some(inline) = selected_item.inline_result.clone() {
-                let big_size = if inline.chars().count() <= 14 {
-                    28.0
-                } else if inline.chars().count() <= 24 {
-                    19.0
-                } else {
-                    14.5
-                };
-                let caption = if selected_item.title.trim() == inline.trim() {
-                    selected_item
-                        .subtitle
-                        .clone()
-                        .unwrap_or_else(|| selected_item.title.clone())
-                } else {
-                    selected_item.title.clone()
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .size_full()
-                    .px(px(20.))
-                    .gap(px(10.))
-                    .when(swatch.is_some(), |el| {
-                        el.child(render_item_badge_sized(
-                            56.,
-                            selected_item.kind,
-                            selected_item.icon.as_deref(),
-                            swatch,
-                            p.is_dark,
-                        ))
-                    })
-                    .child(status_badge(
-                        kind_label(selected_item.kind),
-                        p.brand_text,
-                        p.brand_soft,
-                    ))
-                    .child(
-                        div()
-                            .font_family(font_mono())
-                            .text_size(px(big_size))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text)
-                            .text_center()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .child(inline),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_XS))
-                            .text_color(p.text_muted)
-                            .text_center()
-                            .child(caption),
-                    )
-                    .child(
-                        apple_primary_btn("prev-copy", "复制结果", &p)
-                            .mt(px(4.))
-                            .px(px(16.))
-                            .on_click(cx.listener(move |t, _, w, cx| {
-                                t.execute_item(exec_item.clone(), false, w, cx);
-                            })),
-                    )
-                    .when_some(
-                        selected_item
-                            .payload
-                            .get("tailwind")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string),
-                        |el, tw| {
-                            let hex_v = selected_item
-                                .payload
-                                .get("hex")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let rgb_v = selected_item
-                                .payload
-                                .get("rgb")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let hsl_v = selected_item
-                                .payload
-                                .get("hsl")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let pairs =
-                                [("HEX", hex_v), ("RGB", rgb_v), ("HSL", hsl_v), ("TW", tw)];
-                            el.child(
-                                div()
-                                    .mt(px(8.))
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .p(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(p.field_bg)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .children(pairs.into_iter().map(|(k, v)| {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .font_family(font_mono())
-                                            .text_size(px(TEXT_2XS))
-                                            .child(div().text_color(p.text_muted).child(k))
-                                            .child(div().text_color(p.text_secondary).child(v))
-                                    })),
-                            )
-                        },
-                    )
+                        ),
+                )
+        } else if qr_text.is_some() {
+            let message = match qr_rendered {
+                Some(Err(error)) => error.clone(),
+                _ => "正在生成二维码…".into(),
+            };
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(p.text_muted)
+                .child(message)
+        } else if selected_item.kind == ItemKind::Inline {
+            let inline = selected_item.title.as_str();
+            let length = inline.chars().count();
+            let result = div().id("inline-output").test_support().w_full().min_w_0();
+            let result = if length <= 24 && !inline.contains(['\n', '\r']) {
+                let big_size = if length <= 14 { 28.0 } else { 16.5 };
+                result.child(
+                    preview_line("inline-value", "即时结果", inline, window, cx)
+                        .text_center()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(big_size))
+                        .h(px(big_size * 1.5))
+                        .text_color(p.text),
+                )
             } else {
-                let btn_lbl = if is_confirm {
-                    "再次确认执行"
-                } else if selected_item.kind == ItemKind::System {
-                    "执行命令"
-                } else {
-                    "打开"
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .size_full()
-                    .px(px(22.))
-                    .gap(px(8.))
-                    .child(render_item_badge_with_path(
-                        52.,
+                result.child(
+                    preview_text("即时结果", inline, 4, window, cx)
+                        .font_family(font_mono())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.5))
+                        .text_color(p.text),
+                )
+            };
+            let caption = selected_item
+                .subtitle
+                .clone()
+                .unwrap_or_else(|| selected_item.title.clone());
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(20.))
+                .gap(px(if swatch.is_some() { 6. } else { 10. }))
+                .when(swatch.is_some(), |el| {
+                    el.child(render_item_badge_sized(
+                        44.,
                         selected_item.kind,
                         selected_item.icon.as_deref(),
-                        selected_item.icon_path.as_deref(),
                         swatch,
                         p.is_dark,
                     ))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .text_size(px(TEXT_MD + 0.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .text_center()
-                            .max_w_full()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(selected_item.title.clone()),
-                    )
-                    .child(status_badge(
-                        kind_label(selected_item.kind),
-                        p.text_muted,
-                        p.fill_tertiary,
-                    ))
-                    .when_some(selected_item.subtitle.clone(), |el, sub| {
+                })
+                .child(status_badge(
+                    kind_label(selected_item.kind),
+                    p.brand_text,
+                    p.brand_soft,
+                ))
+                .child(result)
+                .child(
+                    div()
+                        .text_size(px(TEXT_XS))
+                        .text_color(p.text_muted)
+                        .text_center()
+                        .child(caption),
+                )
+                .child(
+                    apple_primary_btn("prev-copy", "复制结果", p)
+                        .mt(px(4.))
+                        .px(px(16.))
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            if t.result_version == version {
+                                t.execute_index(selected, w, cx);
+                            }
+                        })),
+                )
+                .when_some(
+                    selected_item
+                        .payload
+                        .get("tailwind")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
+                    |el, tw| {
+                        let hex_v = selected_item
+                            .payload
+                            .get("hex")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let rgb_v = selected_item
+                            .payload
+                            .get("rgb")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let hsl_v = selected_item
+                            .payload
+                            .get("hsl")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let pairs = [("HEX", hex_v), ("RGB", rgb_v), ("HSL", hsl_v), ("TW", tw)];
                         el.child(
                             div()
+                                .id("color-results")
+                                .test_support()
+                                .mt(px(4.))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .p(px(6.))
+                                .rounded(px(8.))
+                                .bg(p.field_bg)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .children(
+                                    pairs
+                                        .into_iter()
+                                        .enumerate()
+                                        .filter(|(_, (_, v))| !v.is_empty())
+                                        .map(|(ci, (k, v))| {
+                                            Self::color_row(ci, k, v, p, window, cx)
+                                        }),
+                                ),
+                        )
+                    },
+                )
+        } else {
+            let btn_lbl = if is_confirm {
+                "再次确认执行"
+            } else if selected_item.plugin_id == "builtin.ip"
+                && selected_item.kind == ItemKind::SmartTool
+            {
+                "查询"
+            } else if selected_item.kind == ItemKind::System {
+                "执行命令"
+            } else {
+                "打开"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(22.))
+                .gap(px(8.))
+                .child(render_item_badge_with_path(
+                    52.,
+                    selected_item.kind,
+                    selected_item.icon.as_deref(),
+                    selected_item.icon_path.as_deref(),
+                    swatch,
+                    p.is_dark,
+                ))
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(TEXT_MD + 0.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .text_center()
+                        .max_w_full()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(selected_item.title.clone()),
+                )
+                .child(status_badge(
+                    kind_label(selected_item.kind),
+                    p.text_muted,
+                    p.fill_tertiary,
+                ))
+                .when_some(
+                    selected_item.display_subtitle().map(str::to_owned),
+                    |el, sub| {
+                        el.child(with_tip(
+                            div()
+                                .id("selected-subtitle")
                                 .mt(px(2.))
                                 .text_size(px(TEXT_XS))
                                 .text_color(p.text_muted)
                                 .text_center()
                                 .max_w_full()
-                                .overflow_hidden()
-                                .child(sub),
-                        )
-                    })
-                    .when(is_confirm, |el| {
-                        el.child(status_badge(
-                            "危险操作：再按 ↵ 确认",
-                            p.danger,
-                            p.danger_soft,
+                                .max_h(px(85.))
+                                .overflow_y_scroll()
+                                .child(sub.clone()),
+                            sub,
                         ))
-                    })
-                    .child(
-                        apple_primary_btn("prev-open", btn_lbl, &p)
-                            .mt(px(6.))
-                            .px(px(18.))
-                            .on_click(cx.listener(move |t, _, w, cx| {
-                                t.execute_item(exec_item.clone(), false, w, cx);
-                            })),
-                    )
-            };
+                    },
+                )
+                .when(is_confirm, |el| {
+                    el.child(status_badge(
+                        "危险操作 · 5 秒内再按 ↵ 确认",
+                        p.danger,
+                        p.danger_soft,
+                    ))
+                })
+                .child(
+                    apple_primary_btn("prev-open", btn_lbl, p)
+                        .mt(px(6.))
+                        .px(px(18.))
+                        .on_click(cx.listener(move |t, ev: &ClickEvent, w, cx| {
+                            if t.result_version != version || t.selected != selected {
+                                return;
+                            }
+                            if is_confirm {
+                                if ev.click_count() == 1
+                                    && !ev.is_keyboard()
+                                    && t.pending_confirm
+                                        .as_ref()
+                                        .is_some_and(|p| p.id == t.results[selected].id)
+                                {
+                                    t.confirm_selected(w, cx);
+                                }
+                            } else {
+                                t.execute_index(selected, w, cx);
+                            }
+                        })),
+                )
+        };
 
         div()
             .flex()

@@ -1,6 +1,5 @@
 use crate::ui::{
-    Palette, RADIUS_ITEM, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_BASE, TEXT_MD,
-    TEXT_SM,
+    Palette, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_BASE, TEXT_MD, TEXT_SM,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
@@ -11,18 +10,14 @@ use gpui_kit::*;
 pub enum EmptyStateKind {
     FirstUse,
     NoResults,
-    #[allow(dead_code)]
-    Failed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EmptyStateSize {
+    /// Centered full-panel state: icon tile, title, optional description, actions.
     Page,
-    #[allow(dead_code)]
-    Card,
+    /// Single `48px` list row: inline icon + title, trailing actions.
     Row,
-    #[allow(dead_code)]
-    Menu,
 }
 
 /// Shared empty state following Kubai Tip 022:
@@ -68,23 +63,14 @@ impl EmptyState {
     }
 
     pub fn render(self, p: &Palette) -> Div {
+        // Empty states are never alarming: both kinds use the quiet slate tile (Tip 022).
         let (icon_fg, icon_bg) = match self.kind {
-            EmptyStateKind::Failed => (p.danger, p.danger_soft),
             EmptyStateKind::FirstUse | EmptyStateKind::NoResults => {
                 (p.quiet_slate, p.quiet_slate_soft)
             }
         };
 
         match self.size {
-            EmptyStateSize::Menu => div()
-                .flex()
-                .items_center()
-                .px(px(SPACE_3))
-                .py(px(SPACE_2))
-                .text_size(px(TEXT_SM))
-                .text_color(p.text_muted)
-                .child(self.title),
-
             EmptyStateSize::Row => div()
                 .flex()
                 .items_center()
@@ -101,50 +87,6 @@ impl EmptyState {
                         .gap(px(SPACE_2))
                         .child(Icon::new(self.icon).size(px(16.)).text_color(icon_fg))
                         .child(self.title),
-                )
-                .when(!self.actions.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_2))
-                            .children(self.actions),
-                    )
-                }),
-
-            EmptyStateSize::Card => div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_3))
-                .p(px(SPACE_3))
-                .rounded(px(RADIUS_PANEL))
-                .border_1()
-                .border_color(p.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_3))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(40.))
-                                .rounded(px(RADIUS_ITEM))
-                                .bg(icon_bg)
-                                .border_1()
-                                .border_color(icon_fg.opacity(0.18))
-                                .child(Icon::new(self.icon).size(px(20.)).text_color(icon_fg)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(TEXT_BASE))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_secondary)
-                                .child(self.title),
-                        ),
                 )
                 .when(!self.actions.is_empty(), |el| {
                     el.child(

@@ -5,14 +5,13 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Core dispatch engine, SQLite storage, configuration, and frecency ranking for SunTools"
+description = "Core dispatch engine, JSON storage, configuration, and frecency ranking for SunTools"
 
 [dependencies]
 suntools-plugin.workspace = true
-suntools-platform.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
-regex.workspace = true
-rusqlite.workspace = true
+tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true

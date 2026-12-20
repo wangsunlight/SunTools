@@ -8,7 +8,6 @@ use directories::ProjectDirs;
 use raw_window_handle::RawWindowHandle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 /// Represents an installed desktop application discovered on the host OS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,17 +20,6 @@ pub struct AppEntry {
     /// True for virtual shell apps (e.g. Windows UWP/MSIX `shell:AppsFolder\...`) without a direct file path.
     #[serde(default)]
     pub is_virtual: bool,
-}
-
-/// Represents a file or directory returned by the file search engine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileEntry {
-    pub path: PathBuf,
-    pub name: String,
-    pub ext: String,
-    pub size: u64,
-    pub modified_at: i64,
-    pub is_dir: bool,
 }
 
 /// Built-in OS-level quick commands.
@@ -47,20 +35,12 @@ pub enum SystemAction {
     Shutdown,
 }
 
-/// Status of OS privacy permissions required by advanced features (mainly macOS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionStatus {
-    pub screen_recording: bool,
-    pub accessibility: bool,
-}
-
 /// Resolves standard per-user data, logs, and cache directories for SunTools.
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub icons_dir: PathBuf,
-    pub db_path: PathBuf,
 }
 
 impl AppPaths {
@@ -71,7 +51,6 @@ impl AppPaths {
         let logs_dir = data_dir.join("logs");
         let cache_dir = proj.cache_dir().to_path_buf();
         let icons_dir = cache_dir.join("icons");
-        let db_path = data_dir.join("suntools.db");
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&logs_dir)?;
         std::fs::create_dir_all(&icons_dir)?;
@@ -80,7 +59,6 @@ impl AppPaths {
             logs_dir,
             cache_dir,
             icons_dir,
-            db_path,
         })
     }
 }
@@ -96,29 +74,7 @@ pub(crate) fn fnv1a_hex(input: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Returns default directories indexed by the built-in Windows file indexer.
-pub fn default_index_roots() -> Vec<PathBuf> {
-    let Some(user_dirs) = directories::UserDirs::new() else {
-        return Vec::new();
-    };
-    let mut roots = Vec::new();
-    for dir in [
-        user_dirs.desktop_dir(),
-        user_dirs.document_dir(),
-        user_dirs.download_dir(),
-        user_dirs.picture_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if dir.exists() {
-            roots.push(dir.to_path_buf());
-        }
-    }
-    roots
-}
-
-/// Configures a native window to behave as a floating Spotlight-like overlay
+/// Configures a native window to behave as a floating launcher overlay
 /// (hidden from taskbar/Dock, always-on-top, visible over full-screen spaces on macOS).
 pub fn configure_launcher_window(handle: RawWindowHandle) {
     #[cfg(target_os = "windows")]
@@ -164,13 +120,18 @@ pub fn set_overlay_physical_bounds(
     let _ = (handle, x, y, width, height, activate);
 }
 
-/// Returns the mouse cursor position in physical virtual-screen coordinates on Windows.
+/// Returns the mouse cursor position in physical virtual-screen coordinates on Windows,
+/// or CoreGraphics logical display coordinates on macOS (matching `xcap` display bounds).
 pub fn cursor_screen_position() -> Option<(i32, i32)> {
     #[cfg(target_os = "windows")]
     {
         windows::cursor_screen_position()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::cursor_screen_position()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }
@@ -186,22 +147,13 @@ pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
     let _ = (handle, enabled);
 }
 
-/// Sets native window opacity in `[0.2, 1.0]` (used by pinned screenshot windows).
-pub fn set_window_opacity(handle: RawWindowHandle, opacity: f32) {
-    let clamped = opacity.clamp(0.2, 1.0);
-    #[cfg(target_os = "windows")]
-    windows::set_window_opacity(handle, clamped);
-    #[cfg(target_os = "macos")]
-    macos::set_window_opacity(handle, clamped);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (handle, clamped);
-}
-
-/// Toggles always-on-top window flag on Windows (temporarily dropped while native file dialogs run).
+/// Toggles always-on-top window level (temporarily dropped while native file dialogs run).
 pub fn set_window_topmost(handle: RawWindowHandle, topmost: bool) {
     #[cfg(target_os = "windows")]
     windows::set_window_topmost(handle, topmost);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::set_window_topmost(handle, topmost);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (handle, topmost);
 }
 
@@ -209,7 +161,9 @@ pub fn set_window_topmost(handle: RawWindowHandle, topmost: bool) {
 pub fn position_window_in_work_area(handle: RawWindowHandle, center: bool) {
     #[cfg(target_os = "windows")]
     windows::position_window_in_work_area(handle, center);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::position_window_in_work_area(handle, center);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (handle, center);
 }
 
@@ -225,14 +179,21 @@ pub fn position_window_on_cursor_monitor(handle: RawWindowHandle, top_ratio: f32
     let _ = (handle, ratio);
 }
 
-/// Shows or hides a native window and focuses/restores the previous foreground app when appropriate.
-pub fn set_window_visible(handle: RawWindowHandle, visible: bool, restore_previous_focus: bool) {
+/// Shows or hides a native window. When `visible` is true, `activate` controls whether the window
+/// is focused (and captures the previous external foreground window); pass `false` for pins/overlays.
+/// When `visible` is false, `restore_previous_focus` restores the previously active external app.
+pub fn set_window_visible(
+    handle: RawWindowHandle,
+    visible: bool,
+    activate: bool,
+    restore_previous_focus: bool,
+) {
     #[cfg(target_os = "windows")]
-    windows::set_window_visible(handle, visible, restore_previous_focus);
+    windows::set_window_visible(handle, visible, activate, restore_previous_focus);
     #[cfg(target_os = "macos")]
-    macos::set_window_visible(handle, visible, restore_previous_focus);
+    macos::set_window_visible(handle, visible, activate, restore_previous_focus);
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (handle, visible, restore_previous_focus);
+    let _ = (handle, visible, activate, restore_previous_focus);
 }
 
 /// Remembers the currently active external window/app right before showing the launcher.
@@ -243,69 +204,19 @@ pub fn capture_previous_foreground() {
     macos::capture_previous_foreground();
 }
 
-/// Returns the executable/application name of the previously active external foreground window.
-pub fn previous_foreground_app_name() -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::previous_foreground_app_name()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::previous_foreground_app_name()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        None
-    }
+/// Returns a deterministic per-user identifier for isolating Windows IPC named pipes.
+#[cfg(target_os = "windows")]
+pub fn current_user_ipc_id() -> String {
+    windows::current_user_ipc_id()
 }
 
-/// Returns true if the current system clipboard is marked sensitive/excluded by a password manager.
-pub fn is_clipboard_concealed() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows::is_clipboard_concealed()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::is_clipboard_concealed()
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        false
-    }
-}
-
-fn ignored_source(sources: impl IntoIterator<Item = String>, ignored: &[String]) -> bool {
-    sources.into_iter().any(|source| {
-        let name = source.to_lowercase();
-        ignored.iter().any(|rule| {
-            let rule = rule.trim().to_lowercase();
-            let rule = rule.strip_suffix(".exe").unwrap_or(&rule);
-            !rule.is_empty() && name.contains(rule)
-        })
-    })
-}
-
-/// Use both the last foreground app and the actual clipboard owner when available.
-pub fn clipboard_source_ignored(ignored: &[String]) -> bool {
-    if ignored.is_empty() {
-        return false;
-    }
-    #[cfg(target_os = "windows")]
-    let owner = windows::clipboard_owner_app_name();
-    #[cfg(not(target_os = "windows"))]
-    let owner = None;
-    ignored_source(
-        [owner, previous_foreground_app_name()]
-            .into_iter()
-            .flatten(),
-        ignored,
-    )
-}
-
-/// Discovers installed desktop applications using default locations only.
-pub fn scan_applications(icons_dir: &Path) -> Vec<AppEntry> {
-    scan_applications_with_dirs(icons_dir, &[])
+/// Constructs a Windows self-relative `SECURITY_DESCRIPTOR` restricting access to the current user
+/// SID, passes its pointer to `f`, and frees the underlying OS allocation before returning.
+#[cfg(target_os = "windows")]
+pub fn with_current_user_security_descriptor<R>(
+    f: impl FnOnce(*const core::ffi::c_void) -> R,
+) -> Option<R> {
+    windows::with_current_user_security_descriptor(f)
 }
 
 /// Discovers installed desktop applications plus user-specified extra directories,
@@ -323,49 +234,6 @@ pub fn scan_applications_with_dirs(icons_dir: &Path, extra_dirs: &[PathBuf]) -> 
     {
         let _ = (icons_dir, extra_dirs);
         Vec::new()
-    }
-}
-
-/// Returns true if Voidtools Everything is currently running on Windows.
-pub fn is_everything_available() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows::is_everything_available()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
-
-/// Queries Voidtools Everything via IPC on Windows (`None` if unavailable or failed).
-pub fn query_everything(query: &str, max_results: usize) -> Option<Vec<FileEntry>> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::query_everything(query, max_results)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (query, max_results);
-        None
-    }
-}
-
-/// Queries macOS Spotlight (`mdfind`). Returns `None` on other platforms.
-pub fn query_spotlight(
-    query: &str,
-    ext_filter: Option<&str>,
-    max_results: usize,
-    cancel: &AtomicBool,
-) -> Option<Vec<FileEntry>> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::query_spotlight(query, ext_filter, max_results, cancel)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (query, ext_filter, max_results, cancel);
-        None
     }
 }
 
@@ -434,7 +302,18 @@ pub fn execute_system_action(action: SystemAction) -> Result<()> {
 
 /// Runs offline OS-native OCR on a straight RGBA8 image buffer.
 pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
-    if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        anyhow::bail!("图片尺寸溢出");
+    };
+    if width == 0
+        || height == 0
+        || width > i32::MAX as u32
+        || height > i32::MAX as u32
+        || rgba.len() < expected_len
+    {
         anyhow::bail!("图片尺寸无效");
     }
     #[cfg(target_os = "windows")]
@@ -457,18 +336,15 @@ pub fn os_version_summary() -> String {
     format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// Checks OS privacy permissions (always granted on Windows).
-pub fn check_permissions() -> PermissionStatus {
+/// Screen capture needs explicit permission on macOS.
+pub fn has_screen_recording_permission() -> bool {
     #[cfg(target_os = "macos")]
     {
-        macos::check_permissions()
+        macos::has_screen_recording_permission()
     }
     #[cfg(not(target_os = "macos"))]
     {
-        PermissionStatus {
-            screen_recording: true,
-            accessibility: true,
-        }
+        true
     }
 }
 
@@ -491,19 +367,13 @@ pub fn open_screen_recording_settings() -> Result<()> {
 }
 
 #[cfg(test)]
-mod clipboard_tests {
-    use super::ignored_source;
+mod tests {
+    use super::recognize_text;
+
     #[test]
-    fn clipboard_owner_and_previous_window_are_both_checked() {
-        let ignored = vec![" PasswordTool.exe ".into(), String::new()];
-        assert!(ignored_source(
-            ["passwordtool".into(), "editor".into()],
-            &ignored
-        ));
-        assert!(ignored_source(
-            ["editor".into(), "PasswordTool".into()],
-            &ignored
-        ));
-        assert!(!ignored_source(["editor".into()], &ignored));
+    fn recognize_text_rejects_overflow_and_invalid_dimensions() {
+        assert!(recognize_text(&[], 0, 10).is_err());
+        assert!(recognize_text(&[0; 16], u32::MAX, u32::MAX).is_err());
+        assert!(recognize_text(&[0; 16], (i32::MAX as u32) + 1, 1).is_err());
     }
 }

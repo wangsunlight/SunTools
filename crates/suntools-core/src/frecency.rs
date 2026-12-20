@@ -1,76 +1,180 @@
-use crate::Database;
+use crate::storage::{JsonStore, USAGE};
 use anyhow::Result;
 use chrono::Utc;
-use std::collections::HashMap;
-use std::sync::RwLock;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy)]
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Entry {
     count: u64,
     last_used_at: i64,
 }
 
-/// Computes time-decayed frecency boosts and persists usage counts in SQLite
-/// via a non-blocking background writer so clicks never stall the UI thread.
-pub struct FrecencyStore {
-    cache: RwLock<HashMap<String, Entry>>,
-    writer_tx: std::sync::mpsc::Sender<(String, i64)>,
+#[derive(Clone, Serialize, Deserialize)]
+struct Usage {
+    schema_version: u32,
+    entries: BTreeMap<String, Entry>,
 }
 
-/// Dynamic results share a counter so their contents stay out of usage history.
-fn usage_key(id: &str) -> &str {
+impl Default for Usage {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl Usage {
+    fn record(&mut self, item_id: &str, last_used_at: i64) {
+        let key = usage_key(item_id).into_owned();
+        self.entries
+            .entry(key)
+            .and_modify(|entry| {
+                entry.count = entry.count.saturating_add(1);
+                entry.last_used_at = entry.last_used_at.max(last_used_at);
+            })
+            .or_insert(Entry {
+                count: 1,
+                last_used_at,
+            });
+    }
+
+    fn load(store: &JsonStore) -> Result<Self> {
+        if let Some(raw) = store.load(USAGE)? {
+            let saved: Self = serde_json::from_slice(&raw)?;
+            anyhow::ensure!(saved.schema_version == SCHEMA_VERSION, "使用记录版本不兼容");
+            return Ok(saved);
+        }
+        let usage = Self::default();
+        store.save(USAGE, &usage)?;
+        Ok(usage)
+    }
+}
+
+struct Shared {
+    store: JsonStore,
+    cache: RwLock<Arc<Usage>>,
+    dirty: AtomicBool,
+    writing: Mutex<()>,
+}
+
+impl Shared {
+    fn flush(&self) -> Result<()> {
+        let _guard = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let snapshot = self.cache.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let result = self.store.save(USAGE, snapshot.as_ref());
+        if result.is_err() {
+            self.dirty.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn writer(&self, rx: &mpsc::Receiver<()>, interval: Duration) {
+        while rx.recv().is_ok() {
+            // One deadline per burst. Repeated clicks never postpone the flush.
+            loop {
+                let deadline = Instant::now() + interval;
+                while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(left) {
+                        Ok(()) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                match self.flush() {
+                    Ok(()) => break,
+                    Err(err) => tracing::warn!("usage save failed, retrying: {err:#}"),
+                }
+            }
+        }
+    }
+}
+
+pub struct FrecencyStore {
+    shared: Arc<Shared>,
+    wake: Option<mpsc::SyncSender<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+/// Normalizes dynamic, smart-match, and tool-pin IDs onto stable frecency keys.
+fn usage_key(id: &str) -> Cow<'_, str> {
+    match id {
+        "smart:builtin.json" => return Cow::Borrowed("feat:builtin.json:json.format"),
+        "smart:builtin.crypto.jwt" => return Cow::Borrowed("feat:builtin.crypto:crypto.jwt"),
+        _ => {}
+    }
+    if id.starts_with("tool:")
+        && let Some(spec) = suntools_plugin::builtin::pinned(id)
+    {
+        return Cow::Owned(spec.feature_id());
+    }
     const AGGREGATED_KEYS: [&str; 5] =
         ["smart:url", "qr:url", "qr:text", "inline:calc", "inline:ts"];
-    AGGREGATED_KEYS
-        .into_iter()
-        .find(|key| {
-            id.strip_prefix(key)
-                .is_some_and(|suffix| suffix.starts_with(':'))
-        })
-        .unwrap_or(id)
+    if let Some(key) = AGGREGATED_KEYS.into_iter().find(|key| {
+        id.strip_prefix(key)
+            .is_some_and(|suffix| suffix.starts_with(':'))
+    }) {
+        return Cow::Borrowed(key);
+    }
+    Cow::Borrowed(id)
+}
+
+fn decay_score(entry: Entry, now_ts: i64) -> f64 {
+    let age_hours = ((now_ts.saturating_sub(entry.last_used_at)).max(0) as f64) / 3600.0;
+    // Exponential half-life of ~72 hours.
+    let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
+    let freq = ((entry.count as f64) + 1.0).ln();
+    ((recency * 120.0) + (freq * 35.0)).min(260.0)
 }
 
 impl FrecencyStore {
-    pub fn load(db: Database) -> Result<Self> {
-        let mut map = HashMap::new();
-        {
-            let conn = db.lock();
-            let mut stmt = conn.prepare("SELECT item_id, count, last_used_at FROM frecency")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
-            for row in rows.flatten() {
-                map.insert(
-                    row.0,
-                    Entry {
-                        count: row.1,
-                        last_used_at: row.2,
-                    },
-                );
-            }
-        }
-        let (tx, rx) = std::sync::mpsc::channel::<(String, i64)>();
-        std::thread::Builder::new()
-            .name("suntools-frecency-writer".into())
-            .spawn(move || {
-                while let Ok((item_id, now_ts)) = rx.recv() {
-                    let conn = db.lock();
-                    let _ = conn.execute(
-                        "INSERT INTO frecency(item_id, count, last_used_at) VALUES (?1, 1, ?2)
-                         ON CONFLICT(item_id) DO UPDATE SET count = count + 1, last_used_at = excluded.last_used_at",
-                        rusqlite::params![item_id, now_ts],
-                    );
-                }
-            })
-            .ok();
+    pub(crate) fn load(store: JsonStore) -> Result<Self> {
+        Self::with_interval(store, FLUSH_INTERVAL)
+    }
+
+    fn with_interval(store: JsonStore, interval: Duration) -> Result<Self> {
+        let loaded = Usage::load(&store);
+        let writable = loaded.is_ok();
+        let shared = Arc::new(Shared {
+            store,
+            cache: RwLock::new(Arc::new(loaded.unwrap_or_else(|err| {
+                tracing::warn!("keeping usage in memory to protect original file: {err:#}");
+                Usage::default()
+            }))),
+            dirty: AtomicBool::new(false),
+            writing: Mutex::new(()),
+        });
+        let (wake, writer) = if writable {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let state = Arc::clone(&shared);
+            let writer = std::thread::Builder::new()
+                .name("suntools-usage".into())
+                .spawn(move || state.writer(&rx, interval))?;
+            (Some(tx), Some(writer))
+        } else {
+            (None, None)
+        };
         Ok(Self {
-            cache: RwLock::new(map),
-            writer_tx: tx,
+            shared,
+            wake,
+            writer,
         })
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        self.shared.flush()
     }
 
     pub fn record_use(&self, item_id: &str) {
@@ -78,81 +182,52 @@ impl FrecencyStore {
     }
 
     pub fn record_use_at(&self, item_id: &str, now_ts: i64) {
-        let item_id = usage_key(item_id);
-        if let Ok(mut guard) = self.cache.write() {
-            let entry = guard.entry(item_id.to_string()).or_insert(Entry {
-                count: 0,
-                last_used_at: now_ts,
-            });
-            entry.count = entry.count.saturating_add(1);
-            entry.last_used_at = now_ts;
+        if item_id.starts_with("file:") {
+            return;
         }
-        let _ = self.writer_tx.send((item_id.to_string(), now_ts));
+        let mut cache = self.shared.cache.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut cache).record(item_id, now_ts);
+        if let Some(wake) = &self.wake {
+            self.shared.dirty.store(true, Ordering::Release);
+            let _ = wake.try_send(());
+        }
     }
 
-    /// Returns a bounded additive score bonus in `[0.0, 260.0]`.
-    pub fn bonus(&self, item_id: &str) -> f64 {
-        self.bonus_at(item_id, Utc::now().timestamp())
+    /// Clone only the handle. Providers never run while the usage lock is held.
+    pub(crate) fn bonuses(&self) -> impl Fn(&str) -> f64 + use<> {
+        let now = Utc::now().timestamp();
+        let snapshot = Arc::clone(&self.shared.cache.read().unwrap_or_else(|e| e.into_inner()));
+        move |id| {
+            if snapshot.entries.is_empty() {
+                return 0.;
+            }
+            snapshot
+                .entries
+                .get(usage_key(id).as_ref())
+                .map_or(0., |&entry| decay_score(entry, now))
+        }
     }
 
+    #[cfg(test)]
     pub fn bonus_at(&self, item_id: &str, now_ts: i64) -> f64 {
-        let Ok(guard) = self.cache.read() else {
+        let guard = self.shared.cache.read().unwrap_or_else(|e| e.into_inner());
+        let key = usage_key(item_id);
+        let Some(&entry) = guard.entries.get(key.as_ref()) else {
             return 0.0;
         };
-        let Some(entry) = guard.get(usage_key(item_id)) else {
-            return 0.0;
-        };
-        let age_hours = ((now_ts - entry.last_used_at).max(0) as f64) / 3600.0;
-        // Exponential half-life of ~72 hours.
-        let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
-        let freq = ((entry.count as f64) + 1.0).ln();
-        ((recency * 120.0) + (freq * 35.0)).min(260.0)
+        decay_score(entry, now_ts)
     }
+}
 
-    /// Returns up to `limit` item IDs ranked highest by current time-decayed frecency score.
-    pub fn top_ids(&self, limit: usize) -> Vec<String> {
-        self.top_filtered(limit, |_| true)
-    }
-
-    pub fn top_home_ids(&self, limit: usize) -> Vec<String> {
-        self.top_filtered(limit, |id| {
-            id.starts_with("app:") || id.starts_with("feat:")
-        })
-    }
-
-    fn top_filtered(&self, limit: usize, include: impl Fn(&str) -> bool) -> Vec<String> {
-        if limit == 0 {
-            return Vec::new();
+impl Drop for FrecencyStore {
+    fn drop(&mut self) {
+        self.wake.take();
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
         }
-        let now_ts = Utc::now().timestamp();
-        let Ok(guard) = self.cache.read() else {
-            return Vec::new();
-        };
-        let mut scored: Vec<(&String, f64, i64)> = guard
-            .iter()
-            .filter(|(id, e)| e.count > 0 && include(id))
-            .map(|(id, e)| {
-                let age_hours = ((now_ts - e.last_used_at).max(0) as f64) / 3600.0;
-                let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
-                let freq = ((e.count as f64) + 1.0).ln();
-                (
-                    id,
-                    ((recency * 120.0) + (freq * 35.0)).min(260.0),
-                    e.last_used_at,
-                )
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.cmp(b.0))
-        });
-        scored
-            .into_iter()
-            .take(limit)
-            .map(|(id, _, _)| id.clone())
-            .collect()
+        if let Err(err) = self.flush() {
+            tracing::warn!("could not flush usage on exit: {err:#}");
+        }
     }
 }
 
@@ -161,8 +236,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dynamic_payloads_do_not_enter_usage_keys_or_crowd_out_home() {
-        let store = FrecencyStore::load(Database::open_in_memory().unwrap()).unwrap();
+    fn scheduled_flush_saves_a_burst_to_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FrecencyStore::with_interval(
+            JsonStore::open(dir.path()).unwrap(),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            store.record_use_at("app:editor", 23);
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let usage: Usage =
+                serde_json::from_slice(&std::fs::read(dir.path().join(USAGE)).unwrap()).unwrap();
+            if usage
+                .entries
+                .get("app:editor")
+                .is_some_and(|e| e.count == 5)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(store);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unreadable_or_incompatible_usage_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USAGE);
+        for raw in [r#"{"schema_version":42,"entries":{}}"#, "{broken"] {
+            std::fs::write(&path, raw).unwrap();
+            let store = FrecencyStore::load(JsonStore::open(dir.path()).unwrap()).unwrap();
+            store.record_use("demo");
+            drop(store);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn dynamic_payloads_do_not_enter_usage_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FrecencyStore::load(JsonStore::open(dir.path()).unwrap()).unwrap();
         store.record_use_at("app:editor", 1);
         for id in [
             "smart:url:secret",
@@ -172,15 +291,19 @@ mod tests {
             "inline:ts:secret",
         ] {
             store.record_use(id);
-            assert!(store.bonus(id) > 0.);
+            assert!(store.bonus_at(id, Utc::now().timestamp()) > 0.);
         }
-        assert!(store.top_ids(10).iter().all(|id| !id.contains("secret")));
-        assert_eq!(store.top_home_ids(1), ["app:editor"]);
+        store.flush().unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(USAGE)).unwrap();
+        assert!(!raw.contains("secret"));
+        assert!(raw.contains("app:editor"));
     }
+
     #[test]
     fn frecency_favors_recent_and_frequent_items() {
-        let db = Database::open_in_memory().unwrap();
-        let store = FrecencyStore::load(db).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = JsonStore::open(dir.path()).unwrap();
+        let store = FrecencyStore::load(storage).unwrap();
         let now = 1_700_000_000;
 
         store.record_use_at("old", now - 30 * 86400);
@@ -196,5 +319,25 @@ mod tests {
         assert!(b_recent > b_old);
         assert!(b_freq > b_recent);
         assert_eq!(store.bonus_at("unknown", now), 0.0);
+    }
+
+    #[test]
+    fn drop_flushes_pending_writes_without_file_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = JsonStore::open(dir.path()).unwrap();
+        {
+            let store = FrecencyStore::load(storage.clone()).unwrap();
+            store.record_use_at("file:/tmp/private.txt", 1_700_000_000);
+            store.record_use_at("smart:builtin.json", 1_700_001_000);
+            store.record_use_at("smart:builtin.crypto.jwt", 1_700_001_001);
+            store.record_use_at("tool:json", 1_700_001_002);
+        }
+
+        let reloaded = FrecencyStore::load(storage).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(USAGE)).unwrap();
+        assert!(!raw.contains("private.txt"));
+        assert!(reloaded.bonus_at("feat:builtin.json:json.format", 1_700_001_010) > 0.0);
+        assert!(reloaded.bonus_at("feat:builtin.crypto:crypto.jwt", 1_700_001_010) > 0.0);
+        assert!(reloaded.bonus_at("smart:builtin.json", 1_700_001_010) > 0.0);
     }
 }

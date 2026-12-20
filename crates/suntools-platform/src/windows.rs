@@ -1,4 +1,4 @@
-use crate::{AppEntry, FileEntry, SystemAction, fnv1a_hex};
+use crate::{AppEntry, SystemAction, fnv1a_hex};
 use anyhow::{Context, Result};
 use image::{ImageFormat, RgbaImage};
 use raw_window_handle::RawWindowHandle;
@@ -8,9 +8,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::UNIX_EPOCH;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, GetLastError, HWND, LPARAM, LocalFree,
+    POINT, S_FALSE, S_OK, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -20,30 +22,34 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetObjectW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, ReleaseDC,
 };
-use windows_sys::Win32::System::DataExchange::{
-    COPYDATASTRUCT, GetClipboardOwner, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Power::SetSuspendState;
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHFILEINFOW,
-    SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, ShellExecuteW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+    SHChangeNotify, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SHEmptyRecycleBinW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+    SHParseDisplayName, ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
+    BringWindowToTop, DestroyIcon, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
     GetIconInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON,
-    LR_SHARED, LoadImageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_COPYDATA, WM_SETICON, WM_SETTINGCHANGE,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    IsWindow, LR_SHARED, LoadImageW, PostMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON, WM_SETTINGCHANGE, WS_BORDER,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 static PREV_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -91,7 +97,6 @@ pub fn configure_launcher_window(handle: RawWindowHandle) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
-    apply_window_chrome(handle, true, true);
 }
 
 pub fn apply_window_chrome(handle: RawWindowHandle, is_dark: bool, round_corners: bool) {
@@ -249,11 +254,15 @@ pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
         return;
     };
     unsafe {
+        // Win32 requires both WS_EX_LAYERED and WS_EX_TRANSPARENT so mouse hit-testing passes
+        // through to other processes' windows (without calling SetLayeredWindowAttributes so
+        // DirectComposition rendering stays intact).
         let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flags = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
         if enabled {
-            ex |= WS_EX_TRANSPARENT as isize;
+            ex |= flags;
         } else {
-            ex &= !(WS_EX_TRANSPARENT as isize);
+            ex &= !flags;
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
         SetWindowPos(
@@ -266,10 +275,6 @@ pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
-}
-
-pub fn set_window_opacity(_handle: RawWindowHandle, _opacity: f32) {
-    // Handled via GPUI native WindowBackgroundAppearance::Transparent + element opacity on Windows.
 }
 
 pub fn set_window_topmost(handle: RawWindowHandle, topmost: bool) {
@@ -341,28 +346,46 @@ pub fn position_window_in_work_area(handle: RawWindowHandle, center: bool) {
                 ny,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOACTIVATE | 0x0004,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
     }
 }
 
-pub fn set_window_visible(handle: RawWindowHandle, visible: bool, restore_previous_focus: bool) {
+pub fn set_window_visible(
+    handle: RawWindowHandle,
+    visible: bool,
+    activate: bool,
+    restore_previous_focus: bool,
+) {
     let Some(hwnd) = hwnd_from_raw(handle) else {
         return;
     };
     unsafe {
         if visible {
-            capture_previous_foreground();
-            ShowWindow(hwnd, SW_SHOW);
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
+            if activate {
+                capture_previous_foreground();
+                ShowWindow(hwnd, SW_SHOW);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            } else {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         } else {
             ShowWindow(hwnd, SW_HIDE);
             if restore_previous_focus {
                 let prev = PREV_HWND.swap(0, Ordering::SeqCst);
-                if prev != 0 && prev != hwnd as isize {
+                if prev != 0 && prev != hwnd as isize && IsWindow(prev as HWND) != 0 {
                     SetForegroundWindow(prev as HWND);
                 }
             }
@@ -420,67 +443,31 @@ pub fn position_window_on_cursor_monitor(handle: RawWindowHandle, top_ratio: f32
     }
 }
 
-pub fn previous_foreground_app_name() -> Option<String> {
-    let raw = PREV_HWND.load(Ordering::SeqCst);
-    let hwnd = if raw != 0 {
-        raw as HWND
-    } else {
-        unsafe { GetForegroundWindow() }
-    };
-    window_application_name(hwnd)
+struct ComGuard {
+    should_uninit: bool,
 }
 
-pub fn clipboard_owner_app_name() -> Option<String> {
-    window_application_name(unsafe { GetClipboardOwner() })
-}
-
-fn window_application_name(hwnd: HWND) -> Option<String> {
-    if hwnd.is_null() {
-        return None;
-    }
-    unsafe {
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
+impl ComGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
         }
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc.is_null() {
-            return None;
-        }
-        let mut buf = vec![0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(proc);
-        if ok == 0 || len == 0 {
-            return None;
-        }
-        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&path_str)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(ToString::to_string)
     }
 }
 
-pub fn is_clipboard_concealed() -> bool {
-    const MARKERS: [&str; 2] = [
-        "ExcludeClipboardContentFromMonitorProcessing",
-        "Clipboard Viewer Ignore",
-    ];
-    for name in MARKERS {
-        let wide = to_wide(name);
-        unsafe {
-            let fmt = RegisterClipboardFormatW(wide.as_ptr());
-            if fmt != 0 && IsClipboardFormatAvailable(fmt) != 0 {
-                return true;
-            }
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
         }
     }
-    false
 }
+
+static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn scan_applications(icons_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<AppEntry> {
+    let _com = ComGuard::init_sta();
     let _ = std::fs::create_dir_all(icons_dir);
     let mut roots = Vec::new();
     if let Ok(program_data) = std::env::var("ProgramData") {
@@ -520,7 +507,6 @@ pub fn scan_applications(icons_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<AppEnt
     // Also include Microsoft Store / UWP / MSIX apps via `Get-StartApps`.
     collect_uwp_apps(&mut seen, &mut apps);
 
-    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
@@ -677,7 +663,18 @@ fn extract_file_icon_png(path: &Path, icons_dir: &Path) -> Option<PathBuf> {
         DestroyIcon(hicon);
 
         let img = result?;
-        img.save_with_format(&dest, ImageFormat::Png).ok()?;
+        let seq = ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = icons_dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
+        if img.save_with_format(&tmp, ImageFormat::Png).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !dest.exists() {
+                return None;
+            }
+        }
         Some(dest)
     }
 }
@@ -778,34 +775,96 @@ unsafe fn read_hbitmap_rgba(
 }
 
 pub fn open_target_as_admin(target: &str) -> Result<()> {
-    let op = to_wide("runas");
+    with_admin_request(target, |request| {
+        if unsafe { ShellExecuteExW(request) } != 0 {
+            return Ok(());
+        }
+        let error = unsafe { GetLastError() };
+        if error == ERROR_CANCELLED {
+            anyhow::bail!("已取消以管理员身份打开");
+        }
+        anyhow::bail!("无法以管理员身份打开此应用（系统错误 {error}）");
+    })
+}
+
+fn with_admin_request(
+    target: &str,
+    invoke: impl FnOnce(&mut SHELLEXECUTEINFOW) -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(!target.is_empty() && !target.contains('\0'), "应用路径无效");
+    let _com = ComGuard::init_sta();
     let file = to_wide(target);
-    let rc = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            op.as_ptr(),
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: windows_sys::w!("runas"),
+        nShow: SW_SHOW,
+        ..unsafe { std::mem::zeroed() }
+    };
+    if !target.starts_with(r"shell:AppsFolder\") {
+        request.lpFile = file.as_ptr();
+        return invoke(&mut request);
+    }
+
+    // Packaged apps expose runas through their Shell context menu, not a file path.
+    let mut pidl = std::ptr::null_mut();
+    let hr = unsafe {
+        SHParseDisplayName(
             file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOW,
+            std::ptr::null_mut(),
+            &mut pidl,
+            0,
+            std::ptr::null_mut(),
         )
     };
-    if (rc as isize) <= 32 {
-        anyhow::bail!("以管理员身份启动 '{target}' 失败 (code {})", rc as isize);
-    }
-    Ok(())
+    anyhow::ensure!(hr >= 0 && !pidl.is_null(), "无法找到此应用，请重新扫描应用");
+    request.fMask |= SEE_MASK_INVOKEIDLIST;
+    request.lpIDList = pidl.cast();
+    let result = invoke(&mut request);
+    unsafe { CoTaskMemFree(pidl.cast()) };
+    result
 }
 
 pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Security::Cryptography::CryptographicBuffer;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    struct WinRtGuard {
+        should_uninit: bool,
     }
-    let len = (width as usize) * (height as usize) * 4;
+    impl Drop for WinRtGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { RoUninitialize() };
+            }
+        }
+    }
+
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        anyhow::bail!("图片尺寸无效");
+    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("图片尺寸溢出"))?;
+    if rgba.len() < len {
+        anyhow::bail!("图片像素缓冲区长度不足");
+    }
+
+    let _winrt = match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+        Ok(()) => WinRtGuard {
+            should_uninit: true,
+        },
+        Err(err) if err.code().0 == windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE => {
+            WinRtGuard {
+                should_uninit: false,
+            }
+        }
+        Err(err) => anyhow::bail!("初始化 Windows OCR 运行时失败: {err}"),
+    };
+
     let buf = CryptographicBuffer::CreateFromByteArray(&rgba[..len])
         .context("创建 OCR 图像缓冲区失败")?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
@@ -857,49 +916,93 @@ pub fn open_target(target: &str) -> Result<()> {
     Ok(())
 }
 
+fn format_explorer_select_arg(path: &Path) -> Option<String> {
+    let normalized = path.to_string_lossy().replace('"', "").replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Drive roots like "C:\" become "C:" after trimming; Explorer cannot `/select` a root drive.
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return None;
+    }
+    Some(format!("/select,\"{trimmed}\""))
+}
+
 pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
     // Explorer requires `/select,"C:\path with spaces"` — Rust's `Command::arg` would quote
     // the entire flag as `"/select,C:\path with spaces"`, which Explorer silently ignores.
-    let cleaned = path.to_string_lossy().replace('"', "");
-    Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{cleaned}\""))
-        .spawn()
-        .with_context(|| format!("failed to reveal {}", path.display()))?;
+    // A trailing backslash before `"` would escape the closing quote, so normalize `/` and
+    // strip trailing `\`, falling back to opening bare drive roots directly.
+    if let Some(arg) = format_explorer_select_arg(path) {
+        Command::new("explorer.exe")
+            .raw_arg(arg)
+            .spawn()
+            .with_context(|| format!("failed to reveal {}", path.display()))?;
+    } else {
+        let normalized = path.to_string_lossy().replace('/', "\\");
+        Command::new("explorer.exe")
+            .arg(normalized)
+            .spawn()
+            .with_context(|| format!("failed to open {}", path.display()))?;
+    }
     Ok(())
 }
 
 pub fn execute_system_action(action: SystemAction) -> Result<()> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match action {
         SystemAction::LockScreen => {
-            Command::new("rundll32.exe")
-                .args(["user32.dll,LockWorkStation"])
-                .spawn()
-                .context("failed to lock workstation")?;
-        }
-        SystemAction::Sleep => unsafe {
-            SetSuspendState(0, 0, 0);
-        },
-        SystemAction::EmptyTrash => unsafe {
-            SHEmptyRecycleBinW(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+            let ok = unsafe { LockWorkStation() };
+            anyhow::ensure!(
+                ok != 0,
+                "锁定屏幕失败 ({})",
+                std::io::Error::last_os_error()
             );
-        },
+        }
+        SystemAction::Sleep => {
+            let ok = unsafe { SetSuspendState(0, 0, 0) };
+            anyhow::ensure!(
+                ok != 0,
+                "进入睡眠状态失败 ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+        SystemAction::EmptyTrash => {
+            // SHEmptyRecycleBinW returns E_UNEXPECTED (0x8000FFFF) when the recycle bin is already empty.
+            const E_UNEXPECTED: i32 = 0x8000_FFFF_u32 as i32;
+            let hr = unsafe {
+                SHEmptyRecycleBinW(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+                )
+            };
+            anyhow::ensure!(
+                hr >= 0 || hr == E_UNEXPECTED,
+                "清空回收站失败 (HRESULT 0x{:08X})",
+                hr as u32
+            );
+        }
         SystemAction::ToggleDarkMode => {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let script = r#"
+$ErrorActionPreference = 'Stop'
 $p = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $cur = (Get-ItemProperty -Path $p -Name AppsUseLightTheme -ErrorAction SilentlyContinue).AppsUseLightTheme
 $next = if ($cur -eq 0) { 1 } else { 0 }
 Set-ItemProperty -Path $p -Name AppsUseLightTheme -Value $next -Type DWord
 Set-ItemProperty -Path $p -Name SystemUsesLightTheme -Value $next -Type DWord
 "#;
-            let _ = Command::new("powershell.exe")
+            let status = Command::new("powershell.exe")
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
-                .context("failed to toggle Windows dark mode")?;
+                .context("切换深浅色模式失败")?;
+            anyhow::ensure!(
+                status.success(),
+                "切换深浅色模式失败（退出码 {:?}）",
+                status.code()
+            );
             let param = to_wide("ImmersiveColorSet");
             unsafe {
                 let mut _res = 0usize;
@@ -915,274 +1018,221 @@ Set-ItemProperty -Path $p -Name SystemUsesLightTheme -Value $next -Type DWord
             }
         }
         SystemAction::ToggleHiddenFiles => {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let script = r#"
+$ErrorActionPreference = 'Stop'
 $p = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 $cur = (Get-ItemProperty -Path $p -Name Hidden -ErrorAction SilentlyContinue).Hidden
 $next = if ($cur -eq 1) { 2 } else { 1 }
 Set-ItemProperty -Path $p -Name Hidden -Value $next -Type DWord
 "#;
-            Command::new("powershell.exe")
+            let status = Command::new("powershell.exe")
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
                 .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .context("failed to toggle hidden files")?;
+                .status()
+                .context("切换显示隐藏文件失败")?;
+            anyhow::ensure!(
+                status.success(),
+                "切换显示隐藏文件失败（退出码 {:?}）",
+                status.code()
+            );
+            let param = to_wide("ShellState");
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_ASSOCCHANGED as i32,
+                    SHCNF_IDLIST,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                let mut _res = 0usize;
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    param.as_ptr() as LPARAM,
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    &mut _res,
+                );
+            }
         }
         SystemAction::Restart => {
-            Command::new("shutdown.exe")
+            let status = Command::new("shutdown.exe")
                 .args(["/r", "/t", "0"])
-                .spawn()
-                .context("failed to restart")?;
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .context("请求重启失败")?;
+            anyhow::ensure!(
+                status.success(),
+                "请求重启失败（退出码 {:?}）",
+                status.code()
+            );
         }
         SystemAction::Shutdown => {
-            Command::new("shutdown.exe")
+            let status = Command::new("shutdown.exe")
                 .args(["/s", "/t", "0"])
-                .spawn()
-                .context("failed to shut down")?;
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .context("请求关机失败")?;
+            anyhow::ensure!(
+                status.success(),
+                "请求关机失败（退出码 {:?}）",
+                status.code()
+            );
         }
     }
     Ok(())
 }
 
-// --- Voidtools Everything IPC bridge (WM_COPYDATA, version 1/2) ---
+// --- Windows per-user IPC isolation helpers ---
 
-const EVERYTHING_IPC_COPYDATAQUERYW: usize = 2;
-const EVERYTHING_IPC_COPYDATA_QUERYREPLYW: usize = 1;
-const EVERYTHING_IPC_FOLDER: u32 = 0x0000_0001;
-const EVERYTHING_IPC_DRIVE: u32 = 0x0000_0002;
-
-#[repr(C, packed)]
-struct EverythingIpcQueryW {
-    reply_hwnd: u32,
-    reply_copydata_message: u32,
-    search_flags: u32,
-    offset: u32,
-    max_results: u32,
-}
-
-#[repr(C, packed)]
-struct EverythingIpcListW {
-    totfolders: u32,
-    totfiles: u32,
-    totitems: u32,
-    numfolders: u32,
-    numfiles: u32,
-    numitems: u32,
-    offset: u32,
-}
-
-#[repr(C, packed)]
-struct EverythingIpcItemW {
-    flags: u32,
-    filename_offset: u32,
-    path_offset: u32,
-}
-
-std::thread_local! {
-    static EVERYTHING_REPLY: std::cell::RefCell<Option<Vec<FileEntry>>> = const { std::cell::RefCell::new(None) };
-}
-
-pub fn is_everything_available() -> bool {
-    let class = to_wide("EVERYTHING_TASKBAR_NOTIFICATION");
-    unsafe { !FindWindowW(class.as_ptr(), std::ptr::null()).is_null() }
-}
-
-unsafe extern "system" fn everything_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_COPYDATA && lparam != 0 {
-        let cds = unsafe { &*(lparam as *const COPYDATASTRUCT) };
-        if cds.dwData == EVERYTHING_IPC_COPYDATA_QUERYREPLYW && !cds.lpData.is_null() {
-            let entries =
-                unsafe { parse_everything_reply(cds.lpData as *const u8, cds.cbData as usize) };
-            EVERYTHING_REPLY.with(|slot| *slot.borrow_mut() = Some(entries));
-            return 1;
-        }
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-unsafe fn read_wide_cstr(base: *const u8, total_len: usize, offset: usize) -> Option<String> {
-    if offset >= total_len || !offset.is_multiple_of(2) {
-        return None;
-    }
-    let ptr = unsafe { base.add(offset) as *const u16 };
-    let max_units = (total_len - offset) / 2;
-    let mut len = 0usize;
-    while len < max_units {
-        if unsafe { *ptr.add(len) } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    Some(String::from_utf16_lossy(slice))
-}
-
-unsafe fn parse_everything_reply(base: *const u8, total_len: usize) -> Vec<FileEntry> {
-    let header_size = std::mem::size_of::<EverythingIpcListW>();
-    let item_size = std::mem::size_of::<EverythingIpcItemW>();
-    if total_len < header_size {
-        return Vec::new();
-    }
-    let list = unsafe { std::ptr::read_unaligned(base as *const EverythingIpcListW) };
-    let count = list.numitems as usize;
-    let mut results = Vec::with_capacity(count.min(256));
-
-    for i in 0..count.min(256) {
-        let item_off = header_size + i * item_size;
-        if item_off + item_size > total_len {
-            break;
-        }
-        let item =
-            unsafe { std::ptr::read_unaligned(base.add(item_off) as *const EverythingIpcItemW) };
-        let Some(name) =
-            (unsafe { read_wide_cstr(base, total_len, item.filename_offset as usize) })
-        else {
-            continue;
-        };
-        let Some(dir) = (unsafe { read_wide_cstr(base, total_len, item.path_offset as usize) })
-        else {
-            continue;
-        };
-        let path = if dir.is_empty() {
-            PathBuf::from(&name)
-        } else {
-            PathBuf::from(&dir).join(&name)
-        };
-        let is_dir = (item.flags & (EVERYTHING_IPC_FOLDER | EVERYTHING_IPC_DRIVE)) != 0;
-        let ext = if is_dir {
-            String::new()
-        } else {
-            path.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        let (size, modified_at) = std::fs::metadata(&path)
-            .map(|m| {
-                let ts = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                (m.len(), ts)
-            })
-            .unwrap_or((0, 0));
-        results.push(FileEntry {
-            path,
-            name,
-            ext,
-            size,
-            modified_at,
-            is_dir,
-        });
-    }
-    results
-}
-
-pub fn query_everything(query: &str, max_results: usize) -> Option<Vec<FileEntry>> {
-    let target_class = to_wide("EVERYTHING_TASKBAR_NOTIFICATION");
-    let target_hwnd = unsafe { FindWindowW(target_class.as_ptr(), std::ptr::null()) };
-    if target_hwnd.is_null() {
-        return None;
-    }
-
-    let reply_class = to_wide("SunToolsEverythingReplyWnd");
+fn current_user_sid_string() -> Option<String> {
     unsafe {
-        let wc = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(everything_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: std::ptr::null_mut(),
-            hIcon: std::ptr::null_mut(),
-            hCursor: std::ptr::null_mut(),
-            hbrBackground: std::ptr::null_mut(),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: reply_class.as_ptr(),
-        };
-        let _ = RegisterClassW(&wc);
-
-        let reply_hwnd = CreateWindowExW(
-            0,
-            reply_class.as_ptr(),
-            reply_class.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            -3isize as HWND, // HWND_MESSAGE
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        );
-        if reply_hwnd.is_null() {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
             return None;
         }
-
-        let wide_query = to_wide(query);
-        let query_bytes =
-            std::slice::from_raw_parts(wide_query.as_ptr() as *const u8, wide_query.len() * 2);
-        let header = EverythingIpcQueryW {
-            reply_hwnd: (reply_hwnd as usize) as u32,
-            reply_copydata_message: EVERYTHING_IPC_COPYDATA_QUERYREPLYW as u32,
-            search_flags: 0,
-            offset: 0,
-            max_results: max_results.min(256) as u32,
-        };
-        let header_bytes = std::slice::from_raw_parts(
-            &header as *const EverythingIpcQueryW as *const u8,
-            std::mem::size_of::<EverythingIpcQueryW>(),
-        );
-        let mut payload = Vec::with_capacity(header_bytes.len() + query_bytes.len());
-        payload.extend_from_slice(header_bytes);
-        payload.extend_from_slice(query_bytes);
-
-        let cds = COPYDATASTRUCT {
-            dwData: EVERYTHING_IPC_COPYDATAQUERYW,
-            cbData: payload.len() as u32,
-            lpData: payload.as_mut_ptr() as *mut core::ffi::c_void,
-        };
-
-        EVERYTHING_REPLY.with(|slot| *slot.borrow_mut() = None);
-        let mut _result = 0usize;
-        let ok = SendMessageTimeoutW(
-            target_hwnd,
-            WM_COPYDATA,
-            reply_hwnd as WPARAM,
-            &cds as *const COPYDATASTRUCT as LPARAM,
-            SMTO_ABORTIFHUNG,
-            200,
-            &mut _result,
-        );
-        // Everything may reply synchronously during SendMessageTimeoutW or shortly after;
-        // pump incoming messages briefly if the reply hasn't arrived yet.
-        let mut reply = if ok != 0 {
-            EVERYTHING_REPLY.with(|slot| slot.borrow_mut().take())
-        } else {
-            None
-        };
-        if ok != 0 && reply.is_none() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
-            let mut msg: MSG = std::mem::zeroed();
-            while std::time::Instant::now() < deadline {
-                while PeekMessageW(&mut msg, reply_hwnd, 0, 0, PM_REMOVE) != 0 {
-                    DispatchMessageW(&msg);
+        struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseHandle(self.0);
                 }
-                reply = EVERYTHING_REPLY.with(|slot| slot.borrow_mut().take());
-                if reply.is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(4));
             }
         }
-        DestroyWindow(reply_hwnd);
-        reply
+        let _token_guard = HandleGuard(token);
+
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            return None;
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_wide: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) == 0 || sid_wide.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_wide.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+        LocalFree(sid_wide as _);
+        Some(sid)
+    }
+}
+
+pub fn current_user_ipc_id() -> String {
+    if let Some(sid) = current_user_sid_string() {
+        return fnv1a_hex(&sid);
+    }
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".into());
+    fnv1a_hex(&format!("{domain}\\{user}").to_ascii_lowercase())
+}
+
+pub fn with_current_user_security_descriptor<R>(
+    f: impl FnOnce(*const core::ffi::c_void) -> R,
+) -> Option<R> {
+    let sid = current_user_sid_string()?;
+    let sddl = to_wide(format!("D:P(A;;GA;;;{sid})"));
+    unsafe {
+        let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd_ptr.is_null()
+        {
+            return None;
+        }
+        struct LocalFreeGuard(*mut core::ffi::c_void);
+        impl Drop for LocalFreeGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        LocalFree(self.0 as _);
+                    }
+                }
+            }
+        }
+        let _guard = LocalFreeGuard(sd_ptr);
+        Some(f(sd_ptr as *const core::ffi::c_void))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_request_keeps_the_application_path_and_has_no_arguments() {
+        let target = r"C:\Program Files\SunTools\工具.lnk";
+        with_admin_request(target, |request| {
+            let wide = to_wide(target);
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(request.lpFile, wide.len()) },
+                wide
+            );
+            assert!(request.lpParameters.is_null());
+            assert!(request.lpIDList.is_null());
+            assert_eq!(request.fMask & SEE_MASK_INVOKEIDLIST, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(with_admin_request("bad\0path", |_| panic!()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Windows Terminal installed"]
+    fn terminal_admin_uses_the_shell_item_without_starting_a_process() {
+        with_admin_request(
+            r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            |request| {
+                assert!(!request.lpIDList.is_null());
+                assert!(request.lpFile.is_null() && request.lpParameters.is_null());
+                assert_eq!(request.fMask & SEE_MASK_INVOKEIDLIST, SEE_MASK_INVOKEIDLIST);
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(request.lpVerb, 6) },
+                    to_wide("runas")
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn explorer_select_arg_normalizes_slashes_and_trailing_backslashes() {
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r"C:\Users\demo\folder\")),
+            Some(r#"/select,"C:\Users\demo\folder""#.into())
+        );
+        assert_eq!(
+            format_explorer_select_arg(Path::new("C:/Users/demo/file.txt")),
+            Some(r#"/select,"C:\Users\demo\file.txt""#.into())
+        );
+        assert_eq!(format_explorer_select_arg(Path::new(r"C:\")), None);
+    }
+
+    #[test]
+    fn current_user_ipc_isolation_helpers_succeed() {
+        let id = current_user_ipc_id();
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let got_sd = with_current_user_security_descriptor(|ptr| !ptr.is_null());
+        assert_eq!(got_sd, Some(true));
     }
 }

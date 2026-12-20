@@ -99,7 +99,7 @@ jobs:
             formats: "nsis"
           - platform: macos-aarch64
             os: macos-latest
-            formats: "app,dmg"
+            formats: "app"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -152,6 +152,51 @@ jobs:
           Compress-Archive -Path "$portableDir/*" -DestinationPath "release-assets/suntools_${env:VERSION}_x64-portable.zip" -Force
 
           Get-ChildItem release-assets | Format-Table Name, Length -AutoSize
+
+      - name: Sign and build macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          if [ "$arch" != "arm64" ]; then
+            echo "Expected arm64 macOS runner for aarch64 DMG, got: $arch" >&2
+            exit 1
+          fi
+
+          app_path="dist/SunTools.app"
+          bin_path="$app_path/Contents/MacOS/suntools"
+          dmg_path="dist/SunTools_${VERSION}_aarch64.dmg"
+
+          if [ ! -d "$app_path" ] || [ ! -f "$bin_path" ]; then
+            echo "Expected app bundle and binary at $app_path" >&2
+            exit 1
+          fi
+
+          # Strip stray extended attributes and ad-hoc sign inside-out (avoiding deprecated --deep).
+          xattr -cr "$app_path"
+          codesign --force --sign - "$bin_path"
+          codesign --force --sign - "$app_path"
+          codesign --verify --strict --verbose=2 "$app_path"
+
+          # Build DMG directly via hdiutil (avoids cargo-packager re-creating the .app
+          # bundle and omits its hardcoded-English EULA dialog).
+          rm -f "$dmg_path"
+          staging_dir="$(mktemp -d)"
+          trap 'rm -rf "$staging_dir"' EXIT
+          ditto "$app_path" "$staging_dir/SunTools.app"
+          ln -s /Applications "$staging_dir/Applications"
+
+          hdiutil create \
+            -volname "SunTools" \
+            -srcfolder "$staging_dir" \
+            -fs HFS+ \
+            -ov \
+            -format UDZO \
+            -imagekey zlib-level=9 \
+            "$dmg_path"
 
       - name: Stage macOS artifacts
         if: runner.os == 'macOS'
@@ -206,6 +251,12 @@ jobs:
           name: SunTools ${{ needs.prepare.outputs.tag }}
           draft: ${{ github.event_name == 'push' || inputs.draft }}
           prerelease: ${{ needs.prepare.outputs.prerelease }}
+          body: |
+            ### macOS 安装说明 / macOS Install Note
+            当前 macOS `.dmg` 仅含免费 ad-hoc 签名（未经过 Apple Developer 公证）。将 `SunTools.app` 拖入「应用程序」后，若首次打开提示**「已损坏，无法打开」**（*"is damaged and can't be opened"*），可先核对 `SHA256SUMS.txt` 校验完整性，然后在终端执行以下命令移除隔离属性后重新打开：
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/SunTools.app
+            ```
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: artifacts/*

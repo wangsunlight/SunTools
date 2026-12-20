@@ -1,6 +1,5 @@
 mod general;
 mod index;
-mod privacy;
 mod update;
 use crate::hotkeys;
 use crate::icons::render_setting_icon;
@@ -8,29 +7,18 @@ use crate::state::{
     AppEvent, AppState, copy_text_to_clipboard, set_native_topmost, spawn_native_dialog,
 };
 use crate::ui::{
-    Palette, RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_BASE, TEXT_MD, TEXT_XS,
-    ToastKind, ToastState, apple_field_shell, apple_filled_btn, apple_ghost_btn, apple_icon_btn,
-    apple_tool_header, font_mono, font_sans, inline_error, render_toast_overlay, section_label,
-    surface_card, with_tip,
+    EMBEDDED_HEADER_PR_NO_DETACH, Palette, RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    TEXT_BASE, TEXT_MD, TEXT_XS, ToastKind, ToastState, apple_filled_btn, apple_ghost_btn,
+    apple_icon_btn, apple_pill_chip, apple_tool_header_pr, font_mono, font_sans, inline_error,
+    render_toast_overlay, section_label, status_badge, surface_card, with_tip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::time::Duration;
-use suntools_core::{AppConfig, ThemeMode, default_ignored_clipboard_apps};
-
-use privacy::Exclusion;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SettingsPage {
-    General,
-    Search,
-}
+use suntools_core::{AppConfig, HomePreset, ThemeMode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HotkeySlot {
@@ -42,60 +30,51 @@ enum HotkeySlot {
 pub struct SettingsView {
     embedded: bool,
     focus_handle: FocusHandle,
+    scroll: ScrollHandle,
     recording: Option<HotkeySlot>,
     hotkey_error: Option<String>,
-    page: SettingsPage,
-    expanded: Option<Exclusion>,
-    new_ignored_dir: Entity<InputState>,
-    new_ignored_app: Entity<InputState>,
+    confirm_clear_launcher: bool,
+    pins_expanded: bool,
+    picking: bool,
+    has_screen_recording_permission: bool,
     toast: ToastState,
-    index_progress: crate::ui::IndexProgress,
     _subs: Vec<Subscription>,
 }
 
 impl SettingsView {
-    pub fn is_composing(&self, cx: &App) -> bool {
-        self.expanded
-            .is_some_and(|kind| kind.input(self).read(cx).is_composing())
-    }
-
     pub fn has_expanded_list(&self) -> bool {
-        self.expanded.is_some()
+        self.pins_expanded || self.confirm_clear_launcher
     }
 
     pub fn new(embedded: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let new_ignored_dir =
-            cx.new(|cx| InputState::new(window, cx).placeholder("忽略目录名，如 build-out"));
-        let new_ignored_app =
-            cx.new(|cx| InputState::new(window, cx).placeholder("应用或进程名，如 1Password"));
+        let mut subscriptions = Vec::new();
 
-        let subscriptions = [
-            (&new_ignored_dir, Exclusion::Directory),
-            (&new_ignored_app, Exclusion::App),
-        ]
-        .into_iter()
-        .map(|(input, kind)| {
-            cx.subscribe_in(input, window, move |this, _, ev: &InputEvent, w, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.add_exclusion(kind, w, cx);
+        let has_screen_recording_permission = suntools_platform::has_screen_recording_permission();
+        if cfg!(target_os = "macos") {
+            subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    let granted = suntools_platform::has_screen_recording_permission();
+                    if this.has_screen_recording_permission != granted {
+                        this.has_screen_recording_permission = granted;
+                        cx.notify();
+                    }
                 }
-            })
-        })
-        .collect();
+            }));
+        }
 
         Self {
             embedded,
             focus_handle,
+            scroll: ScrollHandle::new(),
             recording: None,
             hotkey_error: None,
-            page: SettingsPage::General,
-            expanded: None,
-            new_ignored_dir,
-            new_ignored_app,
+            confirm_clear_launcher: false,
+            pins_expanded: false,
+            picking: false,
+            has_screen_recording_permission,
             toast: ToastState::default(),
-            index_progress: Default::default(),
             _subs: subscriptions,
         }
     }
@@ -104,18 +83,12 @@ impl SettingsView {
         self.recording.is_some()
     }
 
+    pub(crate) fn is_picking_folder(&self) -> bool {
+        self.picking
+    }
+
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let id = self.toast.show(kind, msg);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            smol::Timer::after(Duration::from_millis(2600)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.toast.dismiss_if(id) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.toast.show_timed(kind, msg, cx, |v| &mut v.toast);
     }
 
     // The standalone and embedded windows can be open at the same time.
@@ -126,23 +99,19 @@ impl SettingsView {
         self.save(cfg, cx);
     }
 
-    fn save(&mut self, cfg: AppConfig, cx: &mut Context<Self>) -> bool {
+    fn save(&mut self, cfg: AppConfig, cx: &mut Context<Self>) {
         let state = cx.global::<AppState>().clone();
         if let Err(err) = state.save_config(cfg, cx) {
             self.show_toast(ToastKind::Error, format!("保存失败：{err}"), cx);
-            return false;
+        } else {
+            cx.notify();
         }
-        cx.notify();
-        true
     }
 
-    pub(crate) fn select_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
-        if self.page == page {
-            return;
-        }
-        self.page = page;
-        self.expanded = None;
-        self.index_progress.watch(false, cx);
+    fn reveal_update_section(&mut self, cx: &mut Context<Self>) {
+        self.pins_expanded = false;
+        self.confirm_clear_launcher = false;
+        self.scroll.scroll_to_bottom();
         self.cancel_recording(cx);
     }
 
@@ -154,11 +123,12 @@ impl SettingsView {
 
     fn set_hotkey(&mut self, slot: HotkeySlot, spec: String, cx: &mut Context<Self>) {
         self.cancel_recording(cx);
+        self.confirm_clear_launcher = false;
         let cfg = cx.global::<AppState>().config();
         if !spec.is_empty()
             && let Some(other) = HotkeySlot::ALL
                 .into_iter()
-                .find(|other| *other != slot && other.value(&cfg).eq_ignore_ascii_case(&spec))
+                .find(|other| *other != slot && hotkeys::hotkeys_conflict(other.value(&cfg), &spec))
         {
             self.hotkey_error = Some(format!("与「{}」重复，请更换组合键", other.title()));
             return;
@@ -175,8 +145,57 @@ impl SettingsView {
     fn start_recording(&mut self, slot: HotkeySlot, window: &mut Window, cx: &mut Context<Self>) {
         self.recording = Some(slot);
         self.hotkey_error = None;
+        self.confirm_clear_launcher = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    fn stepper_control(
+        id: &'static str,
+        value_label: String,
+        (can_dec, can_inc): (bool, bool),
+        on_dec: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_inc: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dec = apple_icon_btn((id, 0usize), LucideIcon::Minus, p)
+            .size(px(26.))
+            .when(can_dec, |el| {
+                el.on_click(cx.listener(move |t, _, _, cx| on_dec(t, cx)))
+            })
+            .when(!can_dec, |el| el.opacity(0.38).cursor_default())
+            .test_support();
+        let inc = apple_icon_btn((id, 1usize), LucideIcon::Plus, p)
+            .size(px(26.))
+            .when(can_inc, |el| {
+                el.on_click(cx.listener(move |t, _, _, cx| on_inc(t, cx)))
+            })
+            .when(!can_inc, |el| el.opacity(0.38).cursor_default())
+            .test_support();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(dec)
+            .child(
+                div()
+                    .min_w(px(64.))
+                    .h(px(26.))
+                    .px(px(SPACE_2))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .bg(p.field_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .font_family(font_mono())
+                    .text_size(px(TEXT_XS))
+                    .text_color(p.text)
+                    .child(value_label),
+            )
+            .child(inc)
     }
 
     fn setting_row(
@@ -217,30 +236,30 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let cfg = cx.global::<AppState>().config();
-        if self.expanded == Some(Exclusion::App) && !cfg.clipboard_smart_detect {
-            self.expanded = None;
-        }
         let body = div()
             .flex()
             .flex_col()
             .max_w(px(680.))
             .mx_auto()
-            .gap(px(SPACE_4));
-        let body = match self.page {
-            SettingsPage::General => body
-                .child(self.general_section(&cfg, &p, cx))
-                .child(self.hotkeys_section(&cfg, &p, cx))
-                .child(self.update_section(&cfg, &p, cx)),
-            SettingsPage::Search => body
-                .when(!cfg!(target_os = "macos"), |el| {
-                    el.child(self.index_section(&cfg, &p, cx))
-                })
-                .child(self.applications_section(&cfg, &p, cx))
-                .child(self.diagnostics_section(&p, cx)),
-        };
+            .gap(px(SPACE_4))
+            .when_some(cfg.recovery_notice.clone(), |el, notice| {
+                el.child(
+                    div()
+                        .bg(p.warning_soft)
+                        .text_color(p.warning)
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .child(notice),
+                )
+            })
+            .child(self.general_section(&cfg, &p, cx))
+            .child(self.hotkeys_section(&cfg, &p, cx))
+            .child(self.home_and_window_section(&cfg, &p, cx))
+            .child(self.applications_section(&cfg, &p, cx))
+            .child(Self::update_section(&cfg, &p, window, cx));
         div()
             .id("settings-root")
             .track_focus(&self.focus_handle)
@@ -254,11 +273,9 @@ impl Render for SettingsView {
             .text_color(p.text)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
                 let Some(slot) = this.recording else {
-                    if this.expanded.is_some()
-                        && ev.keystroke.key == "escape"
-                        && !this.is_composing(cx)
-                    {
-                        this.expanded = None;
+                    if this.has_expanded_list() && ev.keystroke.key == "escape" {
+                        this.pins_expanded = false;
+                        this.confirm_clear_launcher = false;
                         w.focus(&this.focus_handle, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -293,7 +310,7 @@ impl Render for SettingsView {
                 }
             }))
             .child(
-                apple_tool_header(self.embedded, &p)
+                apple_tool_header_pr(self.embedded, EMBEDDED_HEADER_PR_NO_DETACH, &p)
                     .flex_shrink_0()
                     .child(
                         div()
@@ -301,46 +318,45 @@ impl Render for SettingsView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("偏好设置"),
                     )
-                    .child(
-                        div()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                TabBar::new("settings-pages")
-                                    .segmented()
-                                    .small()
-                                    .selected_index(self.page as usize)
-                                    .on_click(cx.listener(|t, idx: &usize, _, cx| {
-                                        let page = if *idx == 1 {
-                                            SettingsPage::Search
-                                        } else {
-                                            SettingsPage::General
-                                        };
-                                        t.select_page(page, cx);
-                                    }))
-                                    .child(Tab::new().label("常规"))
-                                    .child(Tab::new().label("搜索与诊断")),
-                            ),
+                    .when_some(
+                        cx.global::<AppState>()
+                            .updater
+                            .visible_badge(cfg.skipped_version.as_deref()),
+                        |el, label| {
+                            el.child(
+                                apple_ghost_btn("settings-update", label, &p)
+                                    .occlude()
+                                    .text_color(p.brand_text)
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.reveal_update_section(cx)
+                                        }),
+                                    )
+                                    .test_support(),
+                            )
+                        },
                     ),
             )
             .child(
                 div()
-                    .id(("settings-scroll", self.page as usize))
+                    .id("settings-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .px(px(20.))
                     .py(px(SPACE_4))
                     .child(body),
             )
-            .when_some(self.toast.active().cloned(), |el, t| {
-                el.child(render_toast_overlay(&t, 62.0, &p))
+            .when_some(self.toast.active(), |el, t| {
+                el.child(render_toast_overlay(t, 62.0, &p))
             })
     }
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod interaction_tests {
-    use super::{SettingsPage, SettingsView};
+    use super::SettingsView;
     use crate::state::AppState;
     use crate::ui_tests::{app, render};
     use gpui_kit::{px, size, test::TestWindowExt};
@@ -356,6 +372,7 @@ mod interaction_tests {
             assert!(w.find("hk-pin").visible());
             assert!(w.find("hk-pin").bounds().bottom() <= px(530.));
             assert!(w.try_find("ignored-apps").is_none());
+            assert!(w.try_find("sw-clip").is_none());
             assert!(w.try_find("ignored-dirs").is_none());
 
             let state = cx.global::<AppState>().clone();
@@ -363,88 +380,93 @@ mod interaction_tests {
             let mut cfg = state.config();
             let original_hide = cfg.hide_on_blur;
             cfg.default_window_width = 820.;
-            cfg.max_file_results = 50;
             cfg.home_preset = HomePreset::General;
-            cfg.pinned_home_items = vec!["tool:diff".into()];
+            cfg.pinned_home_items = vec!["tool:json".into()];
             cfg.screenshot_hotkey = "F6".into();
             state.engine.update_config(cfg).unwrap();
             w.click("sw-blur", cx);
             let cfg = state.config();
             assert_ne!(cfg.hide_on_blur, original_hide);
             assert_eq!(cfg.default_window_width, 820.);
-            assert_eq!(cfg.max_file_results, 50);
             assert_eq!(cfg.home_preset, HomePreset::General);
-            assert_eq!(cfg.pinned_home_items, ["tool:diff"]);
+            assert_eq!(cfg.pinned_home_items, ["tool:json"]);
             assert_eq!(cfg.screenshot_hotkey, "F6");
         });
     }
 
     #[test]
-    fn clipboard_exceptions_are_only_shown_on_demand_and_survive_toggling() {
+    fn standalone_settings_keeps_manual_clipboard_pinning_only() {
         let mut app = app();
         let (view, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
         cx.update(|w, cx| {
-            w.click("sw-clip", cx);
-            assert!(!view.read(cx).has_expanded_list());
-            w.click("ignored-apps", cx);
-            assert!(view.read(cx).has_expanded_list());
-        });
-        cx.simulate_input("PrivateNotes");
-        cx.simulate_keystrokes("enter");
-        cx.update(|w, cx| {
-            let state = cx.global::<AppState>().clone();
-            let ignored = state.config().ignored_clipboard_apps;
-            assert!(ignored.iter().any(|name| name == "PrivateNotes"));
-            w.click("sw-clip", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("sw-clip").is_none());
             assert!(w.try_find("ignored-apps").is_none());
-            assert!(!view.read(cx).has_expanded_list());
-            w.click("sw-clip", cx);
-            assert!(!view.read(cx).has_expanded_list());
-            assert_eq!(state.config().ignored_clipboard_apps, ignored);
+            w.click("hk-pin", cx);
+            assert!(view.read(cx).is_recording());
         });
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
-    fn long_file_lists_keep_the_exclusion_editor_in_view() {
+    fn one_scroll_view_contains_general_search_diagnostics_and_updates() {
         let mut app = app();
-        let (_, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        let (view, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
         cx.simulate_resize(size(px(540.), px(480.)));
         cx.update(|w, cx| {
-            let state = cx.global::<AppState>();
-            let mut cfg = state.config();
-            cfg.index_roots = (0..40)
-                .map(|n| format!("root/{n}/{}", "long-folder/".repeat(15)).into())
-                .collect();
-            state.engine.update_config(cfg).unwrap();
             w.render_frame(cx);
-            w.within("settings-pages").click(1usize, cx);
-            w.click("ignored-dirs", cx);
-            let add = w.find(("add-exclusion", super::Exclusion::Directory as usize));
-            assert!(add.visible());
-            assert!(add.bounds().bottom() <= px(480.));
-            assert!(add.bounds().right() <= px(540.));
+            assert!(w.find("sw-blur").visible());
+            assert!(w.find("hk-launcher").visible());
+            view.update(cx, |v, cx| {
+                v.scroll.scroll_to_bottom();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            for id in [
+                "rescan-apps",
+                "add-app-dir",
+                "open-data",
+                "open-logs",
+                "copy-diag",
+                "btn-check-update",
+            ] {
+                let item = w.find(id);
+                assert!(item.visible(), "{id} should be on the same page");
+                assert!(
+                    item.bounds().right() <= px(540.),
+                    "{id} exceeds the narrow window"
+                );
+            }
+            assert!(w.find("add-app-dir").bounds().bottom() <= w.find("copy-diag").bounds().top());
+            assert!(
+                w.find("copy-diag").bounds().bottom() <= w.find("btn-check-update").bounds().top()
+            );
+            for obsolete in [
+                "settings-pages",
+                "ignored-dirs",
+                "add-dir",
+                "sw-ev",
+                "rebuild",
+                "file-search-provider",
+                "download-everything",
+            ] {
+                assert!(w.try_find(obsolete).is_none());
+            }
         });
     }
 
     #[test]
-    fn page_switch_cancels_recording_and_preserves_hotkeys() {
+    fn escape_cancels_recording_and_preserves_hotkeys() {
         let mut app = app();
         let (view, cx) = render(&mut app, |w, cx| SettingsView::new(true, w, cx));
         cx.update(|w, cx| {
             w.click("hk-launcher", cx);
             assert!(view.read(cx).is_recording());
-            w.within("settings-pages").click(1usize, cx);
-            assert_eq!(view.read(cx).page, SettingsPage::Search);
+            w.press("escape", cx);
             assert!(!view.read(cx).is_recording());
-            assert!(w.try_find("sw-clip").is_none());
             assert_eq!(
-                w.try_find("ignored-dirs").is_some(),
-                !cfg!(target_os = "macos")
+                cx.global::<AppState>().config().launcher_hotkey,
+                "Alt+Space"
             );
-            w.press("left", cx);
-            w.press("enter", cx);
-            assert_eq!(view.read(cx).page, SettingsPage::General);
             w.click("hk-launcher", cx);
         });
         cx.simulate_keystrokes("alt-a");
@@ -463,16 +485,44 @@ mod interaction_tests {
     }
 
     #[test]
+    fn release_notes_are_readonly_and_selectable() {
+        use crate::updater::{RELEASES_PAGE_URL, ReleaseInfo, UpdateStatus};
+        let mut app = app();
+        let (_, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        cx.simulate_resize(size(px(720.), px(1560.)));
+        let text = "Release notes\n更新说明";
+        let bounds = cx.update(|w, cx| {
+            cx.global::<AppState>()
+                .updater
+                .set_status_for_test(UpdateStatus::Available(ReleaseInfo {
+                    version: "0.2.0".into(),
+                    tag: "v0.2.0".into(),
+                    notes: text.into(),
+                    html_url: RELEASES_PAGE_URL.into(),
+                    published_date: None,
+                    asset: None,
+                    checksums_url: None,
+                }));
+            cx.refresh_windows();
+            w.render_frame(cx);
+            w.find("update-notes").bounds()
+        });
+        let start = bounds.origin + gpui_kit::point(px(28.), px(23.));
+        crate::ui_tests::check_readonly_at(cx, start, text);
+    }
+
+    #[test]
     fn update_section_toggles_auto_check_and_skips_available_version() {
         use crate::updater::{RELEASES_PAGE_URL, ReleaseAsset, ReleaseInfo, UpdateStatus};
         use std::path::PathBuf;
 
         let mut app = app();
-        let (_, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        let (view, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
         cx.simulate_resize(size(px(720.), px(900.)));
         cx.update(|w, cx| {
             let state = cx.global::<AppState>().clone();
             assert!(state.config().auto_check_updates);
+            view.update(cx, |v, cx| v.reveal_update_section(cx));
             w.render_frame(cx);
             assert!(w.find("btn-check-update").visible());
             w.click("sw-auto-update", cx);
@@ -496,6 +546,14 @@ mod interaction_tests {
                 .set_status_for_test(UpdateStatus::Available(info.clone()));
             cx.refresh_windows();
             w.render_frame(cx);
+            assert!(w.try_find("btn-download-update").is_none());
+            let mut info = info;
+            info.checksums_url = Some("https://example.com/SHA256SUMS.txt".into());
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::Available(info.clone()));
+            cx.refresh_windows();
+            w.render_frame(cx);
             assert!(w.find("btn-download-update").visible());
             w.click("btn-skip-update", cx);
             assert_eq!(state.config().skipped_version.as_deref(), Some("0.2.0"));
@@ -510,6 +568,158 @@ mod interaction_tests {
             cx.refresh_windows();
             w.render_frame(cx);
             assert!(w.find("btn-install-update").visible());
+        });
+    }
+
+    #[test]
+    fn home_preset_pins_and_layout_controls_persist() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        cx.simulate_resize(size(px(720.), px(1200.)));
+        cx.update(|w, cx| {
+            let state = cx.global::<AppState>().clone();
+            w.render_frame(cx);
+            w.within("home-preset-seg").click(1usize, cx);
+            let cfg = state.config();
+            assert_eq!(cfg.home_preset, HomePreset::General);
+            assert_eq!(cfg.pinned_home_items, HomePreset::General.default_pins());
+
+            w.click("manage-pins", cx);
+            assert!(view.read(cx).has_expanded_list());
+            let first = cfg.pinned_home_items[0].clone();
+            let second = cfg.pinned_home_items[1].clone();
+            w.click(("pin-up", 1usize), cx);
+            let cfg = state.config();
+            assert_eq!(cfg.pinned_home_items[0], second);
+            assert_eq!(cfg.pinned_home_items[1], first);
+
+            w.click(("pin-rm", 0usize), cx);
+            let cfg = state.config();
+            assert_eq!(
+                cfg.pinned_home_items.len(),
+                HomePreset::General.default_pins().len() - 1
+            );
+            assert!(!cfg.pinned_home_items.contains(&second));
+
+            w.click("pin-add-tool:json", cx);
+            let cfg = state.config();
+            assert_eq!(
+                cfg.pinned_home_items.last().map(String::as_str),
+                Some("tool:json")
+            );
+
+            w.click("reset-home-pins", cx);
+            assert_eq!(
+                state.config().pinned_home_items,
+                HomePreset::General.default_pins()
+            );
+
+            w.click(("step-win-width", 1usize), cx);
+            assert_eq!(state.config().default_window_width, 760.);
+            w.click(("step-tool-height", 0usize), cx);
+            assert_eq!(state.config().default_tool_height, 560.);
+        });
+    }
+
+    #[test]
+    fn update_cancel_skip_indeterminate_progress_and_reveal() {
+        use crate::updater::{RELEASES_PAGE_URL, ReleaseAsset, ReleaseInfo, UpdateStatus};
+        use std::path::PathBuf;
+
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| SettingsView::new(true, w, cx));
+        cx.simulate_resize(size(px(700.), px(530.)));
+        cx.update(|w, cx| {
+            let state = cx.global::<AppState>().clone();
+            w.render_frame(cx);
+            view.update(cx, |v, cx| v.reveal_update_section(cx));
+            w.render_frame(cx);
+            assert!(w.find("btn-check-update").visible());
+            assert!(w.find("btn-check-update").bounds().bottom() <= px(530.));
+
+            let info = ReleaseInfo {
+                version: "0.2.0".into(),
+                tag: "v0.2.0".into(),
+                notes: "## Highlights\n- **Fast** [release](https://example.com)".into(),
+                html_url: RELEASES_PAGE_URL.into(),
+                published_date: Some("2026-12-19".into()),
+                asset: Some(ReleaseAsset {
+                    name: "suntools_0.2.0_x64-setup.exe".into(),
+                    download_url: "https://example.com/suntools_0.2.0_x64-setup.exe".into(),
+                    size: 11_000_000,
+                }),
+                checksums_url: Some("https://example.com/SHA256SUMS.txt".into()),
+            };
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::Available(info.clone()));
+            cx.refresh_windows();
+            w.render_frame(cx);
+            view.read(cx).scroll.set_offset(Default::default());
+            cx.refresh_windows();
+            w.render_frame(cx);
+            w.click("hk-launcher", cx);
+            assert!(view.read(cx).is_recording());
+            w.click("settings-update", cx);
+            w.render_frame(cx);
+            assert!(!view.read(cx).is_recording());
+            assert!(w.find("btn-recheck-update").visible());
+            assert!(w.find("btn-recheck-update").bounds().bottom() <= px(530.));
+
+            w.click("btn-skip-update", cx);
+            assert_eq!(state.config().skipped_version.as_deref(), Some("0.2.0"));
+            assert!(w.find("btn-unskip-update").visible());
+            assert!(w.try_find("settings-update").is_none());
+
+            w.click("btn-unskip-update", cx);
+            assert!(state.config().skipped_version.is_none());
+            assert!(w.find("btn-skip-update").visible());
+
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::Downloading {
+                    info: info.clone(),
+                    downloaded: 2048,
+                    total: 0,
+                });
+            view.update(cx, |v, cx| v.reveal_update_section(cx));
+            cx.refresh_windows();
+            w.render_frame(cx);
+            assert!(w.find("update-progress-indeterminate").visible());
+
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::ReadyToInstall {
+                    info,
+                    path: PathBuf::from("suntools_0.2.0_x64-setup.exe"),
+                });
+            view.update(cx, |v, cx| v.reveal_update_section(cx));
+            cx.refresh_windows();
+            w.render_frame(cx);
+            assert!(w.find("btn-recheck-update").visible());
+        });
+    }
+
+    #[test]
+    fn clearing_launcher_hotkey_requires_confirmation() {
+        let mut app = app();
+        let (_, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        cx.simulate_resize(size(px(700.), px(600.)));
+        cx.update(|w, cx| {
+            let state = cx.global::<AppState>().clone();
+            w.render_frame(cx);
+            w.click(("hk-launcher", 2usize), cx);
+            assert_eq!(state.config().launcher_hotkey, "Alt+Space");
+            assert!(w.find("do-clear-launcher-hk").visible());
+
+            w.click("cancel-clear-launcher-hk", cx);
+            assert!(w.try_find("do-clear-launcher-hk").is_none());
+            assert_eq!(state.config().launcher_hotkey, "Alt+Space");
+
+            w.click(("hk-launcher", 2usize), cx);
+            w.click("do-clear-launcher-hk", cx);
+            assert!(state.config().launcher_hotkey.is_empty());
+            assert!(w.find(("hk-launcher", 1usize)).visible());
         });
     }
 }

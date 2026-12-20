@@ -1,15 +1,25 @@
 pub mod calculator;
 pub mod color_tool;
 pub mod crypto_tool;
-pub mod diff_tool;
 pub mod generator;
+pub mod ip_tool;
 pub mod json_tool;
+pub mod password;
 pub mod qr_tool;
-pub mod regex_tool;
 pub mod system_cmd;
 pub mod timestamp;
 
-use suntools_plugin::{CmdMatcher, FeatureDef, Permission, PluginManifest, ToolProvider};
+use suntools_plugin::{PluginManifest, ToolProvider};
+
+/// Match an explicit command token without lowercasing its argument.
+fn command_argument<'a>(input: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let input = input.trim();
+    prefixes.iter().find_map(|prefix| {
+        let (head, rest) = input.split_at_checked(prefix.len())?;
+        (head.eq_ignore_ascii_case(prefix) && rest.starts_with(char::is_whitespace))
+            .then(|| rest.trim_start())
+    })
+}
 
 /// Manifest provider for the built-in screenshot & pin tool (UI handled by `suntools-app`).
 pub struct ScreenshotProvider {
@@ -27,41 +37,8 @@ impl ScreenshotProvider {
         Self {
             manifest: PluginManifest {
                 id: "builtin.screenshot".into(),
-                name: "超级截图与贴图".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                description: "冻结屏幕、区域框选、放大镜取色、标注打码与置顶贴图".into(),
                 icon: "scissors".into(),
-                permissions: vec![
-                    Permission::ScreenCapture,
-                    Permission::ClipboardWrite,
-                    Permission::FsWrite,
-                ],
-                features: vec![FeatureDef {
-                    code: "screenshot.capture".into(),
-                    title: "屏幕截图".into(),
-                    explain: "框选、取色、标注打码、保存或置顶贴图".into(),
-                    cmds: vec![
-                        CmdMatcher::Keyword {
-                            value: "screenshot".into(),
-                        },
-                        CmdMatcher::Keyword { value: "ss".into() },
-                        CmdMatcher::Keyword {
-                            value: "snip".into(),
-                        },
-                        CmdMatcher::Keyword {
-                            value: "capture".into(),
-                        },
-                        CmdMatcher::Keyword {
-                            value: "截图".into(),
-                        },
-                        CmdMatcher::Keyword {
-                            value: "截屏".into(),
-                        },
-                        CmdMatcher::Keyword {
-                            value: "贴图".into(),
-                        },
-                    ],
-                }],
+                features: suntools_plugin::builtin::features("builtin.screenshot"),
             },
         }
     }

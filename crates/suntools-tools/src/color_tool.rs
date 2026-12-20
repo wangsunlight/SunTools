@@ -1,8 +1,6 @@
 use serde_json::json;
-use std::sync::atomic::AtomicBool;
-use suntools_plugin::{
-    CmdMatcher, FeatureDef, ItemKind, Permission, PluginManifest, SearchItem, ToolProvider,
-};
+use suntools_plugin::SearchQuery;
+use suntools_plugin::{ItemKind, PluginManifest, SearchItem, ToolProvider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedColor {
@@ -25,11 +23,16 @@ impl ParsedColor {
         format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
+    // Three decimals keep the rounding error below half an 8-bit alpha step.
+    fn css_alpha(self) -> f32 {
+        (self.a as f32 / 255.0 * 1000.0).round() / 1000.0
+    }
+
     pub fn to_rgb(self) -> String {
         if self.a == 255 {
             format!("rgb({}, {}, {})", self.r, self.g, self.b)
         } else {
-            let af = (self.a as f32 / 255.0 * 100.0).round() / 100.0;
+            let af = self.css_alpha();
             format!("rgba({}, {}, {}, {af})", self.r, self.g, self.b)
         }
     }
@@ -39,7 +42,7 @@ impl ParsedColor {
         if self.a == 255 {
             format!("hsl({h}, {s}%, {l}%)")
         } else {
-            let af = (self.a as f32 / 255.0 * 100.0).round() / 100.0;
+            let af = self.css_alpha();
             format!("hsla({h}, {s}%, {l}%, {af})")
         }
     }
@@ -66,112 +69,114 @@ impl ParsedColor {
     }
 }
 
+pub fn parse_hex_color(input: &str) -> Option<ParsedColor> {
+    let hex = input.trim().strip_prefix('#')?;
+    if !matches!(hex.len(), 3 | 4 | 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let step = if hex.len() <= 4 { 1 } else { 2 };
+    let channel = |i: usize| {
+        let offset = i * step;
+        let v = u8::from_str_radix(&hex[offset..offset + step], 16).ok()?;
+        Some(if step == 1 { v * 17 } else { v })
+    };
+    Some(ParsedColor {
+        r: channel(0)?,
+        g: channel(1)?,
+        b: channel(2)?,
+        a: if hex.len() == 4 * step {
+            channel(3)?
+        } else {
+            255
+        },
+    })
+}
+
 pub fn parse_color(input: &str) -> Option<ParsedColor> {
     let s = input.trim();
-    if let Some(hex) = s.strip_prefix('#') {
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if s.starts_with('#') {
+        return parse_hex_color(s);
+    }
+    // Check the function name before splitting or allocating for potentially large pastes.
+    let name = s.get(..3)?;
+    let rgb = name.eq_ignore_ascii_case("rgb");
+    if !rgb && !name.eq_ignore_ascii_case("hsl") {
+        return None;
+    }
+    let rest = &s[3..];
+    let inner = rest
+        .strip_prefix(['a', 'A'])
+        .unwrap_or(rest)
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let (parts, alpha) = split_color_components(inner)?;
+    let a = match alpha {
+        Some(value) => parse_alpha(value)?,
+        None => 255,
+    };
+    let (r, g, b) = if rgb {
+        (
+            parts[0].parse().ok()?,
+            parts[1].parse().ok()?,
+            parts[2].parse().ok()?,
+        )
+    } else {
+        let hue = parts[0];
+        let h: f32 = match hue.split_at_checked(hue.len().saturating_sub(3)) {
+            Some((value, unit)) if unit.eq_ignore_ascii_case("deg") => value,
+            _ => hue,
+        }
+        .parse()
+        .ok()?;
+        let percent = |text: &str| text.strip_suffix('%').unwrap_or(text).parse::<f32>().ok();
+        let sat = percent(parts[1])?;
+        let lit = percent(parts[2])?;
+        if !h.is_finite() || !(0.0..=100.0).contains(&sat) || !(0.0..=100.0).contains(&lit) {
             return None;
         }
-        let expand = |i: usize| u8::from_str_radix(&hex[i..=i].repeat(2), 16).ok();
-        let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-        return match hex.len() {
-            3 => Some(ParsedColor {
-                r: expand(0)?,
-                g: expand(1)?,
-                b: expand(2)?,
-                a: 255,
-            }),
-            4 => Some(ParsedColor {
-                r: expand(0)?,
-                g: expand(1)?,
-                b: expand(2)?,
-                a: expand(3)?,
-            }),
-            6 => Some(ParsedColor {
-                r: pair(0)?,
-                g: pair(2)?,
-                b: pair(4)?,
-                a: 255,
-            }),
-            8 => Some(ParsedColor {
-                r: pair(0)?,
-                g: pair(2)?,
-                b: pair(4)?,
-                a: pair(6)?,
-            }),
-            _ => None,
-        };
-    }
+        hsl_to_rgb(h, sat / 100.0, lit / 100.0)
+    };
+    Some(ParsedColor { r, g, b, a })
+}
 
-    let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower
-        .strip_prefix("rgb(")
-        .or_else(|| lower.strip_prefix("rgba("))
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner
-            .split([',', '/'])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() == 3 || parts.len() == 4 {
-            let r: u8 = parts[0].parse().ok()?;
-            let g: u8 = parts[1].parse().ok()?;
-            let b: u8 = parts[2].parse().ok()?;
-            let a = if let Some(ap) = parts.get(3) {
-                parse_alpha(ap)?
-            } else {
-                255
-            };
-            return Some(ParsedColor { r, g, b, a });
-        }
+/// Splits CSS comma syntax and space-separated syntax with an optional alpha channel.
+fn split_color_components(inner: &str) -> Option<([&str; 3], Option<&str>)> {
+    if inner.contains(',') {
+        let mut parts = inner.split(',').map(str::trim);
+        let channels = [parts.next()?, parts.next()?, parts.next()?];
+        let alpha = parts.next();
+        return parts.next().is_none().then_some((channels, alpha));
     }
-
-    if let Some(inner) = lower
-        .strip_prefix("hsl(")
-        .or_else(|| lower.strip_prefix("hsla("))
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner
-            .split([',', '/'])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() == 3 || parts.len() == 4 {
-            let h: f32 = parts[0].trim_end_matches("deg").parse().ok()?;
-            let sat: f32 = parts[1].trim_end_matches('%').parse().ok()?;
-            let lit: f32 = parts[2].trim_end_matches('%').parse().ok()?;
-            if !(0.0..=100.0).contains(&sat) || !(0.0..=100.0).contains(&lit) {
-                return None;
-            }
-            let (r, g, b) = hsl_to_rgb(h, sat / 100.0, lit / 100.0);
-            let a = if let Some(ap) = parts.get(3) {
-                parse_alpha(ap)?
-            } else {
-                255
-            };
-            return Some(ParsedColor { r, g, b, a });
-        }
-    }
-
-    None
+    let (channels, alpha) = match inner.split_once('/') {
+        Some((channels, alpha)) => (channels, Some(alpha.trim())),
+        None => (inner, None),
+    };
+    let mut parts = channels.split_whitespace();
+    let channels = [parts.next()?, parts.next()?, parts.next()?];
+    parts.next().is_none().then_some((channels, alpha))
 }
 
 fn parse_alpha(s: &str) -> Option<u8> {
     if let Some(pct) = s.strip_suffix('%') {
         let v: f32 = pct.trim().parse().ok()?;
-        Some(((v.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8)
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return None;
+        }
+        Some(((v / 100.0) * 255.0).round() as u8)
     } else {
         let v: f32 = s.trim().parse().ok()?;
+        if !v.is_finite() || v < 0.0 || v > 255.0 {
+            return None;
+        }
         if v <= 1.0 {
-            Some((v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            Some((v * 255.0).round() as u8)
         } else {
-            Some(v.clamp(0.0, 255.0).round() as u8)
+            Some(v.round() as u8)
         }
     }
 }
 
-fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     let rf = r as f32 / 255.0;
     let gf = g as f32 / 255.0;
     let bf = b as f32 / 255.0;
@@ -193,11 +198,8 @@ fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     } else {
         60.0 * ((rf - gf) / d + 4.0)
     };
-    (
-        (h.round() as u16) % 360,
-        (s * 100.0).round() as u8,
-        (l * 100.0).round() as u8,
-    )
+    let round = |v: f32| (v * 100.0).round() / 100.0;
+    (round(h), round(s * 100.0), round(l * 100.0))
 }
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
@@ -302,24 +304,8 @@ impl ColorToolProvider {
         Self {
             manifest: PluginManifest {
                 id: "builtin.color".into(),
-                name: "颜色转换器".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                description: "HEX / RGB / HSL 互转与 Tailwind 最接近色名".into(),
                 icon: "palette".into(),
-                permissions: vec![Permission::ClipboardWrite],
-                features: vec![FeatureDef {
-                    code: "color.convert".into(),
-                    title: "颜色转换".into(),
-                    explain: "输入 #3B82F6、rgb(...) 或 hsl(...) 即时互转".into(),
-                    cmds: vec![
-                        CmdMatcher::Keyword {
-                            value: "color".into(),
-                        },
-                        CmdMatcher::Keyword {
-                            value: "颜色".into(),
-                        },
-                    ],
-                }],
+                features: suntools_plugin::builtin::features("builtin.color"),
             },
         }
     }
@@ -330,8 +316,11 @@ impl ToolProvider for ColorToolProvider {
         &self.manifest
     }
 
-    fn query(&self, input: &str, _cancel: &AtomicBool) -> Vec<SearchItem> {
-        let Some(c) = parse_color(input) else {
+    fn query(&self, query: &SearchQuery<'_>) -> Vec<SearchItem> {
+        let input = query.text;
+        let Some(c) =
+            parse_color(crate::command_argument(input, &["color", "颜色"]).unwrap_or(input))
+        else {
             return Vec::new();
         };
         let swatch = c.to_hex_rgb();
@@ -344,12 +333,11 @@ impl ToolProvider for ColorToolProvider {
             plugin_id: "builtin.color".into(),
             feature_code: "color.convert".into(),
             kind: ItemKind::Inline,
-            title: val.clone(),
+            title: val,
             subtitle: Some(sub),
             icon: Some("palette".into()),
             icon_path: None,
             score,
-            inline_result: Some(val),
             payload: json!({
                 "color": swatch,
                 "hex": hex,
@@ -361,19 +349,19 @@ impl ToolProvider for ColorToolProvider {
         vec![
             row(
                 "color:hex",
-                c.to_hex(),
+                hex.clone(),
                 "HEX 色值 · 回车复制".into(),
                 2460.0,
             ),
             row(
                 "color:rgb",
-                c.to_rgb(),
+                rgb.clone(),
                 "RGB 色值 · 回车复制".into(),
                 2440.0,
             ),
             row(
                 "color:hsl",
-                c.to_hsl(),
+                hsl.clone(),
                 "HSL 色值 · 回车复制".into(),
                 2420.0,
             ),
@@ -392,6 +380,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hex_shorthand_and_alpha_are_shared_with_ui_swatches() {
+        for (input, expected) in [
+            ("#AbC", "#AABBCC"),
+            ("#cB37", "#CCBB3377"),
+            ("#abcdef", "#ABCDEF"),
+            (" #12ab3400 ", "#12AB3400"),
+        ] {
+            let parsed = parse_hex_color(input).unwrap();
+            assert_eq!(parsed.to_hex(), expected);
+            assert_eq!(parse_color(input), Some(parsed));
+        }
+        for invalid in [
+            "#12",
+            "aabbcc",
+            "#g00",
+            "#FF0000ZZ",
+            "#12é",
+            "#+00000",
+            "#aabbccddd",
+        ] {
+            assert!(parse_hex_color(invalid).is_none(), "{invalid}");
+        }
+        assert_eq!(
+            parse_color("HsLa(120DEG 100% 50% / 50%)"),
+            parse_color("#00ff0080")
+        );
+    }
+
+    #[test]
+    fn css_colors_round_trip_all_alpha_values_and_non_integral_hsl_channels() {
+        for a in 0..=255 {
+            for (r, g, b) in [(37, 99, 235), (0, 0, 0), (254, 255, 255), (a, 5, 99)] {
+                let c = ParsedColor { r, g, b, a };
+                assert_eq!(parse_color(&c.to_rgb()), Some(c));
+                assert_eq!(parse_color(&c.to_hsl()), Some(c), "{}", c.to_hsl());
+            }
+        }
+    }
+
+    #[test]
     fn parses_hex_rgb_hsl_and_matches_tailwind() {
         let c1 = parse_color("#2563EB").unwrap();
         assert_eq!(c1.to_rgb(), "rgb(37, 99, 235)");
@@ -402,5 +430,57 @@ mod tests {
 
         let c3 = parse_color("hsl(217, 91%, 60%)").unwrap();
         assert_eq!(c3.nearest_tailwind().0, "blue-500");
+    }
+
+    #[test]
+    fn supports_css_color4_space_syntax_and_rejects_non_finite_or_negative_alpha() {
+        let c = parse_color("rgb(37 99 235 / 50%)").unwrap();
+        assert_eq!((c.r, c.g, c.b, c.a), (37, 99, 235, 128));
+        let c_opaque = parse_color("rgb(37 99 235)").unwrap();
+        assert_eq!(
+            (c_opaque.r, c_opaque.g, c_opaque.b, c_opaque.a),
+            (37, 99, 235, 255)
+        );
+        let h = parse_color("hsl(217 91% 60% / 0.5)").unwrap();
+        assert_eq!(h.a, 128);
+        assert_eq!(h.nearest_tailwind().0, "blue-500");
+
+        for bad in [
+            "rgb(1,2/3)",
+            "rgb(1/2,3,1)",
+            "rgb(1,2,3 / .5)",
+            "rgb(1,2,3,4,5)",
+            "hsl(120 50%% 60%%)",
+            "hsl(120 50% 60%%)",
+            "rgb(1 2 3 /)",
+            "hsl(NaN, 50%, 50%)",
+            "hsl(inf, 50%, 50%)",
+            "hsl(-inf, 50%, 50%)",
+            "rgba(255, 0, 0, NaN)",
+            "rgba(255, 0, 0, inf)",
+            "rgba(255, 0, 0, -0.5)",
+            "rgb(255 0 0 / -10%)",
+            "rgb(255 0 0 / NaN%)",
+            "rgb(255 0 0 / 50% / 10%)",
+        ] {
+            assert!(parse_color(bad).is_none(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn query_accepts_color_keyword_prefixes() {
+        let p = ColorToolProvider::new();
+        // Bare `color` / `颜色` opens the catalog entry via manifest search.
+        assert!(p.match_manifest_in_search());
+        for q in [
+            "color #2563EB",
+            "COLOR rgb(37 99 235 / 50%)",
+            "颜色 #2563EB",
+        ] {
+            let rows = p.query(&SearchQuery::new(q));
+            assert_eq!(rows.len(), 4, "{q}");
+        }
+        assert!(p.query(&SearchQuery::new("color")).is_empty());
+        assert!(p.query(&SearchQuery::new("颜色")).is_empty());
     }
 }

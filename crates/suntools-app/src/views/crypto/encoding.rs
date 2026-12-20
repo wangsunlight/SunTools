@@ -2,7 +2,12 @@ use super::*;
 
 impl CryptoView {
     #[inline(never)]
-    pub(super) fn render_encoding_view(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_encoding_view(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let enc_idx = match self.enc_kind {
             EncodingKind::Base64 => 0,
             EncodingKind::Url => 1,
@@ -10,20 +15,19 @@ impl CryptoView {
             EncodingKind::Hex => 3,
             EncodingKind::Html => 4,
         };
-        let out_cp = self.output.clone();
 
         div()
             .flex()
             .flex_col()
             .size_full()
             .child(
-                apple_tool_header(self.embedded, &p)
+                apple_tool_header(self.embedded, p)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(14.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .occlude()
                             .child(
                                 div()
                                     .text_size(px(TEXT_MD + 0.5))
@@ -37,7 +41,7 @@ impl CryptoView {
                                     .xsmall()
                                     .selected_index(enc_idx)
                                     .on_click(cx.listener(|t, idx: &usize, _, cx| {
-                                        t.output.clear();
+                                        t.clear_output();
                                         t.enc_kind = match *idx {
                                             1 => EncodingKind::Url,
                                             2 => EncodingKind::Unicode,
@@ -60,10 +64,10 @@ impl CryptoView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .occlude()
                             .child(
                                 with_tip(
-                                    apple_primary_btn("do-enc", "编码", &p),
+                                    apple_primary_btn("do-enc", "编码", p),
                                     if cfg!(target_os = "macos") {
                                         "编码  ⌘Enter"
                                     } else {
@@ -74,7 +78,7 @@ impl CryptoView {
                             )
                             .child(
                                 with_tip(
-                                    apple_filled_btn("do-dec", "解码", &p),
+                                    apple_filled_btn("do-dec", "解码", p),
                                     if cfg!(target_os = "macos") {
                                         "解码  ⌘Shift+Enter"
                                     } else {
@@ -85,7 +89,7 @@ impl CryptoView {
                             )
                             .child(
                                 with_tip(
-                                    apple_icon_btn("swap-enc", LucideIcon::ArrowUpDown, &p),
+                                    apple_icon_btn("swap-enc", LucideIcon::ArrowUpDown, p),
                                     "互换输入与输出",
                                 )
                                 .on_click(cx.listener(|t, _, w, cx| t.swap_io(w, cx))),
@@ -101,10 +105,10 @@ impl CryptoView {
                     .p(px(SPACE_5))
                     .gap(px(SPACE_4))
                     .when_some(self.inline_err.clone(), |el, e| {
-                        el.child(inline_error(e, &p))
+                        el.child(inline_error(e, p))
                     })
                     .child(self.render_input_card("输入内容", p, cx))
-                    .child(self.render_output_card("输出结果", out_cp, p, cx)),
+                    .child(self.render_output_card("输出结果", p, window, cx)),
             )
     }
 }

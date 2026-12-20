@@ -30,6 +30,10 @@ impl HashState {
         self.path.as_deref()
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn finish(
         &mut self,
         id: u64,
@@ -46,14 +50,14 @@ impl HashState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn ok() -> anyhow::Result<Digests> {
-        Ok(vec![("test", "a".into())])
+    fn digests() -> Digests {
+        vec![("test", "a".into())]
     }
     #[test]
     fn failure_cannot_keep_previous_digest() {
         let mut s = HashState::default();
         let a = s.begin("A".into());
-        s.finish(a, ok()).unwrap().unwrap();
+        s.finish(a, Ok(digests())).unwrap().unwrap();
         let b = s.begin("B".into());
         assert!(s.digests.is_empty());
         assert!(
@@ -69,9 +73,9 @@ mod tests {
         let a = s.begin("A/foo".into());
         let b = s.begin("B/foo".into());
         s.finish(b, Ok(vec![])).unwrap().unwrap();
-        assert!(s.finish(a, ok()).is_none() && s.digests.is_empty());
+        assert!(s.finish(a, Ok(digests())).is_none() && s.digests.is_empty());
         let c = s.begin("C".into());
         s.reset();
-        assert!(s.finish(c, ok()).is_none() && s.path().is_none());
+        assert!(s.finish(c, Ok(digests())).is_none() && s.path().is_none());
     }
 }

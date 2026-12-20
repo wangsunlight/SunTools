@@ -12,8 +12,6 @@ pub use annotate::{
 /// A single frozen monitor frame captured prior to displaying the screenshot overlay.
 #[derive(Clone)]
 pub struct CapturedMonitor {
-    pub monitor_id: u32,
-    pub name: String,
     pub x: i32,
     pub y: i32,
     pub logical_width: u32,
@@ -65,21 +63,16 @@ impl CapturedMonitor {
         (px, py)
     }
 
-    /// Extracts an `(2*radius+1) x (2*radius+1)` RGBA patch centered at `(cx, cy)` for the magnifier.
-    pub fn sample_patch(&self, cx: i32, cy: i32, radius: i32) -> Vec<Vec<[u8; 4]>> {
-        let w = self.rgba.width() as i32;
-        let h = self.rgba.height() as i32;
-        let mut grid = Vec::with_capacity((radius * 2 + 1) as usize);
-        for dy in -radius..=radius {
-            let mut row = Vec::with_capacity((radius * 2 + 1) as usize);
-            for dx in -radius..=radius {
-                let x = (cx + dx).clamp(0, w.saturating_sub(1)) as u32;
-                let y = (cy + dy).clamp(0, h.saturating_sub(1)) as u32;
-                row.push(self.rgba.get_pixel(x, y).0);
-            }
-            grid.push(row);
-        }
-        grid
+    /// A 9×9 magnifier sample, repeating the nearest pixel at each edge.
+    pub fn sample_patch(&self, cx: u32, cy: u32) -> [[[u8; 4]; 9]; 9] {
+        let (w, h) = self.rgba.dimensions();
+        std::array::from_fn(|row| {
+            let y = cy.saturating_add_signed(row as i32 - 4).min(h - 1);
+            std::array::from_fn(|col| {
+                let x = cx.saturating_add_signed(col as i32 - 4).min(w - 1);
+                self.rgba.get_pixel(x, y).0
+            })
+        })
     }
 }
 
@@ -88,12 +81,18 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
     let all_windows = collect_visible_window_rects();
     let monitors = xcap::Monitor::all().context("failed to enumerate displays")?;
     let mut out = Vec::with_capacity(monitors.len());
+    let mut last_err: Option<anyhow::Error> = None;
     for m in monitors {
-        let rgba = m
-            .capture_image()
-            .with_context(|| format!("failed to capture display {:?}", m.name().ok()))?;
-        let id = m.id().unwrap_or(0);
-        let name = m.name().unwrap_or_else(|_| format!("Display {id}"));
+        let rgba = match m.capture_image() {
+            Ok(img) => img,
+            Err(err) => {
+                last_err = Some(
+                    anyhow::Error::new(err)
+                        .context(format!("failed to capture display {:?}", m.name().ok())),
+                );
+                continue;
+            }
+        };
         let x = m.x().unwrap_or(0);
         let y = m.y().unwrap_or(0);
         let width = m.width().unwrap_or(rgba.width());
@@ -126,8 +125,6 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
         }
 
         out.push(CapturedMonitor {
-            monitor_id: id,
-            name,
             x,
             y,
             logical_width: width,
@@ -139,9 +136,33 @@ pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
         });
     }
     if out.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
         anyhow::bail!("no displays available to capture");
     }
     Ok(out)
+}
+
+#[cfg(target_os = "windows")]
+fn is_window_cloaked(hwnd_id: u32) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, S_OK};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    if hwnd_id == 0 {
+        return false;
+    }
+    let hwnd = hwnd_id as usize as HWND;
+    let mut cloaked: u32 = 0;
+    // SAFETY: `DwmGetWindowAttribute` writes a `u32` into `cloaked` for `DWMWA_CLOAKED`.
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr == S_OK && cloaked != 0
 }
 
 fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
@@ -154,6 +175,12 @@ fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
     let mut rects = Vec::new();
     for w in windows {
         if w.is_minimized().unwrap_or(true) {
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(id) = w.id()
+            && is_window_cloaked(id)
+        {
             continue;
         }
         let width = w.width().unwrap_or(0);
@@ -176,32 +203,47 @@ fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
 
 /// Decodes the first QR code found inside an RGBA image (V03-09).
 pub fn decode_qr(img: &RgbaImage) -> Option<String> {
+    find_qr_codes(img, true)
+        .into_iter()
+        .next()
+        .map(|s| s.trim().to_string())
+}
+
+/// Return the original contents of every readable QR code, including whitespace.
+pub fn decode_qr_codes(img: &RgbaImage) -> Vec<String> {
+    find_qr_codes(img, false)
+}
+
+fn find_qr_codes(img: &RgbaImage, first_only: bool) -> Vec<String> {
+    let mut codes = Vec::new();
     if img.width() < 16 || img.height() < 16 {
-        return None;
+        return codes;
     }
     let w = img.width() as usize;
     let h = img.height() as usize;
-    let mut gray = Vec::with_capacity(w * h);
-    for px in img.as_raw().as_chunks::<4>().0 {
-        let luma = ((px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000) as u8;
-        gray.push(luma);
-    }
-    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| gray[y * w + x]);
-    let grids = prepared.detect_grids();
-    for grid in grids {
-        if let Ok((_meta, content)) = grid.decode() {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+    let pixels = img.as_raw().as_chunks::<4>().0;
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
+        let [r, g, b, a] = pixels[y * w + x].map(u32::from);
+        let gray = (r * 299 + g * 587 + b * 114) / 1000;
+        // QR exports often have transparent backgrounds. Composite over white.
+        (255 - (255 - gray) * a / 255) as u8
+    });
+    for grid in prepared.detect_grids() {
+        if let Ok((_, content)) = grid.decode()
+            && !content.trim().is_empty()
+        {
+            codes.push(content);
+            if first_only {
+                break;
             }
         }
     }
-    None
+    codes
 }
 
-/// Renders plain text into a crisp pinned note card image (V03-06).
-pub fn render_text_card_rgba(text: &str, dark: bool) -> RgbaImage {
-    let font = annotate::system_font();
+/// A text pin must have a usable font. Never open a blank card on font failure.
+pub fn render_text_card_rgba(text: &str, dark: bool) -> Result<RgbaImage> {
+    let font = annotate::system_font()?;
     let font_size = 18.0_f32;
     let line_height = 28.0_f32;
     let pad_x = 24.0_f32;
@@ -210,7 +252,7 @@ pub fn render_text_card_rgba(text: &str, dark: bool) -> RgbaImage {
     let max_lines = 28usize;
 
     let mut lines: Vec<String> = Vec::new();
-    for raw_line in text.replace("\r\n", "\n").lines() {
+    for raw_line in text.lines() {
         if raw_line.is_empty() {
             lines.push(String::new());
             if lines.len() >= max_lines {
@@ -282,22 +324,20 @@ pub fn render_text_card_rgba(text: &str, dark: bool) -> RgbaImage {
         }
     };
     let mut img = RgbaImage::from_pixel(width, height, bg);
-    if let Some(f) = font {
-        for (idx, line) in lines.iter().enumerate() {
-            if !line.is_empty() {
-                annotate::draw_text(
-                    &mut img,
-                    f,
-                    line,
-                    pad_x,
-                    pad_y + (idx as f32) * line_height,
-                    font_size,
-                    fg,
-                );
-            }
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            annotate::draw_text(
+                &mut img,
+                font,
+                line,
+                pad_x,
+                pad_y + (idx as f32) * line_height,
+                font_size,
+                fg,
+            );
         }
     }
-    img
+    Ok(img)
 }
 
 /// Converts an `RgbaImage` (R, G, B, A) into a BGRA-ordered `RgbaImage` required by GPUI `RenderImage`.
@@ -309,15 +349,43 @@ pub fn rgba_to_bgra(src: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(src.width(), src.height(), raw).expect("buffer size matches")
 }
 
-/// Crops `src` to `rect` (clamped safely to image bounds).
-pub fn crop_rgba(src: &RgbaImage, rect: Rect2D) -> Result<RgbaImage> {
+/// Crops `src` to `rect` (adjusting width/height for negative offsets and clamping safely to
+/// image bounds) and returns `(cropped_image, actual_origin_x, actual_origin_y)`.
+pub fn crop_rgba_with_origin(src: &RgbaImage, rect: Rect2D) -> Result<(RgbaImage, u32, u32)> {
+    if src.width() == 0 || src.height() == 0 {
+        anyhow::bail!("selection area is empty");
+    }
     let n = rect.normalized();
-    let x = (n.x.floor().max(0.0) as u32).min(src.width().saturating_sub(1));
-    let y = (n.y.floor().max(0.0) as u32).min(src.height().saturating_sub(1));
+    if !n.x.is_finite() || !n.y.is_finite() || !n.w.is_finite() || !n.h.is_finite() {
+        anyhow::bail!("selection area is invalid");
+    }
+    let (x_f, w_f) = if n.x < 0.0 {
+        (0.0, n.w + n.x)
+    } else {
+        (n.x, n.w)
+    };
+    let (y_f, h_f) = if n.y < 0.0 {
+        (0.0, n.h + n.y)
+    } else {
+        (n.y, n.h)
+    };
+    if w_f <= 0.0 || h_f <= 0.0 || x_f >= src.width() as f32 || y_f >= src.height() as f32 {
+        anyhow::bail!("selection area is empty");
+    }
+    let x = x_f.floor() as u32;
+    let y = y_f.floor() as u32;
     let max_w = src.width().saturating_sub(x);
     let max_h = src.height().saturating_sub(y);
-    let w = (n.w.ceil().max(1.0) as u32).min(max_w);
-    let h = (n.h.ceil().max(1.0) as u32).min(max_h);
+    let w = if w_f >= max_w as f32 {
+        max_w
+    } else {
+        (w_f.ceil() as u32).min(max_w)
+    };
+    let h = if h_f >= max_h as f32 {
+        max_h
+    } else {
+        (h_f.ceil() as u32).min(max_h)
+    };
     if w == 0 || h == 0 {
         anyhow::bail!("selection area is empty");
     }
@@ -329,7 +397,7 @@ pub fn crop_rgba(src: &RgbaImage, rect: Rect2D) -> Result<RgbaImage> {
         out.as_mut()[dst_start..dst_start + bytes]
             .copy_from_slice(&src.as_raw()[src_start..src_start + bytes]);
     }
-    Ok(out)
+    Ok((out, x, y))
 }
 
 /// Saves an `RgbaImage` to disk, inferring format from extension (PNG, JPG, WebP; default PNG).
@@ -341,7 +409,8 @@ pub fn save_rgba(img: &RgbaImage, path: &Path) -> Result<()> {
         .unwrap_or_else(|| "png".into());
     match ext.as_str() {
         "jpg" | "jpeg" => {
-            let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            use image::buffer::ConvertBuffer as _;
+            let rgb: image::RgbImage = img.convert();
             rgb.save_with_format(path, ImageFormat::Jpeg)
                 .with_context(|| format!("failed to save JPEG to {}", path.display()))?;
         }
@@ -373,7 +442,7 @@ mod tests {
     fn crop_clamps_out_of_bounds_rect() {
         let mut img = RgbaImage::new(10, 10);
         img.put_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
-        let cropped = crop_rgba(
+        let (cropped, ox, oy) = crop_rgba_with_origin(
             &img,
             Rect2D {
                 x: 8.0,
@@ -383,7 +452,67 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!((ox, oy), (8, 8));
         assert_eq!((cropped.width(), cropped.height()), (2, 2));
         assert_eq!(cropped.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn crop_negative_origin_subtracts_offset_and_reports_origin() {
+        let src = RgbaImage::from_fn(20, 20, |x, y| {
+            image::Rgba([(x * 10) as u8, (y * 10) as u8, 42, 255])
+        });
+        let rect = Rect2D {
+            x: -4.0,
+            y: -3.0,
+            w: 10.0,
+            h: 8.0,
+        };
+        let (cropped, ox, oy) = crop_rgba_with_origin(&src, rect).unwrap();
+        assert_eq!((ox, oy), (0, 0));
+        assert_eq!(cropped.dimensions(), (6, 5));
+        assert_eq!(cropped.get_pixel(0, 0).0, [0, 0, 42, 255]);
+        assert_eq!(cropped.get_pixel(5, 4).0, [50, 40, 42, 255]);
+    }
+
+    #[test]
+    fn crop_completely_out_of_bounds_or_empty_errors() {
+        let src = RgbaImage::new(10, 10);
+        assert!(
+            crop_rgba_with_origin(
+                &src,
+                Rect2D {
+                    x: -10.0,
+                    y: 0.0,
+                    w: 5.0,
+                    h: 5.0,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crop_rgba_with_origin(
+                &src,
+                Rect2D {
+                    x: 10.0,
+                    y: 0.0,
+                    w: 5.0,
+                    h: 5.0,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crop_rgba_with_origin(
+                &src,
+                Rect2D {
+                    x: 2.0,
+                    y: 2.0,
+                    w: 0.0,
+                    h: 5.0,
+                }
+            )
+            .is_err()
+        );
     }
 }

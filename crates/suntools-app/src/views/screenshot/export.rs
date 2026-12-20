@@ -1,31 +1,112 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum Destination {
+    Clipboard,
+    Pin,
+    Qr(u64),
+}
+
+// Snapshot only the lightweight edit state on the UI thread. The frozen frame
+// and completed annotations are shared with the overlay.
+struct Crop {
+    pixels: Arc<image::RgbaImage>,
+    area: Rect2D,
+    scales: (f32, f32),
+    annotations: Arc<Vec<Annotation>>,
+}
+
+impl Crop {
+    fn render(self) -> anyhow::Result<image::RgbaImage> {
+        render_annotated_crop(
+            &self.pixels,
+            self.area,
+            self.scales.0,
+            self.scales.1,
+            &self.annotations,
+        )
+    }
+}
+
 impl ScreenshotOverlayView {
-    fn render_final_crop(&self) -> Option<(image::RgbaImage, Rect2D)> {
-        let sel = self.selection.unwrap_or(Rect2D {
-            x: 0.0,
-            y: 0.0,
-            w: self.view_size.0,
-            h: self.view_size.1,
-        });
-        let (sx, sy) = self.scales();
-        let img =
-            render_annotated_crop(&self.monitor.rgba, sel, sx, sy, self.stack.items()).ok()?;
-        Some((img, sel.normalized()))
+    fn snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Crop {
+        self.sync_view_size(window);
+        self.commit_pending_text(window, cx);
+        Crop {
+            pixels: self.monitor.rgba.clone(),
+            area: self
+                .selection
+                .unwrap_or(Rect2D {
+                    x: 0.,
+                    y: 0.,
+                    w: self.view_size.0,
+                    h: self.view_size.1,
+                })
+                .normalized(),
+            scales: self.scales(),
+            annotations: self.stack.snapshot(),
+        }
     }
 
     pub(super) fn finish_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_image(Destination::Clipboard, window, cx);
+    }
+
+    pub(super) fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_image(Destination::Pin, window, cx);
+    }
+
+    pub(super) fn finish_region(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(epoch) = self.qr_epoch {
+            self.finish_image(Destination::Qr(epoch), window, cx);
+        }
+    }
+
+    fn finish_image(&mut self, dest: Destination, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
-        self.sync_view_size(window);
-        self.commit_pending_text(window, cx);
-        let Some((img, _)) = self.render_final_crop() else {
-            self.toast = Some("请先框选截图区域".into());
-            cx.notify();
-            return;
+        self.closing = true;
+        self.scan_task = None;
+        let crop = self.snapshot(window, cx);
+        let registry = cx.global::<crate::state::AppState>().windows.clone();
+        let epoch = match dest {
+            Destination::Qr(epoch) => epoch,
+            _ => registry.lock().unwrap().screenshot_epoch,
         };
-        self.complete_export(copy_image_to_clipboard(&img), "复制", window, cx);
+        let area = crop.area;
+        let scales = crop.scales;
+        let action = match dest {
+            Destination::Clipboard => "复制",
+            Destination::Pin => "贴图",
+            Destination::Qr(_) => "截取二维码",
+        };
+        self.toast = Some(format!("正在{action}…"));
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crop.render() })
+                .await;
+            if registry.lock().unwrap().screenshot_epoch != epoch {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| match (dest, result) {
+                (Destination::Qr(_), result) => {
+                    registry
+                        .lock()
+                        .unwrap()
+                        .finish_qr_capture(result.map_err(|_| "无法截取选区，请重试"));
+                    window_manager::close_screenshots_from(window, cx);
+                }
+                (Destination::Pin, Ok(img)) => this.pin_crop(img, area, scales, window, cx),
+                (Destination::Clipboard, Ok(img)) => {
+                    this.complete_export(copy_image_to_clipboard(&img), action, window, cx)
+                }
+                (_, Err(err)) => this.complete_export(Err(err), action, window, cx),
+            });
+        })
+        .detach();
     }
 
     pub(super) fn complete_export(
@@ -59,57 +140,47 @@ impl ScreenshotOverlayView {
         }
     }
 
-    pub(super) fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closing {
-            return;
-        }
-        self.closing = true;
-        self.sync_view_size(window);
-        self.commit_pending_text(window, cx);
-        let rendered = self.render_final_crop();
-        let (sx, sy) = self.scales();
-        let mon_x = self.monitor.x;
-        let mon_y = self.monitor.y;
-        let origin_base = self.display_origin;
+    fn pin_crop(
+        &mut self,
+        img: image::RgbaImage,
+        sel: Rect2D,
+        scales: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let display_id = self.display_id;
+        let exact_origin = Some((self.display_origin.0 + sel.x, self.display_origin.1 + sel.y));
+        #[cfg(target_os = "windows")]
+        let physical_rect = Some((
+            self.monitor.x + (sel.x * scales.0).floor().max(0.0) as i32,
+            self.monitor.y + (sel.y * scales.1).floor().max(0.0) as i32,
+            img.width() as i32,
+            img.height() as i32,
+        ));
+        #[cfg(not(target_os = "windows"))]
+        let physical_rect = {
+            let _ = scales;
+            None
+        };
         window_manager::close_screenshots_from(window, cx);
-        if let Some((img, sel)) = rendered {
-            let exact_origin = Some((origin_base.0 + sel.x, origin_base.1 + sel.y));
-            #[cfg(target_os = "windows")]
-            let physical_rect = Some((
-                mon_x + (sel.x * sx).round() as i32,
-                mon_y + (sel.y * sy).round() as i32,
-                img.width() as i32,
-                img.height() as i32,
-            ));
-            #[cfg(not(target_os = "windows"))]
-            let physical_rect = {
-                let _ = (sx, sy, mon_x, mon_y);
-                None
-            };
-            cx.defer(move |cx| {
-                window_manager::open_pin_window_at(
-                    img,
-                    sel.w,
-                    sel.h,
-                    exact_origin,
-                    physical_rect,
-                    display_id,
-                    cx,
-                );
-            });
-        }
+        cx.defer(move |cx| {
+            window_manager::open_pin_window_at(
+                img,
+                sel.w,
+                sel.h,
+                exact_origin,
+                physical_rect,
+                display_id,
+                cx,
+            );
+        });
     }
 
     pub(super) fn run_scan(&mut self, qr: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.scan_task.is_some() || self.closing {
             return;
         }
-        self.sync_view_size(window);
-        self.commit_pending_text(window, cx);
-        let Some((img, _)) = self.render_final_crop() else {
-            return;
-        };
+        let crop = self.snapshot(window, cx);
         let label = if qr { "二维码" } else { "文字" };
         self.toast = Some(format!("正在离线识别{label}…"));
         self.scan_popup = None;
@@ -118,6 +189,7 @@ impl ScreenshotOverlayView {
             cx,
             false,
             move || {
+                let img = crop.render()?;
                 if qr {
                     Ok(suntools_capture::decode_qr(&img).unwrap_or_default())
                 } else {
@@ -138,12 +210,11 @@ impl ScreenshotOverlayView {
                                 (_, false) => "已识别，复制失败，请重试",
                             };
                             let text = content.trim();
-                            let is_url = (text.starts_with("http://")
-                                || text.starts_with("https://"))
-                                && !text.contains(char::is_whitespace);
+                            let is_url = suntools_plugin::matcher::parse_http_url(text).is_some();
                             this.scan_popup = Some(ScanPopup {
                                 title,
                                 content,
+                                field: None,
                                 is_url,
                             });
                             this.toast = None;
@@ -163,14 +234,13 @@ impl ScreenshotOverlayView {
             return;
         }
         self.closing = true;
-        self.sync_view_size(window);
-        self.commit_pending_text(window, cx);
-        let Some((img, _)) = self.render_final_crop() else {
+        let crop = self.snapshot(window, cx);
+        if crop.area.w <= 0.0 || crop.area.h <= 0.0 {
             self.closing = false;
             self.toast = Some("请先框选截图区域".into());
             cx.notify();
             return;
-        };
+        }
         self.scan_task = None;
         window_manager::show_screenshot_overlays(window, false, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -187,7 +257,7 @@ impl ScreenshotOverlayView {
                     .add_filter("JPEG Image", &["jpg", "jpeg"])
                     .add_filter("WebP Image", &["webp"])
                     .save_file()
-                    .map(|path| save_rgba(&img, &path))
+                    .map(|path| crop.render().and_then(|img| save_rgba(&img, &path)))
             })
             .recv()
             .await

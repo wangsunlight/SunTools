@@ -2,19 +2,22 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use qrcode::{Color, QrCode};
 use serde_json::json;
-use std::sync::atomic::AtomicBool;
-use suntools_plugin::{
-    CmdMatcher, FeatureDef, ItemKind, Permission, PluginManifest, SearchItem, ToolProvider,
-};
+use suntools_plugin::SearchQuery;
+use suntools_plugin::{ItemKind, PluginManifest, SearchItem, ToolProvider};
 
-/// Generates a crisp black-on-white RGBA QR code image (V04-06).
+/// Renders a QR code with a four-module white margin for scanning.
+pub fn qr_image(text: &str) -> Result<RgbaImage> {
+    generate_qr_rgba(text, 8, 4)
+}
+
 pub fn generate_qr_rgba(text: &str, module_px: u32, quiet_zone: u32) -> Result<RgbaImage> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if text.trim().is_empty() {
         anyhow::bail!("二维码内容不能为空");
     }
-    let code = QrCode::new(trimmed.as_bytes())
-        .map_err(|e| anyhow::anyhow!("内容过长或无法编码为二维码: {e:?}"))?;
+    // Bound the work for large pastes before the encoder examines the payload.
+    anyhow::ensure!(text.len() <= 8192, "内容过长，请缩短文本后重试");
+    let code =
+        QrCode::new(text.as_bytes()).map_err(|_| anyhow::anyhow!("内容过长，请缩短文本后重试"))?;
     let modules = code.width() as u32;
     let scale = module_px.clamp(2, 16);
     let qz = quiet_zone.min(8);
@@ -51,25 +54,8 @@ impl QrToolProvider {
         Self {
             manifest: PluginManifest {
                 id: "builtin.qr".into(),
-                name: "二维码生成".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                description: "输入 qr <文本/链接> 即时生成二维码预览与图片复制".into(),
                 icon: "qr-code".into(),
-                permissions: vec![Permission::ClipboardWrite, Permission::FsWrite],
-                features: vec![FeatureDef {
-                    code: "qr.generate".into(),
-                    title: "生成二维码".into(),
-                    explain: "输入 qr <内容> 右侧预览，回车复制二维码图片".into(),
-                    cmds: vec![
-                        CmdMatcher::Keyword { value: "qr".into() },
-                        CmdMatcher::Keyword {
-                            value: "qrcode".into(),
-                        },
-                        CmdMatcher::Keyword {
-                            value: "二维码".into(),
-                        },
-                    ],
-                }],
+                features: suntools_plugin::builtin::features("builtin.qr"),
             },
         }
     }
@@ -80,34 +66,13 @@ impl ToolProvider for QrToolProvider {
         &self.manifest
     }
 
-    fn query(&self, input: &str, _cancel: &AtomicBool) -> Vec<SearchItem> {
-        let trimmed = input.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let rest = if let Some(r) = trimmed
-            .strip_prefix("qr ")
-            .or_else(|| trimmed.strip_prefix("QR "))
-            .or_else(|| trimmed.strip_prefix("qrcode "))
-            .or_else(|| trimmed.strip_prefix("二维码 "))
+    fn query(&self, query: &SearchQuery<'_>) -> Vec<SearchItem> {
+        let trimmed = query.text;
+        let rest = if let Some(r) =
+            crate::command_argument(trimmed, &["qrcode", "qr", "ewm", "二维码"])
         {
-            r.trim()
-        } else if lower == "qr" || lower == "qrcode" || trimmed == "二维码" || lower == "ewm" {
-            return vec![SearchItem {
-                id: "qr:hint".into(),
-                plugin_id: "builtin.qr".into(),
-                feature_code: "qr.generate".into(),
-                kind: ItemKind::Inline,
-                title: "输入 qr <链接或文本> 生成二维码".into(),
-                subtitle: Some("例如：qr https://github.com · 或输入网址后直接预览".into()),
-                icon: Some("qr-code".into()),
-                icon_path: None,
-                score: 960.0,
-                inline_result: None,
-                payload: json!({}),
-            }];
-        } else if (lower.starts_with("http://") || lower.starts_with("https://"))
-            && trimmed.len() <= 1024
-            && !trimmed.contains(char::is_whitespace)
-        {
+            r
+        } else if trimmed.len() <= 1024 && query.is_url() {
             // Also offer QR preview as secondary item for URLs.
             return vec![SearchItem {
                 id: format!("qr:url:{trimmed}"),
@@ -119,7 +84,6 @@ impl ToolProvider for QrToolProvider {
                 icon: Some("qr-code".into()),
                 icon_path: None,
                 score: 1950.0,
-                inline_result: None,
                 payload: json!({ "qr_text": trimmed }),
             }];
         } else {
@@ -139,7 +103,6 @@ impl ToolProvider for QrToolProvider {
             icon: Some("qr-code".into()),
             icon_path: None,
             score: 2520.0,
-            inline_result: None,
             payload: json!({ "qr_text": rest }),
         }]
     }
@@ -150,9 +113,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_qr_requires_a_valid_url() {
+        let p = QrToolProvider::new();
+        assert_eq!(p.query(&SearchQuery::new("http://wiki/docs")).len(), 1);
+        assert!(p.query(&SearchQuery::new("http://[:::]")).is_empty());
+        assert_eq!(p.query(&SearchQuery::new("qr http://[:::]")).len(), 1);
+    }
+
+    #[test]
     fn generates_non_empty_qr_image() {
         let img = generate_qr_rgba("https://suntools.dev", 6, 2).unwrap();
         assert_eq!(img.width(), img.height());
         assert!(img.width() > 100);
+    }
+
+    #[test]
+    fn qr_image_preserves_spacing_and_rejects_empty_or_oversized_inputs() {
+        let short = qr_image("text").unwrap();
+        assert_ne!(qr_image(" text ").unwrap(), short);
+        assert!(qr_image(" \n ").is_err());
+        assert!(qr_image(&"x".repeat(8193)).is_err());
+        assert!(qr_image(&"汉".repeat(1500)).is_err());
+    }
+
+    #[test]
+    fn prefix_matching_is_case_insensitive() {
+        let p = QrToolProvider::new();
+        // Bare "qr" opens the catalog entry; only "qr <text>" generates an image.
+        assert!(p.match_manifest_in_search());
+        for q in [
+            "qr hello",
+            "Qr hello",
+            "QR hello",
+            "Qrcode hello",
+            "QRCODE hello",
+            "ewm hello",
+            "EWM hello",
+            "二维码 hello",
+        ] {
+            let rows = p.query(&SearchQuery::new(q));
+            assert_eq!(rows.len(), 1, "{q}");
+            assert_eq!(rows[0].payload["qr_text"], "hello", "{q}");
+        }
+        assert!(p.query(&SearchQuery::new("qrhello")).is_empty());
+        assert!(p.query(&SearchQuery::new("qr")).is_empty());
+        assert!(p.query(&SearchQuery::new("query something")).is_empty());
     }
 }

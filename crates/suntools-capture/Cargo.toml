@@ -15,3 +15,6 @@ tiny-skia.workspace = true
 xcap.workspace = true
 rqrr.workspace = true
 serde.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

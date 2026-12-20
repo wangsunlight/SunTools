@@ -1,4 +1,24 @@
 use super::*;
+use crate::icons::icon_accent;
+use suntools_plugin::builtin::{TOOLS, ToolRoute};
+
+#[derive(Clone, Copy)]
+enum ToolSlot {
+    Json,
+    Crypto,
+    Timestamp,
+    Ip,
+    Qr,
+    Password,
+}
+
+fn record_route_use(route: ToolRoute, cx: &App) {
+    if let Some(spec) = TOOLS.iter().find(|t| t.route == route) {
+        cx.global::<AppState>()
+            .engine
+            .record_use(&spec.feature_id());
+    }
+}
 
 impl LauncherView {
     pub(super) fn resolve_cached_tool(
@@ -28,50 +48,16 @@ impl LauncherView {
                 initial_tab,
                 initial,
                 initial_enc,
-            } => {
-                if let Some(existing) = &self.tool_cache.crypto {
-                    existing.update(cx, |c, cx| {
-                        c.activate_tab(initial_tab, initial, initial_enc, window, cx);
-                    });
-                    existing.clone().into()
-                } else {
-                    let entity = cx.new(|cx| {
-                        views::crypto::CryptoView::new(
-                            initial_tab,
-                            initial,
-                            initial_enc,
-                            true,
-                            window,
-                            cx,
-                        )
-                    });
-                    self.tool_cache.crypto = Some(entity.clone());
-                    entity.into()
-                }
-            }
-            ActiveTool::Files { initial_query } => {
-                if let Some(existing) = &self.tool_cache.files {
-                    existing.update(cx, |f, cx| {
-                        if let Some(q) = initial_query {
-                            f.set_query(q, window, cx);
-                        } else {
-                            f.focus_input(window, cx);
-                        }
-                    });
-                    existing.clone().into()
-                } else {
-                    let entity = cx.new(|cx| {
-                        views::files::FileSearchView::new(initial_query, true, window, cx)
-                    });
-                    self.tool_cache.files = Some(entity.clone());
-                    entity.into()
-                }
-            }
+            } => self
+                .tool_cache
+                .crypto
+                .activate(initial_tab, initial, initial_enc, true, window, cx)
+                .into(),
             ActiveTool::Timestamp { initial } => {
                 if let Some(existing) = &self.tool_cache.timestamp {
                     existing.update(cx, |t, cx| {
                         if let Some(val) = initial {
-                            t.set_value(val, window, cx);
+                            t.set_value(&val, window, cx);
                         }
                         t.focus_input(window, cx);
                     });
@@ -83,42 +69,89 @@ impl LauncherView {
                     entity.into()
                 }
             }
-            ActiveTool::Regex { pattern, text } => {
-                if let Some(existing) = &self.tool_cache.regex {
-                    existing.update(cx, |r, cx| r.load(pattern, text, window, cx));
+            ActiveTool::Ip { initial } => {
+                if initial.is_none()
+                    && let Some(page) = &self.tool_cache.ip
+                {
+                    page.update(cx, |v, cx| v.focus_input(window, cx));
+                    return page.clone().into();
+                }
+                let page = cx.new(|cx| views::ip::IpView::new(initial, true, window, cx));
+                self.tool_cache.ip = Some(page.clone());
+                page.into()
+            }
+            ActiveTool::Qr { initial, scan } => {
+                if let Some(existing) = &self.tool_cache.qr {
+                    existing.update(cx, |v, cx| {
+                        if let Some(text) = initial {
+                            v.set_text(text, window, cx);
+                        }
+                        v.select_scan(scan, window, cx);
+                    });
                     existing.clone().into()
                 } else {
                     let entity =
-                        cx.new(|cx| views::regex::RegexView::new(pattern, text, true, window, cx));
-                    self.tool_cache.regex = Some(entity.clone());
+                        cx.new(|cx| views::qr::QrView::open(initial, scan, true, window, cx));
+                    self.tool_cache.qr = Some(entity.clone());
                     entity.into()
                 }
             }
-            ActiveTool::Diff {
-                left,
-                right,
-                json_mode,
-            } => {
-                if let Some(existing) = &self.tool_cache.diff {
-                    existing.update(cx, |d, cx| {
-                        if left.is_some() || right.is_some() {
-                            d.load(left, right, json_mode, window, cx);
-                        }
-                        d.focus_input(window, cx);
-                    });
+            // Generated passwords live only in the currently open view.
+            ActiveTool::Password => views::build_tool_view(tool, true, window, cx),
+            ActiveTool::Settings => {
+                if let Some(existing) = &self.active_settings_view {
+                    let fh = existing.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
                     existing.clone().into()
                 } else {
-                    let entity = cx.new(|cx| {
-                        views::diff::DiffView::new(left, right, json_mode, true, window, cx)
-                    });
-                    self.tool_cache.diff = Some(entity.clone());
+                    let entity = cx.new(|cx| views::settings::SettingsView::new(true, window, cx));
+                    self.active_settings_view = Some(entity.clone());
                     entity.into()
+                }
+            }
+        }
+    }
+
+    pub(super) fn focus_active_tool(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tool, active)) = &self.active_tool else {
+            return;
+        };
+        match tool {
+            ActiveTool::Json { .. } => {
+                if let Some(e) = &self.tool_cache.json {
+                    e.update(cx, |j, cx| j.focus_editor(window, cx));
+                }
+            }
+            ActiveTool::Crypto { initial_tab, .. } => {
+                if let Some(e) = self.tool_cache.crypto.get(*initial_tab) {
+                    e.update(cx, |c, cx| c.focus_input(window, cx));
+                }
+            }
+            ActiveTool::Timestamp { .. } => {
+                if let Some(e) = &self.tool_cache.timestamp {
+                    e.update(cx, |t, cx| t.focus_input(window, cx));
+                }
+            }
+            ActiveTool::Qr { .. } => {
+                if let Some(e) = &self.tool_cache.qr {
+                    e.update(cx, |v, cx| v.focus_input(window, cx));
+                }
+            }
+            ActiveTool::Ip { .. } => {
+                if let Some(e) = &self.tool_cache.ip {
+                    e.update(cx, |v, cx| v.focus_input(window, cx));
+                }
+            }
+            ActiveTool::Password => {
+                if let Ok(page) = active.clone().downcast::<views::password::PasswordView>() {
+                    window.focus(&page.read(cx).focus_handle(cx), cx);
                 }
             }
             ActiveTool::Settings => {
-                let entity = cx.new(|cx| views::settings::SettingsView::new(true, window, cx));
-                self.active_settings_view = Some(entity.clone());
-                entity.into()
+                if let Some(e) = &self.active_settings_view {
+                    let fh = e.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
             }
         }
     }
@@ -129,38 +162,116 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_settings_view = None;
+        if !matches!(tool, ActiveTool::Settings) {
+            self.active_settings_view = None;
+        }
         self.action_menu = None;
-        self.pending_confirm_id = None;
+        self.pending_confirm = None;
+        self.clear_clipboard_suggestion();
         let view = self.resolve_cached_tool(&tool, window, cx);
         self.active_tool = Some((tool, view));
         self.sync_window_size(window, true, cx);
         cx.notify();
     }
 
-    pub(super) fn open_index_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tool(ActiveTool::Settings, window, cx);
-        if let Some(settings) = &self.active_settings_view {
-            settings.update(cx, |settings, cx| {
-                settings.select_page(views::settings::SettingsPage::Search, cx);
-            });
-        }
-    }
-
     pub(super) fn close_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tool = None;
         self.active_settings_view = None;
         if self.query.trim().is_empty() {
-            self.refresh_clipboard(cx);
-            self.selected = self
-                .selected
-                .min(self.home_tiles(cx).len().saturating_sub(1));
+            self.refresh_clipboard(window, cx);
+            self.clamp_home_focus(cx);
         } else {
             self.scroll_handle.scroll_to_item(self.selected);
         }
         self.sync_window_size(window, true, cx);
         self.focus_search(window, cx);
         cx.notify();
+    }
+
+    fn clear_tool_slot_if_id(&mut self, slot: ToolSlot, id: EntityId) {
+        match slot {
+            ToolSlot::Json => {
+                if self
+                    .tool_cache
+                    .json
+                    .as_ref()
+                    .is_some_and(|e| e.entity_id() == id)
+                {
+                    self.tool_cache.json = None;
+                }
+            }
+            ToolSlot::Crypto => self.tool_cache.crypto.release(id),
+            ToolSlot::Password => {}
+            ToolSlot::Ip => {
+                if self
+                    .tool_cache
+                    .ip
+                    .as_ref()
+                    .is_some_and(|e| e.entity_id() == id)
+                {
+                    self.tool_cache.ip = None;
+                }
+            }
+            ToolSlot::Timestamp => {
+                if self
+                    .tool_cache
+                    .timestamp
+                    .as_ref()
+                    .is_some_and(|e| e.entity_id() == id)
+                {
+                    self.tool_cache.timestamp = None;
+                }
+            }
+            ToolSlot::Qr => {
+                if self
+                    .tool_cache
+                    .qr
+                    .as_ref()
+                    .is_some_and(|e| e.entity_id() == id)
+                {
+                    self.tool_cache.qr = None;
+                }
+            }
+        }
+    }
+
+    fn spawn_detach(
+        &mut self,
+        title: &'static str,
+        source: (ToolSlot, EntityId),
+        hide_if_not_active: bool,
+        build: views::ToolBuilder,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (slot, id) = source;
+        self.detaching = true;
+        let task = window_manager::open_detached_with(title, build, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |t, window, cx| {
+                t.detaching = false;
+                if let Err(err) = result {
+                    tracing::warn!("could not detach tool: {err:#}");
+                    t.show_toast(ToastKind::Error, "无法打开独立窗口，内容已保留", cx);
+                    return;
+                }
+                // Always release the specific source cache slot so state (e.g. Crypto keys)
+                // never lingers in both the detached window and tool_cache, even if the user
+                // switched tools or pressed Esc while the window was opening.
+                t.clear_tool_slot_if_id(slot, id);
+                let still_showing_source = t
+                    .active_tool
+                    .as_ref()
+                    .is_some_and(|(_, active)| active.entity_id() == id);
+                if still_showing_source || (hide_if_not_active && t.active_tool.is_none()) {
+                    t.hide_self(false, window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn detach_active_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -172,73 +283,104 @@ impl LauncherView {
         };
         let title = tool.title();
         let id = active.entity_id();
-        let build = match tool {
-            ActiveTool::Json { .. } => self.tool_cache.json.as_ref().map(|e| e.read(cx).detach(cx)),
-            ActiveTool::Crypto { .. } => self
+        let extracted = match tool {
+            ActiveTool::Json { .. } => self
+                .tool_cache
+                .json
+                .as_ref()
+                .map(|e| (ToolSlot::Json, e.read(cx).detach(cx))),
+            ActiveTool::Crypto { initial_tab, .. } => self
                 .tool_cache
                 .crypto
-                .as_ref()
-                .map(|e| e.read(cx).detach(cx)),
-            ActiveTool::Files { .. } => self
-                .tool_cache
-                .files
-                .as_ref()
-                .map(|e| e.read(cx).detach(cx)),
+                .get(*initial_tab)
+                .map(|e| (ToolSlot::Crypto, e.read(cx).detach(cx))),
             ActiveTool::Timestamp { .. } => self
                 .tool_cache
                 .timestamp
                 .as_ref()
-                .map(|e| e.read(cx).detach(cx)),
-            ActiveTool::Regex { .. } => self
+                .map(|e| (ToolSlot::Timestamp, e.read(cx).detach(cx))),
+            ActiveTool::Qr { .. } => self
                 .tool_cache
-                .regex
+                .qr
                 .as_ref()
-                .map(|e| e.read(cx).detach(cx)),
-            ActiveTool::Diff { .. } => self.tool_cache.diff.as_ref().map(|e| e.read(cx).detach(cx)),
+                .map(|e| (ToolSlot::Qr, e.read(cx).detach(cx))),
+            ActiveTool::Ip { .. } => self
+                .tool_cache
+                .ip
+                .as_ref()
+                .map(|e| (ToolSlot::Ip, e.read(cx).detach(cx))),
+            ActiveTool::Password => active
+                .clone()
+                .downcast::<views::password::PasswordView>()
+                .ok()
+                .map(|page| (ToolSlot::Password, page.read(cx).detach(cx))),
             ActiveTool::Settings => None,
         };
-        if let Some(build) = build {
-            self.detaching = true;
-            let task = window_manager::open_detached_with(title, build, cx);
-            cx.spawn_in(window, async move |this, cx| {
-                let result = task.await;
-                let _ = this.update_in(cx, |t, window, cx| {
-                    t.detaching = false;
-                    if let Err(err) = result {
-                        tracing::warn!("could not detach tool: {err:#}");
-                        t.show_toast(ToastKind::Error, "无法打开独立窗口，内容已保留", cx);
-                        return;
-                    }
-                    // Release only the original tool and only once the new window exists.
-                    let Some((tool, active)) = &t.active_tool else {
-                        return;
-                    };
-                    if active.entity_id() != id {
-                        return;
-                    }
-                    match tool {
-                        ActiveTool::Json { .. } => t.tool_cache.json = None,
-                        ActiveTool::Crypto { .. } => t.tool_cache.crypto = None,
-                        ActiveTool::Files { .. } => t.tool_cache.files = None,
-                        ActiveTool::Timestamp { .. } => t.tool_cache.timestamp = None,
-                        ActiveTool::Regex { .. } => t.tool_cache.regex = None,
-                        ActiveTool::Diff { .. } => t.tool_cache.diff = None,
-                        ActiveTool::Settings => return,
-                    }
-                    t.hide_self(false, false, window, cx);
-                });
-            })
-            .detach();
+        if let Some((slot, build)) = extracted {
+            self.spawn_detach(title, (slot, id), false, build, window, cx);
+        }
+    }
+
+    /// Action-menu "在独立窗口中打开": reuses & releases any matching cached tool view so
+    /// unsaved work carries over instead of opening a blank duplicate alongside the cache.
+    pub(super) fn open_or_detach_tool(
+        &mut self,
+        tool: ActiveTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.detaching {
+            return;
+        }
+        let title = tool.title();
+        let cached = match &tool {
+            ActiveTool::Json { initial: None } => self
+                .tool_cache
+                .json
+                .as_ref()
+                .map(|e| (ToolSlot::Json, e.entity_id(), e.read(cx).detach(cx))),
+            ActiveTool::Crypto {
+                initial_tab,
+                initial: None,
+                initial_enc: None,
+            } => self
+                .tool_cache
+                .crypto
+                .get(*initial_tab)
+                .map(|e| (ToolSlot::Crypto, e.entity_id(), e.read(cx).detach(cx))),
+            ActiveTool::Timestamp { initial: None } => self
+                .tool_cache
+                .timestamp
+                .as_ref()
+                .map(|e| (ToolSlot::Timestamp, e.entity_id(), e.read(cx).detach(cx))),
+            ActiveTool::Ip { initial: None } => self
+                .tool_cache
+                .ip
+                .as_ref()
+                .map(|e| (ToolSlot::Ip, e.entity_id(), e.read(cx).detach(cx))),
+            ActiveTool::Qr {
+                initial: None,
+                scan: false,
+            } => self
+                .tool_cache
+                .qr
+                .as_ref()
+                .map(|e| (ToolSlot::Qr, e.entity_id(), e.read(cx).detach(cx))),
+            _ => None,
+        };
+        if let Some((slot, id, build)) = cached {
+            self.spawn_detach(title, (slot, id), true, build, window, cx);
+        } else {
+            window_manager::open_detached_tool(tool, cx);
+            self.hide_self(false, window, cx);
         }
     }
 
     #[inline(never)]
     pub(super) fn render_workspace(
-        &self,
         tool: &ActiveTool,
         tool_view: AnyView,
-        shot_hotkey: &str,
-        p: Palette,
+        p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
         let active_key = match tool {
@@ -247,29 +389,32 @@ impl LauncherView {
             ActiveTool::Crypto { initial_tab: 1, .. } => "hash",
             ActiveTool::Crypto { initial_tab: 2, .. } => "cipher",
             ActiveTool::Crypto { .. } => "jwt",
-            ActiveTool::Files { .. } => "files",
             ActiveTool::Timestamp { .. } => "timestamp",
-            ActiveTool::Regex { .. } => "regex",
-            ActiveTool::Diff { .. } => "diff",
+            ActiveTool::Ip { .. } => "ip",
+            ActiveTool::Qr { .. } => "qr",
+            ActiveTool::Password => "password",
             ActiveTool::Settings => "settings",
         };
         let is_settings = matches!(tool, ActiveTool::Settings);
         let mod_key = if cfg!(target_os = "macos") {
-            "⌘K"
+            "⌘⇧P"
         } else {
-            "Ctrl+K"
+            "Ctrl+Shift+P"
         };
 
         let nav_item = |id: &'static str,
                         key: &'static str,
                         label: &'static str,
                         icon: LucideIcon,
-                        tint_hex: u32,
+                        accent_name: &'static str,
                         badge: Option<String>| {
             let active = active_key == key;
             let hover_bg = p.surface_hover;
+            let (dark_fg, light_fg) = icon_accent(ItemKind::Tool, Some(accent_name));
+            let active_tint = Hsla::from(rgb(if p.is_dark { dark_fg } else { light_fg }));
             div()
                 .id(id)
+                .test_support()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -289,7 +434,7 @@ impl LauncherView {
                         .items_center()
                         .gap(px(9.))
                         .child(Icon::new(icon).size(px(15.)).text_color(if active {
-                            Hsla::from(rgb(tint_hex))
+                            active_tint
                         } else {
                             p.text_muted
                         }))
@@ -327,8 +472,11 @@ impl LauncherView {
                 .child(title)
         };
 
-        let state_shot = cx.global::<AppState>().clone();
-        let shot_short = shot_hotkey.replace(" + ", "+");
+        let shot_short = cx
+            .global::<AppState>()
+            .engine
+            .with_config(|cfg| AppConfig::display_hotkey(&cfg.screenshot_hotkey))
+            .replace(" + ", "+");
 
         div()
             .flex()
@@ -346,15 +494,12 @@ impl LauncherView {
                     .border_color(p.border_subtle)
                     // Clean draggable brand header (52px)
                     .child(
-                        div()
+                        crate::ui::window_drag_region()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .h(px(52.))
                             .px(px(14.))
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.start_window_move();
-                            })
                             .child(render_app_logo_tile(20.))
                             .child(
                                 div()
@@ -385,7 +530,7 @@ impl LauncherView {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, w, cx| {
                                     this.close_tool(w, cx);
-                                    this.search_input.update(cx,|s,cx|s.select_all(w,cx));
+                                    this.search_input.update(cx, |s, cx| s.select_all(w, cx));
                                 }))
                                 .child(
                                     div()
@@ -431,11 +576,12 @@ impl LauncherView {
                                     "json",
                                     "JSON 格式化",
                                     LucideIcon::Braces,
-                                    0xF59E0B,
+                                    "braces",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if active_key != "json" {
+                                        record_route_use(ToolRoute::Json, cx);
                                         t.open_tool(ActiveTool::Json { initial: None }, w, cx);
                                     }
                                 })),
@@ -446,33 +592,13 @@ impl LauncherView {
                                     "shot",
                                     "屏幕截图",
                                     LucideIcon::Scissors,
-                                    0xF43F5E,
+                                    "scissors",
                                     Some(shot_short),
                                 )
                                 .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.hide_self(false, false, w, cx);
-                                    state_shot.emit(AppEvent::StartScreenshot);
-                                })),
-                            )
-                            .child(
-                                nav_item(
-                                    "nav-files",
-                                    "files",
-                                    "文件搜索",
-                                    LucideIcon::FolderSearch,
-                                    0x3B82F6,
-                                    None,
-                                )
-                                .on_click(cx.listener(move |t, _, w, cx| {
-                                    if active_key != "files" {
-                                        t.open_tool(
-                                            ActiveTool::Files {
-                                                initial_query: None,
-                                            },
-                                            w,
-                                            cx,
-                                        );
-                                    }
+                                    record_route_use(ToolRoute::Screenshot, cx);
+                                    this.hide_self(false, w, cx);
+                                    cx.global::<AppState>().emit(AppEvent::StartScreenshot);
                                 })),
                             )
                             .child(
@@ -481,60 +607,42 @@ impl LauncherView {
                                     "timestamp",
                                     "时间戳",
                                     LucideIcon::Clock,
-                                    0xA855F7,
+                                    "clock",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if active_key != "timestamp" {
+                                        record_route_use(ToolRoute::Timestamp, cx);
                                         t.open_tool(ActiveTool::Timestamp { initial: None }, w, cx);
                                     }
                                 })),
                             )
-                            .child(section("开发工具", 12.0))
                             .child(
-                                nav_item(
-                                    "nav-regex",
-                                    "regex",
-                                    "正则测试",
-                                    LucideIcon::Regex,
-                                    0x8B5CF6,
-                                    None,
-                                )
-                                .on_click(cx.listener(move |t, _, w, cx| {
-                                    if active_key != "regex" {
-                                        t.open_tool(
-                                            ActiveTool::Regex {
-                                                pattern: None,
-                                                text: None,
-                                            },
-                                            w,
-                                            cx,
-                                        );
-                                    }
-                                })),
+                                nav_item("nav-qr", "qr", "二维码", LucideIcon::QrCode, "qr-code", None)
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        if active_key != "qr" {
+                                            record_route_use(ToolRoute::Qr, cx);
+                                            t.open_tool(ActiveTool::Qr { initial: None, scan: false }, w, cx);
+                                        }
+                                    })),
                             )
                             .child(
-                                nav_item(
-                                    "nav-diff",
-                                    "diff",
-                                    "文本 / JSON 对比",
-                                    LucideIcon::FileDiff,
-                                    0x0EA5E9,
-                                    None,
-                                )
-                                .on_click(cx.listener(move |t, _, w, cx| {
-                                    if active_key != "diff" {
-                                        t.open_tool(
-                                            ActiveTool::Diff {
-                                                left: None,
-                                                right: None,
-                                                json_mode: false,
-                                            },
-                                            w,
-                                            cx,
-                                        );
-                                    }
-                                })),
+                                nav_item("nav-password", "password", "密码生成", LucideIcon::Dices, "dices", None)
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        if active_key != "password" {
+                                            record_route_use(ToolRoute::Password, cx);
+                                            t.open_tool(ActiveTool::Password, w, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                nav_item("nav-ip", "ip", "IP 地址查询", LucideIcon::Globe, "globe", None)
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        if active_key != "ip" {
+                                            record_route_use(ToolRoute::Ip, cx);
+                                            t.open_tool(ActiveTool::Ip { initial: None }, w, cx);
+                                        }
+                                    })),
                             )
                             .child(section("加解密", 14.0))
                             .child(
@@ -543,11 +651,12 @@ impl LauncherView {
                                     "encode",
                                     "编解码",
                                     LucideIcon::KeyRound,
-                                    0x10B981,
+                                    "key-round",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if active_key != "encode" {
+                                        record_route_use(ToolRoute::Crypto, cx);
                                         t.open_tool(
                                             ActiveTool::Crypto {
                                                 initial_tab: 0,
@@ -566,11 +675,12 @@ impl LauncherView {
                                     "hash",
                                     "哈希校验",
                                     LucideIcon::Hash,
-                                    0x10B981,
+                                    "key-round",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if active_key != "hash" {
+                                        record_route_use(ToolRoute::Hash, cx);
                                         t.open_tool(
                                             ActiveTool::Crypto {
                                                 initial_tab: 1,
@@ -589,11 +699,12 @@ impl LauncherView {
                                     "cipher",
                                     "对称加密",
                                     LucideIcon::Lock,
-                                    0x10B981,
+                                    "key-round",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if active_key != "cipher" {
+                                        record_route_use(ToolRoute::Cipher, cx);
                                         t.open_tool(
                                             ActiveTool::Crypto {
                                                 initial_tab: 2,
@@ -612,11 +723,12 @@ impl LauncherView {
                                     "jwt",
                                     "JWT 解析",
                                     LucideIcon::Terminal,
-                                    0x10B981,
+                                    "key-round",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
                                     if active_key != "jwt" {
+                                        record_route_use(ToolRoute::Jwt, cx);
                                         t.open_tool(
                                             ActiveTool::Crypto {
                                                 initial_tab: 3,
@@ -628,7 +740,8 @@ impl LauncherView {
                                         );
                                     }
                                 })),
-                            ),
+                            )
+                            .child(crate::ui::window_drag_region().flex_1()),
                     )
                     // Bottom pinned settings item
                     .child(
@@ -642,7 +755,7 @@ impl LauncherView {
                                     "settings",
                                     "设置",
                                     LucideIcon::Settings,
-                                    0x9CA3AF,
+                                    "settings",
                                     None,
                                 )
                                 .on_click(cx.listener(move |t, _, w, cx| {
@@ -672,7 +785,7 @@ impl LauncherView {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .occlude()
                             .when(!is_settings, |el| {
                                 el.child(
                                     div().w(px(1.)).h(px(16.)).mr(px(4.)).bg(p.border_subtle),
@@ -682,9 +795,13 @@ impl LauncherView {
                                         apple_icon_btn(
                                             "stage-detach",
                                             LucideIcon::ExternalLink,
-                                            &p,
+                                            p,
                                         ),
-                                        if cfg!(target_os="macos"){"独立窗口打开  ⌘D"}else{"独立窗口打开  Ctrl+D"},
+                                        if cfg!(target_os = "macos") {
+                                            "独立窗口打开  ⌘⇧O"
+                                        } else {
+                                            "独立窗口打开  Ctrl+Shift+O"
+                                        },
                                     )
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.detach_active_tool(w, cx);
@@ -692,10 +809,14 @@ impl LauncherView {
                                 )
                             })
                             .child(
-                                with_tip(apple_icon_btn("stage-hide", LucideIcon::X, &p), "关闭并清空工具内容，按 Esc 可保留并返回")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.hide_self(false, true, w, cx);
-                                    })),
+                                with_tip(
+                                    apple_icon_btn("stage-hide", LucideIcon::X, p),
+                                    "隐藏窗口并保留草稿，按 Esc 返回启动器",
+                                )
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.hide_self(false, w, cx);
+                                }))
+                                .test_support(),
                             ),
                     ),
             )

@@ -60,13 +60,30 @@ impl ScreenshotOverlayView {
         None
     }
 
+    pub(super) fn copy_on_double_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        // A badge appears on the first press. Remove only that provisional
+        // number, leaving earlier annotations and any pending text intact.
+        if let Some(first) = self.last_click_badge.take()
+            && let Some(AnnotationKind::Badge { number, .. }) =
+                self.stack.items().last().map(|a| &a.kind)
+            && *number == first
+        {
+            self.stack.undo();
+        }
+        self.drag = DragState::None;
+        self.finish_copy(window, cx);
+    }
+
     pub(super) fn on_pointer_down(
         &mut self,
         p: Point2D,
-        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_click_badge = None;
         if self.scan_popup.is_some() || self.closing {
             return;
         }
@@ -76,10 +93,6 @@ impl ScreenshotOverlayView {
         self.cursor = p;
 
         if self.tool == DrawTool::Select {
-            if click_count >= 2 && self.selection.is_some() {
-                self.finish_copy(window, cx);
-                return;
-            }
             if let (Some(sel), Some(handle)) = (self.selection, self.hit_test_handle(p)) {
                 self.drag = DragState::AdjustSelection {
                     handle,
@@ -87,13 +100,18 @@ impl ScreenshotOverlayView {
                     origin: sel.normalized(),
                 };
             } else {
+                let (vw, vh) = self.view_size;
+                let clamped_p = Point2D {
+                    x: p.x.clamp(0.0, vw),
+                    y: p.y.clamp(0.0, vh),
+                };
                 self.selection = Some(Rect2D {
-                    x: p.x,
-                    y: p.y,
+                    x: clamped_p.x,
+                    y: clamped_p.y,
                     w: 0.0,
                     h: 0.0,
                 });
-                self.drag = DragState::NewSelection { start: p };
+                self.drag = DragState::NewSelection { start: clamped_p };
             }
             cx.notify();
             return;
@@ -102,28 +120,38 @@ impl ScreenshotOverlayView {
         match self.tool {
             DrawTool::Badge => {
                 let number = self.stack.next_badge_number();
+                self.last_click_badge = Some(number);
                 self.stack.push(Annotation {
                     kind: AnnotationKind::Badge {
                         pos: p,
                         number,
-                        radius: 12.0,
+                        radius: self.mark_size.badge_radius,
                     },
                     color: self.color,
-                    stroke_width: self.stroke_width,
+                    stroke_width: self.mark_size.stroke_width,
                 });
                 cx.notify();
             }
             DrawTool::Text => {
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入文字…"));
-                let sub =
-                    cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-                        if matches!(ev, InputEvent::PressEnter { .. }) {
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, state, ev: &InputEvent, window, cx| {
+                        if matches!(ev, InputEvent::PressEnter { .. })
+                            && !state.read(cx).is_composing()
+                        {
                             this.commit_pending_text(window, cx);
                         }
-                    });
+                    },
+                );
+                // Keep the overlay's default mouse-down focus from replacing
+                // the editor focus later in this same event.
+                window.prevent_default();
                 input.update(cx, |s, cx| s.focus(window, cx));
+                let pos = self.clamp_pending_text_pos(p);
                 self.pending_text = Some(PendingText {
-                    pos: p,
+                    pos,
                     input,
                     _sub: sub,
                 });
@@ -142,7 +170,7 @@ impl ScreenshotOverlayView {
                             },
                         },
                         color: self.color,
-                        stroke_width: self.stroke_width,
+                        stroke_width: self.mark_size.stroke_width,
                     },
                 };
             }
@@ -159,7 +187,7 @@ impl ScreenshotOverlayView {
                             },
                         },
                         color: self.color,
-                        stroke_width: self.stroke_width,
+                        stroke_width: self.mark_size.stroke_width,
                     },
                 };
             }
@@ -169,7 +197,7 @@ impl ScreenshotOverlayView {
                     current: Annotation {
                         kind: AnnotationKind::Arrow { start: p, end: p },
                         color: self.color,
-                        stroke_width: self.stroke_width,
+                        stroke_width: self.mark_size.stroke_width,
                     },
                 };
             }
@@ -179,7 +207,7 @@ impl ScreenshotOverlayView {
                     current: Annotation {
                         kind: AnnotationKind::Brush { points: vec![p] },
                         color: self.color,
-                        stroke_width: self.stroke_width,
+                        stroke_width: self.mark_size.stroke_width,
                     },
                 };
             }
@@ -197,7 +225,7 @@ impl ScreenshotOverlayView {
                             block_size: 10,
                         },
                         color: self.color,
-                        stroke_width: self.stroke_width,
+                        stroke_width: self.mark_size.stroke_width,
                     },
                 };
             }
@@ -228,7 +256,7 @@ impl ScreenshotOverlayView {
                         w: clamped.x - start.x,
                         h: clamped.y - start.y,
                     }
-                    .normalized(),
+                    .clamped_to(vw, vh),
                 );
             }
             DragState::AdjustSelection {
@@ -279,19 +307,12 @@ impl ScreenshotOverlayView {
                         r.w = origin.w - dx;
                     }
                 }
-                self.selection = Some(r.normalized());
+                self.selection = Some(r.clamped_to(vw, vh));
             }
             DragState::Drawing { start, current } => match &mut current.kind {
-                AnnotationKind::Rect { rect } | AnnotationKind::Ellipse { rect } => {
-                    *rect = Rect2D {
-                        x: start.x,
-                        y: start.y,
-                        w: clamped.x - start.x,
-                        h: clamped.y - start.y,
-                    }
-                    .normalized();
-                }
-                AnnotationKind::Mosaic { rect, .. } => {
+                AnnotationKind::Rect { rect }
+                | AnnotationKind::Ellipse { rect }
+                | AnnotationKind::Mosaic { rect, .. } => {
                     *rect = Rect2D {
                         x: start.x,
                         y: start.y,
@@ -316,9 +337,39 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
-    pub(super) fn on_pointer_up(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_pointer_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_view_size(window);
+        if self.qr_epoch.is_some() {
+            if self.closing || !matches!(self.drag, DragState::NewSelection { .. }) {
+                return;
+            }
+            // The release can arrive before a final move event on a fast drag.
+            self.on_pointer_move(
+                Point2D {
+                    x: event.position.x.into(),
+                    y: event.position.y.into(),
+                },
+                cx,
+            );
+            self.drag = DragState::None;
+            if self.selection.is_some_and(|r| r.w >= 4. && r.h >= 4.) {
+                self.finish_region(window, cx);
+            } else {
+                // Never turn a stray click into a full-screen scan.
+                self.selection = None;
+                self.toast = Some("请拖动鼠标框选完整的二维码 · Esc 取消".into());
+                cx.notify();
+            }
+            return;
+        }
         let prev = std::mem::replace(&mut self.drag, DragState::None);
         match prev {
+            DragState::None => return,
             DragState::NewSelection { start } => {
                 if let Some(sel) = self.selection
                     && (sel.w < 4.0 || sel.h < 4.0)
@@ -354,12 +405,29 @@ impl ScreenshotOverlayView {
     }
 
     pub(super) fn nudge_selection(&mut self, dx: f32, dy: f32) {
+        // The exported crop floors its physical origin. Avoid losing a pixel
+        // when dividing by a fractional scale and multiplying back to export.
+        let shift = |pos: f32, step: f32, scale: f32| {
+            if step == 0. || scale <= 0. {
+                return pos;
+            }
+            let physical = (pos * scale).floor() + step;
+            let logical = physical / scale;
+            if logical * scale < physical {
+                logical.next_up()
+            } else {
+                logical
+            }
+        };
+        let (sx, sy) = self.scales();
         let (vw, vh) = self.view_size;
         if let Some(ref mut r) = self.selection {
             let mut n = r.normalized();
-            n.x = (n.x + dx).clamp(0.0, (vw - n.w).max(0.0));
-            n.y = (n.y + dy).clamp(0.0, (vh - n.h).max(0.0));
+            n.x = shift(n.x, dx, sx).clamp(0.0, (vw - n.w).max(0.0));
+            n.y = shift(n.y, dy, sy).clamp(0.0, (vh - n.h).max(0.0));
             *r = n;
         }
+        self.scan_popup = None;
+        self.scan_task = None;
     }
 }

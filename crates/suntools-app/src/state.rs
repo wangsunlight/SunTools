@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use suntools_core::{AppConfig, SunToolsEngine, ThemeMode};
 use suntools_platform::AppPaths;
-use suntools_search::{AppSearchProvider, FileSearchEngine};
+use suntools_search::AppSearchProvider;
 use suntools_tools::crypto_tool::EncodingKind;
 
 /// Events sent from background OS hooks (hotkeys, tray menu, second instance) to GPUI's main loop.
@@ -21,13 +21,13 @@ pub enum AppEvent {
     OpenTool(ActiveTool),
     StartScreenshot,
     PinClipboard,
+    PinCommand(u64, crate::views::pin::PinCommand),
     ToggleAllPins,
     RestoreAllPinsClickThrough,
-    RescanApps,
+    AppsRefreshed,
     OpenSettings,
     CheckForUpdates,
     UpdateStatusChanged,
-    ReloadHotkeys,
     Quit,
 }
 
@@ -42,21 +42,17 @@ pub enum ActiveTool {
         initial: Option<String>,
         initial_enc: Option<EncodingKind>,
     },
-    Files {
-        initial_query: Option<String>,
-    },
     Timestamp {
         initial: Option<String>,
     },
-    Regex {
-        pattern: Option<String>,
-        text: Option<String>,
+    Ip {
+        initial: Option<String>,
     },
-    Diff {
-        left: Option<String>,
-        right: Option<String>,
-        json_mode: bool,
+    Qr {
+        initial: Option<String>,
+        scan: bool,
     },
+    Password,
     Settings,
 }
 
@@ -65,149 +61,100 @@ impl ActiveTool {
         match self {
             Self::Json { .. } => "JSON 格式化",
             Self::Crypto { .. } => "加密解密与编解码",
-            Self::Files { .. } => "极速文件搜索",
             Self::Timestamp { .. } => "时间戳转换",
-            Self::Regex { .. } => "正则测试",
-            Self::Diff { .. } => "文本 / JSON 对比",
+            Self::Ip { .. } => "IP 地址查询",
+            Self::Qr { .. } => "二维码",
+            Self::Password => "密码生成",
             Self::Settings => "偏好设置",
         }
     }
 
-    pub fn from_feature(plugin_id: &str, payload: &Value) -> Option<Self> {
-        match plugin_id {
-            "builtin.json" => Some(Self::Json {
-                initial: payload
-                    .get("input")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-            }),
-            "builtin.crypto" => {
-                let query = payload
+    pub fn from_feature(item: &suntools_plugin::SearchItem) -> Option<Self> {
+        let entry = suntools_plugin::builtin::entry(&item.plugin_id, &item.feature_code)?;
+        Self::from_route(entry.route, &item.payload)
+    }
+
+    pub fn from_route(route: suntools_plugin::builtin::ToolRoute, payload: &Value) -> Option<Self> {
+        use suntools_plugin::builtin::ToolRoute::*;
+        let initial = payload
+            .get("input")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let crypto = |initial_tab, initial_enc| Self::Crypto {
+            initial_tab,
+            initial: initial.clone(),
+            initial_enc,
+        };
+        Some(match route {
+            Json => Self::Json { initial },
+            Timestamp => Self::Timestamp { initial },
+            Ip => Self::Ip { initial },
+            Crypto => crypto(0, None),
+            Hash => crypto(1, None),
+            Cipher => crypto(2, None),
+            Jwt => crypto(3, None),
+            Base64 => crypto(0, Some(EncodingKind::Base64)),
+            Hex => crypto(0, Some(EncodingKind::Hex)),
+            Html => crypto(0, Some(EncodingKind::Html)),
+            Url => crypto(0, Some(EncodingKind::Url)),
+            Unicode => crypto(0, Some(EncodingKind::Unicode)),
+            Qr => Self::Qr {
+                initial,
+                scan: payload
                     .get("query")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                let tab = match payload.get("tab").and_then(|v| v.as_str()) {
-                    Some("hash") => 1,
-                    Some("cipher") => 2,
-                    Some("jwt") => 3,
-                    Some("encode") => 0,
-                    _ => infer_crypto_tab(&query),
-                };
-                let initial_enc = match payload.get("enc").and_then(|v| v.as_str()) {
-                    Some("url") => Some(EncodingKind::Url),
-                    Some("unicode") => Some(EncodingKind::Unicode),
-                    Some("hex") => Some(EncodingKind::Hex),
-                    Some("html") => Some(EncodingKind::Html),
-                    Some("base64") => Some(EncodingKind::Base64),
-                    _ if query == "url" => Some(EncodingKind::Url),
-                    _ if query == "unicode" => Some(EncodingKind::Unicode),
-                    _ if query == "hex" => Some(EncodingKind::Hex),
-                    _ if query == "html" => Some(EncodingKind::Html),
-                    _ => None,
-                };
-                Some(Self::Crypto {
-                    initial_tab: tab,
-                    initial: payload
-                        .get("input")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string),
-                    initial_enc,
-                })
-            }
-            "builtin.files" => Some(Self::Files {
-                initial_query: payload
-                    .get("query")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| {
-                        let l = s.to_ascii_lowercase();
-                        !matches!(
-                            l.as_str(),
-                            "file" | "files" | "find" | "search" | "文件" | "搜索"
-                        )
-                    })
-                    .map(ToString::to_string),
-            }),
-            "builtin.timestamp" => Some(Self::Timestamp {
-                initial: payload
-                    .get("input")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-            }),
-            "builtin.regex" => Some(Self::Regex {
-                pattern: payload
-                    .get("pattern")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                text: payload
-                    .get("input")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-            }),
-            "builtin.diff" => Some(Self::Diff {
-                left: payload
-                    .get("left")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                right: payload
-                    .get("right")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string),
-                json_mode: payload
-                    .get("json_mode")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-            }),
-            _ => None,
-        }
+                    .and_then(Value::as_str)
+                    .is_some_and(|q| {
+                        q.eq_ignore_ascii_case("qrscan")
+                            || ["扫码", "扫描", "解析", "识别"]
+                                .iter()
+                                .any(|word| q.contains(word))
+                    }),
+            },
+            Password => Self::Password,
+            Color | Screenshot => return None,
+        })
     }
 }
 
-fn infer_crypto_tab(lower_query: &str) -> usize {
-    if lower_query.is_empty() {
-        return 0;
-    }
-    if lower_query.contains("jwt") || lower_query.contains("token") {
-        3
-    } else if lower_query.contains("md5")
-        || lower_query.contains("sha")
-        || lower_query.contains("sm3")
-        || lower_query.contains("hash")
-        || lower_query.contains("crc")
-        || lower_query.contains("哈希")
-        || lower_query.contains("校验")
-    {
-        1
-    } else if lower_query.contains("aes")
-        || lower_query.contains("sm4")
-        || lower_query.contains("chacha")
-        || lower_query.contains("加密")
-        || lower_query.contains("解密")
-        || lower_query.contains("对称")
-    {
-        2
-    } else {
-        0
-    }
-}
+pub(crate) type QrCaptureResult = std::result::Result<RgbaImage, &'static str>;
 
 /// Shared mutable handles to open GPUI windows.
 #[derive(Default)]
 pub struct WindowRegistry {
     pub launcher: Option<AnyWindowHandle>,
     pub launcher_view: Option<Entity<crate::launcher::LauncherView>>,
+    pub launcher_opening: bool,
     pub launcher_visible: bool,
     /// Timestamp when the launcher was last hidden, used to prevent tray-click double bounce.
     pub last_hidden_at: Option<Instant>,
     /// Timestamp when the launcher was last shown, used to ignore transient blur and skip redundant re-centering.
     pub last_shown_at: Option<Instant>,
     pub settings: Option<AnyWindowHandle>,
-    pub settings_view: Option<Entity<crate::views::SettingsView>>,
+    pub settings_opening: bool,
     pub detached: Vec<AnyWindowHandle>,
     pub screenshots: Vec<AnyWindowHandle>,
-    pub pins: Vec<AnyWindowHandle>,
+    pub screenshot_epoch: u64,
+    pub pending_screenshots: usize,
+    /// A single return channel shared by every monitor in the current QR selection.
+    pub qr_capture: Option<Sender<QrCaptureResult>>,
+    pub pins: Vec<(AnyWindowHandle, WeakEntity<crate::views::PinView>)>,
     pub pins_hidden: bool,
+}
+
+impl WindowRegistry {
+    pub fn finish_qr_capture(&mut self, result: QrCaptureResult) {
+        if let Some(tx) = self.qr_capture.take() {
+            let _ = tx.try_send(result);
+        }
+    }
+
+    pub fn invalidate_screenshots(&mut self) -> Vec<AnyWindowHandle> {
+        self.screenshot_epoch = self.screenshot_epoch.wrapping_add(1);
+        self.pending_screenshots = 0;
+        // Dropping an unanswered sender signals cancellation to the originating window.
+        self.qr_capture = None;
+        std::mem::take(&mut self.screenshots)
+    }
 }
 
 /// Global application state accessible from any GPUI view via `cx.global::<AppState>()`.
@@ -216,7 +163,7 @@ pub struct AppState {
     pub paths: Arc<AppPaths>,
     pub engine: Arc<SunToolsEngine>,
     pub apps: Arc<AppSearchProvider>,
-    pub files: Arc<FileSearchEngine>,
+    pub scanner: Option<std::sync::mpsc::SyncSender<()>>,
     pub windows: Arc<Mutex<WindowRegistry>>,
     pub hotkey_warnings: Arc<Mutex<Vec<String>>>,
     pub updater: crate::updater::UpdateManager,
@@ -230,29 +177,67 @@ impl AppState {
         self.engine.config()
     }
 
+    pub fn rescan_apps(&self) -> Result<(), &'static str> {
+        use std::sync::mpsc::TrySendError;
+        match self.scanner.as_ref().map(|tx| tx.try_send(())) {
+            Some(Ok(()) | Err(TrySendError::Full(()))) => Ok(()),
+            _ => Err("应用扫描服务不可用，请重启 SunTools 后重试"),
+        }
+    }
+
     pub fn save_config(&self, cfg: AppConfig, cx: &mut App) -> Result<()> {
         let prev = self.engine.config();
-        save_with_auto_launch(prev.auto_start, cfg.auto_start, sync_auto_launch, || {
-            self.engine.update_config(cfg.clone())
-        })?;
-        apply_theme(cfg.theme, cx);
-        self.files
-            .set_use_everything(cfg.use_everything_if_available);
-        self.files.set_max_results(cfg.max_file_results);
-        if prev.index_roots != cfg.index_roots || prev.ignored_index_dirs != cfg.ignored_index_dirs
-        {
-            self.files
-                .set_scope(cfg.index_roots.clone(), cfg.ignored_index_dirs.clone());
-        }
-        if prev.extra_app_dirs != cfg.extra_app_dirs {
-            self.apps.set_extra_dirs(cfg.extra_app_dirs.clone());
-            let _ = self.events_tx.try_send(AppEvent::RescanApps);
-        }
+        let persist = || {
+            save_with_auto_launch(prev.auto_start, cfg.auto_start, sync_auto_launch, || {
+                self.engine.update_config(cfg.clone())
+            })
+        };
         if prev.launcher_hotkey != cfg.launcher_hotkey
             || prev.screenshot_hotkey != cfg.screenshot_hotkey
             || prev.pin_clipboard_hotkey != cfg.pin_clipboard_hotkey
         {
-            let _ = self.events_tx.try_send(AppEvent::ReloadHotkeys);
+            use crate::hotkeys::HotkeyController;
+            anyhow::ensure!(
+                cx.has_global::<HotkeyController>(),
+                "全局热键不可用，请重启后重试"
+            );
+            let warnings =
+                cx.global_mut::<HotkeyController>()
+                    .apply_config(Some(&prev), &cfg, persist)?;
+            *self.hotkey_warnings.lock().unwrap() = warnings;
+        } else {
+            persist()?;
+        }
+        if prev.theme != cfg.theme {
+            apply_theme(cfg.theme, cx);
+        }
+        if prev.default_window_width != cfg.default_window_width
+            || prev.default_tool_height != cfg.default_tool_height
+            || prev.pinned_home_items != cfg.pinned_home_items
+        {
+            // Embedded settings may still be updating inside the launcher window.
+            let windows = self.windows.clone();
+            cx.defer(move |cx| {
+                let target = {
+                    let reg = windows.lock().unwrap();
+                    reg.launcher.zip(reg.launcher_view.clone())
+                };
+                if let Some((handle, view)) = target {
+                    let _ = cx.update_window(handle, |_, w, cx| {
+                        view.update(cx, |v, cx| {
+                            v.clamp_home_focus(cx);
+                            v.sync_window_size(w, true, cx);
+                            cx.notify();
+                        });
+                    });
+                }
+            });
+        }
+        if prev.extra_app_dirs != cfg.extra_app_dirs {
+            self.apps.set_extra_dirs(cfg.extra_app_dirs);
+            if let Err(err) = self.rescan_apps() {
+                tracing::warn!("{err}");
+            }
         }
         cx.refresh_windows();
         Ok(())
@@ -264,7 +249,6 @@ impl AppState {
 
     pub fn diagnostics_summary(&self) -> String {
         let cfg = self.config();
-        let fs_status = self.files.status();
         let warns = self.hotkey_warnings.lock().unwrap().clone();
         let warn_str = if warns.is_empty() {
             "无".to_string()
@@ -272,19 +256,15 @@ impl AppState {
             warns.join("；")
         };
         format!(
-            "SunTools v{}\nOS: {}\nApps indexed: {}\nFile backend: {} ({} items, indexing={})\nHotkeys: launcher={}, screenshot={}, pin_clipboard={}\nHotkey warnings: {}\nWindow width: {}px, max_file_results: {}\nData dir: {}\nLogs dir: {}",
+            "SunTools v{}\nOS: {}\nApps indexed: {}\nHotkeys: launcher={}, screenshot={}, pin_clipboard={}\nHotkey warnings: {}\nWindow width: {}px\nData dir: {}\nLogs dir: {}",
             env!("CARGO_PKG_VERSION"),
             suntools_platform::os_version_summary(),
             self.apps.count(),
-            fs_status.backend,
-            fs_status.indexed_count,
-            fs_status.indexing,
             AppConfig::display_hotkey(&cfg.launcher_hotkey),
             AppConfig::display_hotkey(&cfg.screenshot_hotkey),
             AppConfig::display_hotkey(&cfg.pin_clipboard_hotkey),
             warn_str,
             cfg.default_window_width as i32,
-            cfg.max_file_results,
             self.paths.data_dir.display(),
             self.paths.logs_dir.display(),
         )
@@ -295,24 +275,40 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
     let is_dark = ui::apply_suntools_theme(mode, cx);
     cx.defer(move |cx| {
         if let Some(state) = cx.try_global::<AppState>().cloned() {
-            let handles: Vec<AnyWindowHandle> = {
-                let mut reg = state.windows.lock().unwrap();
-                let mut list = Vec::new();
-                if let Some(h) = reg.launcher {
-                    list.push(h);
-                }
-                if let Some(h) = reg.settings {
-                    list.push(h);
-                }
-                reg.detached
-                    .retain(|h| cx.update_window(*h, |_, _, _| {}).is_ok());
-                list.extend(reg.detached.iter().copied());
-                list
+            // Snapshot handles and release the registry lock BEFORE calling `cx.update_window`
+            // so any window callback that touches `state.windows` cannot deadlock on the main thread.
+            let (launcher, settings, detached) = {
+                let reg = state.windows.lock().unwrap();
+                (reg.launcher, reg.settings, reg.detached.clone())
             };
-            for h in handles {
+            if let Some(h) = launcher {
                 let _ = cx.update_window(h, |_, window, _| {
                     apply_native_chrome(window, is_dark, true);
                 });
+            }
+            if let Some(h) = settings {
+                let _ = cx.update_window(h, |_, window, _| {
+                    apply_native_chrome(window, is_dark, true);
+                });
+            }
+            let mut dead_detached = Vec::new();
+            for h in detached {
+                if cx
+                    .update_window(h, |_, window, _| {
+                        apply_native_chrome(window, is_dark, true);
+                    })
+                    .is_err()
+                {
+                    dead_detached.push(h);
+                }
+            }
+            if !dead_detached.is_empty() {
+                state
+                    .windows
+                    .lock()
+                    .unwrap()
+                    .detached
+                    .retain(|h| !dead_detached.contains(h));
             }
         }
         cx.refresh_windows();
@@ -349,11 +345,14 @@ fn save_with_auto_launch(
 fn sync_auto_launch(enabled: bool) -> Result<()> {
     let exe = std::env::current_exe().context("cannot resolve current executable")?;
     let exe_str = exe.to_string_lossy().to_string();
-    let auto = auto_launch::AutoLaunchBuilder::new()
+    let mut builder = auto_launch::AutoLaunchBuilder::new();
+    builder
         .set_app_name("SunTools")
         .set_app_path(&exe_str)
-        .set_args(&["--silent"])
-        .build()?;
+        .set_args(&["--silent"]);
+    #[cfg(target_os = "windows")]
+    builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
+    let auto = builder.build()?;
     if auto.is_enabled()? != enabled {
         if enabled {
             auto.enable()?;
@@ -371,11 +370,35 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
 }
 
-/// Writes UTF-8 text to the system clipboard.
+static LAST_SELF_COPIED: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+
+pub(crate) fn text_fingerprint(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn record_self_copied(text: Option<&str>) {
+    *LAST_SELF_COPIED.lock().unwrap_or_else(|e| e.into_inner()) = text.map(text_fingerprint);
+}
+
+/// Ignore the most recent text written to the clipboard by SunTools.
+pub fn is_self_copied(fp: [u8; 32]) -> bool {
+    let mut last = LAST_SELF_COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(fp) {
+        return true;
+    }
+    // Seeing different text ends this copy. An external app may later copy
+    // the same text again and should receive a new suggestion.
+    *last = None;
+    false
+}
+
+/// Writes UTF-8 text to the system clipboard and records its fingerprint to suppress self-echo.
 pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let mut cb = arboard::Clipboard::new().context("无法访问系统剪贴板")?;
     cb.set_text(text.to_string())
         .context("写入剪贴板文本失败")?;
+    record_self_copied(Some(text));
     Ok(())
 }
 
@@ -415,6 +438,7 @@ pub fn copy_image_to_clipboard(img: &RgbaImage) -> Result<()> {
         bytes: std::borrow::Cow::Borrowed(img.as_raw()),
     };
     cb.set_image(data).context("写入剪贴板图片失败")?;
+    record_self_copied(None);
     Ok(())
 }
 
@@ -424,20 +448,47 @@ pub fn raw_window_handle_of(window: &Window) -> Option<raw_window_handle::RawWin
         .map(|wh| wh.as_raw())
 }
 
+/// Resolves a live `RawWindowHandle` from an `AnyWindowHandle` immediately before executing `f`
+/// outside `App`'s mutable `RefCell` borrow. Returns `false` if the window was already closed,
+/// ensuring a raw OS handle is never captured across `.await` points.
+pub fn with_live_raw_handle(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(raw_window_handle::RawWindowHandle),
+) -> bool {
+    let raw = cx
+        .update_window(handle, |_, window, _| raw_window_handle_of(window))
+        .ok()
+        .flatten();
+    if let Some(raw) = raw {
+        f(raw);
+        true
+    } else {
+        false
+    }
+}
+
 /// Runs a native OS window operation on GPUI's foreground executor *outside* `App`'s mutable
-/// `RefCell` borrow so synchronous Win32 messages (`WM_MOVE`, `WM_ACTIVATE`, etc.) cannot re-enter.
+/// `RefCell` borrow, re-verifying window liveness via `AnyWindowHandle` right before the OS call.
 pub fn run_native_deferred(
     window: &Window,
     cx: &App,
     f: impl FnOnce(raw_window_handle::RawWindowHandle) + 'static,
 ) {
-    if let Some(raw) = raw_window_handle_of(window) {
-        cx.foreground_executor()
-            .spawn(async move {
-                f(raw);
-            })
-            .detach();
-    }
+    run_native_for_handle(window.window_handle(), cx, f);
+}
+
+/// Schedules a native OS window operation for `handle` on the foreground executor, skipping it
+/// cleanly if `handle` was closed before the task runs.
+pub fn run_native_for_handle(
+    handle: AnyWindowHandle,
+    cx: &App,
+    f: impl FnOnce(raw_window_handle::RawWindowHandle) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        with_live_raw_handle(handle, cx, f);
+    })
+    .detach();
 }
 
 /// Configures a GPUI `Window`'s underlying OS handle as a floating launcher window.
@@ -486,12 +537,6 @@ where
     rx
 }
 
-pub fn set_native_opacity(window: &Window, opacity: f32) {
-    if let Ok(wh) = HasWindowHandle::window_handle(window) {
-        suntools_platform::set_window_opacity(wh.as_raw(), opacity);
-    }
-}
-
 /// Formats byte sizes cleanly for UI metadata.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -510,8 +555,20 @@ pub fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::save_with_auto_launch;
+    use super::{is_self_copied, record_self_copied, save_with_auto_launch};
     use std::cell::Cell;
+
+    #[test]
+    fn self_copied_fingerprint_tracks_latest_text() {
+        record_self_copied(None);
+        assert!(!is_self_copied(super::text_fingerprint("hello")));
+        record_self_copied(Some("hello"));
+        assert!(is_self_copied(super::text_fingerprint("hello")));
+        assert!(!is_self_copied(super::text_fingerprint("world")));
+        assert!(!is_self_copied(super::text_fingerprint("hello")));
+        record_self_copied(None);
+        assert!(!is_self_copied(super::text_fingerprint("hello")));
+    }
 
     #[test]
     fn failed_auto_start_does_not_persist_or_claim_success() {

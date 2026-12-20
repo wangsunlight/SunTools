@@ -43,7 +43,7 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 
 ---
 
-**SunTools** is a native desktop productivity application for Windows and macOS. It requires no account, collects no telemetry, stores all configuration and indexes locally, and works completely offline.
+**SunTools** is a native desktop productivity application for Windows and macOS. It requires no account, collects no telemetry, and stores all configuration and indexes locally. Core tools work offline. Public IP geolocation requires an internet connection.
 
 ## Screenshots
 
@@ -62,16 +62,6 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
     <td align="center" width="50%">
       <img src="./docs/images/json-dark.png" alt="JSON Toolkit" /><br />
       <sub><b>JSON Toolkit</b> · Format, minify, syntax highlight &amp; live validation</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="./docs/images/diff-dark.png" alt="Text and JSON Diff" /><br />
-      <sub><b>Text / JSON Diff</b> · Line-level highlights &amp; key-sorted semantic diff</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="./docs/images/regex-dark.png" alt="Regex Tester" /><br />
-      <sub><b>Regex Tester</b> · Live matching, presets &amp; named capture groups</sub>
     </td>
     <td align="center" width="50%">
       <img src="./docs/images/hash-dark.png" alt="Hash Checksum" /><br />
@@ -94,46 +84,46 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 
 ### Launcher & Search
 
-- **Cursor-Aware Multi-Monitor Launch**: Opens centered on the monitor holding your mouse cursor. Supports hide-on-blur, `Esc` step-back navigation, silent startup to tray (`--silent`), and `Ctrl/Cmd + D` to detach any tool into a standalone window while preserving its state.
-- **Fuzzy & Chinese Pinyin Search**: Matches full pinyin, initials, and fuzzy subsequences, ranked with Frecency.
+- **Cursor-Aware Multi-Monitor Launch**: Opens centered on the monitor holding your mouse cursor. Supports hide-on-blur, `Esc` step-back navigation, silent startup to tray (`--silent`), and `Ctrl/Cmd + Shift + O` to detach any tool into a standalone window while preserving its state.
+- **Fuzzy and Chinese Pinyin Search** matches app and tool names by full pinyin, initials and fuzzy subsequences, with usage-based ranking. Search results and pinned apps refresh when scanning finishes.
 - **Native App Discovery**: Extracts and caches application icons. Indexes Start Menu shortcuts, Microsoft Store / UWP / MSIX apps, and custom folders on Windows; `/Applications`, `/System/Applications`, `~/Applications`, and custom folders on macOS.
-- **Action Panel**: Press `Ctrl/Cmd + K` or right-click any result to open, run as administrator (Windows), reveal in folder, copy path, copy text/image content, open in a detached window, or pin/unpin to home.
-- **Home & Onboarding** Choose the Developer or General preset on first launch and check for shortcut conflicts. Later, right-click a search result to pin an app or tool to Home.
-- **Click-to-Record Hotkeys**: Click any shortcut slot in Settings and press your key combination directly (including `F1`–`F12`), with conflict checks, clear, and reset-to-default.
+- **[Action panel](./docs/images/app-menu.png)** Right-click or press `Ctrl/Cmd + K` to open the menu. Right-click another item to switch targets, or click outside to dismiss it. Depending on the item, you can pin it, reveal it in a folder, copy its path or open it in a separate window. On Windows, you can also run supported apps as administrator.
+- **Moving the window** — Drag the SunTools name, an empty part of the toolbar, or the space below the sidebar items.
+- **Home & Onboarding**: Choose the Developer or General preset on first launch and check for shortcut conflicts. Later, right-click a search result to pin an app or tool to Home. You can pin up to 12 items or leave the list empty.
+- **Click-to-Record Hotkeys**: Click any shortcut slot in Settings and press your key combination directly (including `F1`–`F12`), with conflict checks, clear, and reset-to-default. Failed registration or saving preserves the previous shortcuts.
 
 ### Smart Clipboard Detection
 
-- Automatically detects JSON, 10/13-digit Unix timestamps, dates, JWTs (with expiry status), colors, URLs, and math expressions in your clipboard when opening the launcher, offering one-click actions.
-- In **Settings → General**, enable clipboard detection to manage **Ignored Apps**. Turning detection off keeps the list. SunTools ignores password managers such as 1Password, Bitwarden and KeePass by default and respects Windows clipboard exclusion markers.
+- When you open the launcher or return home from a search or tool, SunTools reads the current text available for paste through the system clipboard. This includes text from password managers and text marked as sensitive.
+- SunTools checks up to 256 KiB of text locally for JSON, Unix timestamps, dates, JWTs, colors, IP addresses, URLs and math expressions. Matching items get actions. Ordinary text stays off the home screen. HTTP and HTTPS links can use intranet hosts or international domain names. The preview initially shows only the scheme, host and any non-default port. Select Details for a redacted preview.
+- Silent startup and direct launches of Settings, screenshots and standalone tools skip this check. The launcher does not monitor the clipboard in the background or save a clipboard history.
 
 ### Screenshot, Annotation & Pinning
 
 - **Window Snapping & Mixed-DPI Displays**: Opens an independent overlay per monitor. Hover to highlight visible windows and click to snap, or drag to select freely.
-- **Annotations & Precision Controls**: Pixel magnifier color picker (`C` to copy HEX), rectangle, ellipse, arrow, brush, mosaic, text, and numbered badges, undo/redo, `1px` arrow-key nudging (`Shift` for `10px`), and save as PNG, JPG, or WebP.
-- **In-Place & Clipboard Pinning**: Press `Ctrl/Cmd + T` (or `P`) to pin a capture at its exact screen position, or press `Alt/Option + P` globally to pin the current clipboard image or plain text as a floating card. Supports scroll zoom, `Shift + Scroll` opacity, 90° rotation, OCR, click-through, and tray controls to show/hide or restore all pins.
+- **Annotation styles** Clicking a tool icon or pressing its shortcut selects the tool and keeps the color panel closed. Click the chevron beside the tool to open the panel, then click it again to close it. The dots on the left set one of three sizes, and the squares on the right offer six colors. Changes apply to new marks.
+- **Color sampling and adjustments** Press `C` to copy the magnified pixel's HEX value. Arrow keys move the selection by one source image pixel, or ten with `Shift`. You can undo and redo edits and save as PNG, JPG, or WebP.
+- **In-Place & Clipboard Pinning**: Press `Ctrl/Cmd + T`, `Ctrl/Cmd + P`, or `P` to pin a capture at its exact screen position, or press `Alt/Option + P` globally to pin the current clipboard image or plain text as a floating card. Supports scroll zoom, `Shift + Scroll` opacity, 90° rotation, OCR, click-through, and tray controls to show/hide or restore all pins.
 - **Offline OCR & QR Decoding**: Uses native OS recognition engines (`Windows.Media.Ocr` on Windows, Vision on macOS) without bundling extra ML models, plus built-in QR code decoding with direct URL launch.
 
 ### Built-in Offline Utilities
 
 | Utility | Description |
 | :--- | :--- |
-| **JSON Toolkit** | Format, minify, syntax highlight, live validation with line/column errors, and quick paste |
+| **JSON Toolkit** | Pasting formats valid JSON with two-space indentation up to 1 MiB of output. Invalid input stays intact with line and column errors. Includes manual formatting, minification, syntax highlighting and live validation. |
 | **Encoding** | Base64, URL, Unicode, Hex, and HTML Entity encoding & decoding |
 | **Hash Checksum** | MD5, SHA-1, SHA-256, SHA-512, SM3, and CRC32, with streaming file hashing and expected-hash verification |
 | **Symmetric Cipher** | AES-128-GCM, AES-256-GCM, AES-128-CBC, and SM4-CBC (Base64 / Hex output) |
 | **JWT Inspector** | Header/payload decoding and expiration check |
-| **Regex Tester** | Live matching, `i` / `m` / `s` flags, common templates, capture groups, and replace preview |
-| **Text / JSON Diff** | Line-level diff highlights & stats (`+` / `-` / `=`), key-sorted semantic JSON diff, swap sides, and unified diff copy |
-| **File Search** | `*.ext` / `ext:` filtering, preview, and reveal; Spotlight on macOS, Everything IPC or an unprivileged local SQLite FTS5 indexer on Windows |
-| **Timestamp Converter** | Live clock and conversion between Unix seconds/milliseconds, local time, UTC, and RFC 3339 |
+| **Timestamp Converter** | Convert Unix seconds, milliseconds, microseconds and nanoseconds to and from local time, UTC and RFC 3339. Add `s`, `ms`, `us` or `ns` to specify the unit, e.g. `1500ms`. RFC 3339 output is unavailable for UTC years outside 0000 through 9999. |
 
 ### Editing and results
 
-- **JSON** preserves numeric literals and reports duplicate keys without rewriting the input. Use `Ctrl/Cmd + Z` in the editor to undo formatting, minification or clearing.
-- **Encryption** requires a key. Enter or generate one and save it separately. Each encryption generates a fresh IV and produces `st1:<hex IV>:<ciphertext>`. Use the same cipher, key and Base64 or Hex encoding to decrypt. Supply the IV manually for legacy ciphertext.
-- **Diff and regex** preview up to 5,000 lines and 500 matches respectively. Totals, unified diff export and copying all matches use the full input. JSON comparison and export both sort object keys.
-- **File search** Manage app folders and the built-in Windows index in **Settings → Search & Diagnostics**. When Everything is running, you can choose to use it first. The built-in index checks for changes on startup. Incomplete scans retain old entries and display a warning if the 150,000-entry limit is reached or a directory cannot be read. Text previews read at most 8 KiB.
-- **Screenshots** retain the selection and annotations if saving is canceled or exporting fails. In an OCR or QR popup, press `Enter` to copy text and close, or `Esc` to return to the selection.
+- **Home and workspace** Each home preset remembers its own pinned items and their order. The `×` button in an embedded tool hides the workspace. Drafts stay in memory until you quit SunTools.
+- **Copying results** All text output fields are read-only. Drag to select text and press `Ctrl/Cmd + C` to copy it. Press `Ctrl/Cmd + A` to select the current field or use its copy button to copy the entire result. In a screenshot recognition popup, copying a selection keeps the popup open. Press `Enter` to copy the full result and close it.
+- **JSON** Both the Paste button and `Ctrl/Cmd + V` replace the selection or insert at the cursor, then format valid JSON automatically. If the output would exceed 1 MiB, the original stays editable and you can still format it manually. The editor preserves numeric literals and reports duplicate keys without rewriting the input. Use `Ctrl/Cmd + Z` in the editor to undo formatting, minification or clearing.
+- **Encryption** requires a key. Enter or generate one and save it separately. Each encryption generates a fresh IV and produces `st1:<hex IV>:<ciphertext>`. To decrypt, paste the full `st1` output and use the same cipher, key and Base64 or Hex encoding.
+- **Screenshots** Right-click a pinned image to open the system menu. The capture overlay retains the selection and annotations if saving is canceled or exporting fails. In an OCR or QR popup, press `Enter` to copy text and close, or `Esc` to return to the selection.
 
 ### Inline Search Tools
 
@@ -141,14 +131,25 @@ Type directly in the launcher for instant results:
 
 - **Generators**: `uuid`, `uuid7`, `nanoid [length]`, or `pwd [length]` — press Enter to copy.
 - **Color Converter**: `#HEX`, `rgb()`, or `hsl()` with instant conversion and nearest Tailwind color token.
-- **QR Generator**: `qr <text>` or any URL for a live preview with copy-image and save-PNG actions.
-- **Quick Conversions & System Commands**: Math expressions, radix/unit conversion, and system actions (lock, sleep, empty trash, toggle dark mode, etc.).
+- **[QR generator](./docs/images/qr-workspace.png)** Enter text or a URL to preview a QR code, copy the image or save a PNG. For quick previews, enter `qr <text>` in the launcher.
+- **[QR image reader](./docs/images/qr-scan.png)** Search for `qrscan` or open the QR tool’s image tab. Click “截图识别”, drag around a QR code on screen and release to see the result. Press `Esc` or right-click to cancel and keep the previous result. You can also choose a file, drop an image or paste a screenshot with `Ctrl/Cmd + V`. Decoding runs locally. Use the arrows to switch between codes, then select text or copy the full result.
+- **[Password generator](./docs/images/password.png)** Search for `password` or open the tool from the sidebar. Choose 6 to 128 characters (16 by default), include uppercase letters, lowercase letters, digits or symbols, and optionally exclude similar characters. Changing an option generates a new password. Copy it before leaving the page. The tool keeps no password history.
+- **Quick conversions and system commands** Calculate expressions, convert units and number bases, or run actions like lock, sleep, empty trash and toggle dark mode. For an expression that looks like a date, use the `calc` prefix. For example, `calc 1000/10/2` returns `50`. The calculator keeps fractions exact during arithmetic and labels rounded results as approximate. Enter `0b1010`, `0o12` or `0xA` to get decimal `10`.
+- Restart, shutdown and emptying the trash require confirmation. Release `Enter` and press it again within five seconds. Pressing `Esc`, switching results or losing window focus cancels confirmation.
+- For URLs, `Enter` opens the browser by default. Select the QR result and press `Enter` to copy the image.
+
+### IP Address Lookup
+
+- Type `ip 8.8.8.8` or paste an IPv4 or IPv6 address in the launcher and press Enter on the lookup action. You can also open the tool from the sidebar or by searching for `ip`. Copy individual fields or the entire result.
+- Input and clipboard detection run locally. When you submit a public IPv4 address, SunTools sends it to [cip.cc](https://www.cip.cc/) over HTTPS by default and automatically switches to [ipwho.is](https://ipwhois.io/documentation) if the lookup fails. Public IPv6 addresses go directly to ipwho.is.
+- Switch tabs to compare location and ISP results for the same public IPv4 address. The cip.cc tab also shows its two additional records, while the ipwho.is tab includes the organization and autonomous system number (ASN). Each tab keeps its result until you edit the address. Locations are approximate and some fields may be unavailable.
+- SunTools identifies private, loopback and reserved addresses locally. Usage statistics store the tool ID and omit queried addresses and results.
 
 ### Privacy & Diagnostics
 
-- Usage history aggregates links, QR codes, calculations and timestamps by feature. Opening the JSON tool directly leaves the clipboard untouched.
-- Settings, Frecency history, and local file indexes are stored in a local SQLite database (WAL mode).
-- Logs rotate daily in the local `logs` directory (retaining the last 7 days) alongside a panic hook. Use **Settings → Search & Diagnostics** to open logs or copy diagnostic information.
+- Usage history aggregates links, QR codes, calculations and timestamps by feature. App launches and system commands count only when they succeed. Opening the JSON tool directly leaves the clipboard untouched.
+- SunTools saves settings to `config.json` immediately and writes usage counts and timestamps to `usage.json` in batches. Both files are updated atomically. If either file cannot be read, SunTools leaves it untouched.
+- Logs rotate daily in the local `logs` directory (retaining the last 7 days) alongside a panic hook. Scroll to **Diagnostics** in **Settings** to open logs or copy diagnostic information.
 
 ## Installation
 
@@ -156,14 +157,20 @@ Download the installer for your platform from [Releases](https://github.com/wang
 
 - **Windows (x86_64)**: `.exe` (NSIS installer) or `-portable.zip` archive
 - **macOS (Apple Silicon, 12.0+)**: `.dmg` disk image
-- Every release includes a `SHA256SUMS.txt` checksum file
+- In-app updates require a matching installer digest from `SHA256SUMS.txt`. Installation becomes available after verification. If the file is missing, the release page remains accessible.
 
 ### First-Run Notes
 
 Pre-built release binaries are not currently signed with paid code-signing certificates or Apple Developer notarization:
 
 - **Windows**: If SmartScreen prompts on first launch, click **More info → Run anyway**.
-- **macOS**: If macOS blocks the unverified developer, allow it in **System Settings → Privacy & Security**. Grant **Screen Recording** permission before using screenshot and OCR features.
+- **macOS**: Drag `SunTools.app` into `Applications`. Because release builds are only ad-hoc signed without paid Apple Developer signing or notarization, if macOS reports **"SunTools is damaged and can't be opened"**, remove the quarantine attribute in Terminal and reopen it:
+
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/SunTools.app
+  ```
+
+  If macOS instead blocks an unverified developer, allow it in **System Settings → Privacy & Security**. Grant **Screen Recording** permission before using screenshot and OCR features.
 
 ## Shortcuts
 
@@ -173,20 +180,22 @@ Pre-built release binaries are not currently signed with paid code-signing certi
 | Start screenshot | `Alt + A` | `Option + A` |
 | Pin clipboard (image / text) | `Alt + P` | `Option + P` |
 | Open action panel | `Ctrl + K` / Right-click | `Cmd + K` / Right-click |
-| Detach tool to window | `Ctrl + D` | `Cmd + D` |
+| Return to search from tool workspace | `Ctrl + Shift + P` | `Cmd + Shift + P` |
+| Detach tool to window | `Ctrl + Shift + O` | `Cmd + Shift + O` |
+| Close detached tool window | `Ctrl + W` | `Cmd + W` |
 | Page through results | `PageUp` / `PageDown` | `PageUp` / `PageDown` |
 | Next / previous menu action | `Tab` / `Shift + Tab` | `Tab` / `Shift + Tab` |
-| Select file query / copy selected path | `Ctrl + L` / `Ctrl + Shift + C` | `Cmd + L` / `Cmd + Shift + C` |
-| Next / previous change in preview | `F3` / `Shift + F3` | `F3` / `Shift + F3` |
 | Format JSON, encode or encrypt | `Ctrl + Enter` | `Cmd + Enter` |
 | Decode or decrypt | `Ctrl + Shift + Enter` | `Cmd + Shift + Enter` |
 | Select a file for hashing | `Ctrl + O` | `Cmd + O` |
 | Back / Hide | `Esc` | `Esc` |
-| Pick color / Save / Pin in-place | `C` / `Ctrl + S` / `Ctrl + T` | `C` / `Cmd + S` / `Cmd + T` |
+| Pick color / Save / Pin in-place | `C` / `Ctrl + S` / `Ctrl + T`, `Ctrl + P`, or `P` | `C` / `Cmd + S` / `Cmd + T`, `Cmd + P`, or `P` |
 | Nudge selection / Switch tool | `Arrows` / `1–8` | `Arrows` / `1–8` |
+| Copy the screenshot and close with any tool | Double-click the selection | Double-click the selection |
+| Move / Close a pin | Drag the image / Double-click it or press `Esc` | Drag the image / Double-click it or press `Esc` |
 | Pin zoom / Opacity / Menu | `Scroll` / `Shift + Scroll` / Right-click | `Scroll` / `Shift + Scroll` / Right-click |
 
-> All global hotkeys can be customized directly in **Settings → General → Global Shortcuts**.
+> All global hotkeys can be customized directly in **Settings → Global Shortcuts**.
 
 ## CLI Options
 
@@ -195,7 +204,7 @@ If SunTools is running, it receives `--settings`, `--screenshot` and `--open` re
 | Flag | Description |
 | :--- | :--- |
 | `--silent` | Start minimized to the system tray (used by auto-start) |
-| `--open=<tool>` | Launch directly into `json`, `crypto`, `hash`, `cipher`, `jwt`, `files`, `timestamp`, `regex`, `diff`, or `settings` |
+| `--open=<tool>` | Launch directly into `json`, `qr`, `password`, `ip`, `crypto`, `hash`, `cipher`, `jwt`, `timestamp`, or `settings` |
 | `--theme=<mode>` | Override theme (`light`, `dark`, `system`) |
 | `--screenshot` | Launch straight into screenshot mode |
 | `--settings` | Open the standalone Settings window |
@@ -227,7 +236,10 @@ cargo clippy --workspace --locked --all-targets --features suntools-app/ui-tests
 cargo build --locked --release -p suntools-app
 
 # Package installers (requires: cargo install cargo-packager --locked)
-cargo packager --release
+# Windows (NSIS installer):
+cargo packager --config Packager.toml --formats nsis
+# macOS (.app bundle; see .github/workflows/release.yml for ad-hoc signing & hdiutil DMG steps):
+MACOSX_DEPLOYMENT_TARGET=12.0 cargo packager --config Packager.toml --formats app
 ```
 
 ## Project Structure
@@ -235,12 +247,12 @@ cargo packager --release
 ```text
 crates/
 ├── suntools-app       # Desktop entrypoint, window management, tray, hotkeys & UI views
-├── suntools-core      # Core engine, config, SQLite storage & Frecency ranking
-├── suntools-plugin    # Plugin manifest, tool provider contract & pinyin fuzzy matching
+├── suntools-core      # Core engine, JSON settings and usage ranking
+├── suntools-plugin    # Plugin manifests, tool interfaces, pinyin matching and shared JSON parser
 ├── suntools-platform  # Windows / macOS integrations (windows, app scan, OCR, system actions)
 ├── suntools-capture   # Multi-monitor capture, annotation rendering & pin text cards
-├── suntools-search    # App search, Spotlight / Everything bridges & local FTS5 indexer
-└── suntools-tools     # Built-in utility logic (JSON, crypto, regex, diff, timestamp, etc.)
+├── suntools-search    # Application discovery, pinyin search and ranking
+└── suntools-tools     # Built-in utility logic (calculator, crypto, timestamp, etc.)
 ```
 
 ## Contributing

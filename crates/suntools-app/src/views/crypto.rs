@@ -2,31 +2,38 @@ mod cipher;
 mod encoding;
 mod hash;
 mod jwt;
+mod tabs;
+
+pub(crate) use tabs::CryptoTabs;
 
 mod hash_state;
 use crate::state::{
     copy_text_to_clipboard, read_text_from_clipboard, set_native_topmost, spawn_native_dialog,
 };
 use crate::ui::{
-    EmptyState, EmptyStateKind, EmptyStateSize, Palette, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3,
-    SPACE_4, SPACE_5, TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind, ToastState,
-    apple_field_shell, apple_filled_btn, apple_ghost_btn, apple_icon_btn, apple_pill_chip,
-    apple_primary_btn, apple_tool_header, font_mono, inline_error, render_toast_overlay,
+    EmptyState, EmptyStateKind, EmptyStateSize, Palette, RADIUS_PANEL, SPACE_2, SPACE_3, SPACE_4,
+    SPACE_5, TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind, ToastState, apple_field_shell,
+    apple_filled_btn, apple_ghost_btn, apple_icon_btn, apple_pill_chip, apple_primary_btn,
+    apple_tool_header, font_mono, inline_error, readonly_output, render_toast_overlay,
     section_label, status_badge, surface_card, with_tip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hash_state::HashState;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use suntools_tools::crypto_tool::{
-    BinaryFormat, CipherKind, EncodingKind, JwtDecoded, cipher_iv_len, cipher_key_len, decode_jwt,
+    BinaryFormat, CipherKind, EncodingKind, JwtDecoded, KeyEncoding, cipher_key_len, decode_jwt,
     decode_text, decrypt_symmetric, encode_text, encrypt_with_fresh_iv, hash_all_bytes,
-    hash_all_file, random_hex,
+    hash_all_file, random_hex, validate_key, wipe_string,
 };
 
 pub struct CryptoView {
@@ -34,26 +41,37 @@ pub struct CryptoView {
     tab: usize, // 0=Encoding, 1=Hash, 2=Cipher, 3=JWT
     input: Entity<TextareaState>,
     output: String,
+    output_field: Option<Entity<TextareaState>>,
     inline_err: Option<String>,
     enc_kind: EncodingKind,
     hash: HashState,
     hash_task: Option<Task<()>>,
+    hash_cancel: Option<Arc<AtomicBool>>,
+    picking_file: bool,
     expected_hash: Entity<InputState>,
     cipher_kind: CipherKind,
     cipher_fmt: BinaryFormat,
+    cipher_key_enc: KeyEncoding,
     cipher_key: Entity<InputState>,
-    cipher_iv: Entity<InputState>,
     overwrite_key_until: Option<std::time::Instant>,
-    jwt_decoded: Option<Result<JwtDecoded, String>>,
+    jwt_decoded: Option<Result<jwt::JwtOutput, String>>,
     toast: ToastState,
     _subs: Vec<Subscription>,
+}
+
+impl Drop for CryptoView {
+    fn drop(&mut self) {
+        if let Some(flag) = self.hash_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        wipe_string(&mut self.output);
+    }
 }
 
 impl CryptoView {
     pub fn is_composing(&self, cx: &App) -> bool {
         self.input.read(cx).is_composing()
             || self.cipher_key.read(cx).is_composing()
-            || self.cipher_iv.read(cx).is_composing()
             || self.expected_hash.read(cx).is_composing()
     }
 
@@ -65,26 +83,50 @@ impl CryptoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let init_text = initial.unwrap_or_default();
+        Self::new_with_fields(
+            initial_tab,
+            initial.unwrap_or_default(),
+            initial_enc,
+            embedded,
+            String::new(),
+            String::new(),
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_fields(
+        initial_tab: usize,
+        init_text: String,
+        initial_enc: Option<EncodingKind>,
+        embedded: bool,
+        init_key: String,
+        init_expected: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("输入或粘贴待处理文本…")
-                .default_value(init_text.clone())
+                .default_value(init_text)
         });
-        let expected_hash =
-            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴期望哈希值自动比对…"));
+        let expected_hash = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴期望哈希值自动比对…")
+                .default_value(init_expected)
+        });
         let cipher_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("请输入或随机生成密钥")
                 .masked(true)
+                .default_value(init_key)
         });
-        let cipher_iv = cx.new(|cx| InputState::new(window, cx).placeholder("仅解密旧密文时填写"));
-
-        let sub_in = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+        let sub_in = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.inline_err = None;
-                this.output.clear();
-                this.recompute_auto(cx);
+                this.clear_output();
+                this.recompute_auto(window, cx);
             }
         });
         let sub_exp = cx.subscribe_in(&expected_hash, window, |_, _, ev: &InputEvent, _, cx| {
@@ -94,50 +136,78 @@ impl CryptoView {
         });
 
         let mut subscriptions = vec![sub_in, sub_exp];
-        for field in [&cipher_key, &cipher_iv] {
-            subscriptions.push(cx.subscribe_in(
-                field,
-                window,
-                |this, _, ev: &InputEvent, _, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        this.inline_err = None;
-                        this.output.clear();
-                        this.overwrite_key_until = None;
-                        cx.notify();
-                    }
-                },
-            ));
+        if initial_tab == 3 {
+            subscriptions.push(cx.observe_global::<Theme>(|view, cx| {
+                if let Some(Ok(output)) = &view.jwt_decoded {
+                    output.highlight_json(cx);
+                }
+            }));
         }
+        subscriptions.push(cx.subscribe_in(
+            &cipher_key,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.inline_err = None;
+                    this.clear_output();
+                    this.overwrite_key_until = None;
+                    cx.notify();
+                }
+            },
+        ));
         let mut view = Self {
             embedded,
             tab: initial_tab.min(3),
             input,
             output: String::new(),
+            output_field: None,
             inline_err: None,
             enc_kind: initial_enc.unwrap_or(EncodingKind::Base64),
             hash: HashState::default(),
             hash_task: None,
+            hash_cancel: None,
+            picking_file: false,
             expected_hash,
             cipher_kind: CipherKind::Aes128Gcm,
             cipher_fmt: BinaryFormat::Base64,
+            cipher_key_enc: KeyEncoding::Hex,
             cipher_key,
-            cipher_iv,
             overwrite_key_until: None,
             jwt_decoded: None,
             toast: ToastState::default(),
             _subs: subscriptions,
         };
-        view.recompute_auto(cx);
+        view.recompute_auto(window, cx);
         view.focus_input(window, cx);
         view
     }
 
-    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == 1 && self.hash.path().is_some() {
             self.expected_hash.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         }
+    }
+
+    fn set_output(&mut self, value: String) {
+        self.output_field = None;
+        wipe_string(&mut self.output);
+        self.output = value;
+    }
+
+    fn clear_output(&mut self) {
+        // Typing into an input with no result should not recreate its empty output editor.
+        if !self.output.is_empty() {
+            self.set_output(String::new());
+        }
+    }
+
+    pub(super) fn cancel_hash_task(&mut self) {
+        if let Some(flag) = self.hash_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.hash_task = None;
     }
 
     pub fn detach(&self, cx: &App) -> super::ToolBuilder {
@@ -147,22 +217,19 @@ impl CryptoView {
         let error = self.inline_err.clone();
         let hash = self.hash.clone();
         let expected = self.expected_hash.read(cx).value().to_string();
-        let (cipher, fmt) = (self.cipher_kind, self.cipher_fmt);
+        let (cipher, fmt, key_enc) = (self.cipher_kind, self.cipher_fmt, self.cipher_key_enc);
         let key = self.cipher_key.read(cx).value().to_string();
-        let iv = self.cipher_iv.read(cx).value().to_string();
         Box::new(move |window, cx| {
-            cx.new(|cx| {
-                let mut view = Self::new(tab, Some(input), Some(enc), false, window, cx);
-                view.output = output;
-                view.inline_err = error;
+            let page = cx.new(|cx| {
+                // Populate inputs via `default_value` before subscribing so no queued
+                // `InputEvent::Change` can clear the detached output or error.
+                let mut view =
+                    Self::new_with_fields(tab, input, Some(enc), false, key, expected, window, cx);
                 view.cipher_kind = cipher;
                 view.cipher_fmt = fmt;
-                view.cipher_key
-                    .update(cx, |s, cx| s.set_value(key, window, cx));
-                view.cipher_iv
-                    .update(cx, |s, cx| s.set_value(iv, window, cx));
-                view.expected_hash
-                    .update(cx, |s, cx| s.set_value(expected, window, cx));
+                view.cipher_key_enc = key_enc;
+                view.set_output(output);
+                view.inline_err = error;
                 if let Some(path) = hash.path() {
                     if hash.pending {
                         view.hash_file(path.to_owned(), cx);
@@ -172,51 +239,49 @@ impl CryptoView {
                 }
                 view.focus_input(window, cx);
                 view
-            })
-            .into()
+            });
+            CryptoTabs::wrap(page, cx)
         })
     }
 
-    pub fn activate_tab(
+    fn activate(
         &mut self,
-        tab: usize,
         initial: Option<String>,
         initial_enc: Option<EncodingKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tab != tab
-            || initial.is_some()
-            || initial_enc.is_some_and(|enc| enc != self.enc_kind)
-        {
-            self.output.clear();
+        if initial.is_some() || initial_enc.is_some_and(|enc| enc != self.enc_kind) {
+            self.clear_output();
+            self.inline_err = None;
         }
-        self.tab = tab.min(3);
-        self.inline_err = None;
         if let Some(enc) = initial_enc {
             self.enc_kind = enc;
         }
         if let Some(txt) = initial
             && !txt.is_empty()
         {
-            self.hash_task = None;
+            self.cancel_hash_task();
             self.hash.reset();
             self.input.update(cx, |s, cx| s.set_value(txt, window, cx));
+            self.recompute_auto(window, cx);
+        } else if self.tab == 3 {
+            self.recompute_auto(window, cx);
         }
-        self.recompute_auto(cx);
         self.focus_input(window, cx);
+        cx.notify();
     }
 
     fn paste_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match read_text_from_clipboard() {
             Ok(txt) if !txt.is_empty() => {
-                self.hash_task = None;
+                self.cancel_hash_task();
                 self.hash.reset();
                 self.inline_err = None;
-                self.output.clear();
+                self.clear_output();
                 self.input.update(cx, |s, cx| s.set_value(txt, window, cx));
                 if self.tab == 1 || self.tab == 3 {
-                    self.recompute_auto(cx);
+                    self.recompute_auto(window, cx);
                 } else {
                     cx.notify();
                 }
@@ -227,32 +292,22 @@ impl CryptoView {
 
     fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.output.clear();
+        self.clear_output();
         self.inline_err = None;
         if self.tab == 1 || self.tab == 3 {
-            self.recompute_auto(cx);
+            self.recompute_auto(window, cx);
         } else {
             cx.notify();
         }
     }
 
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let id = self.toast.show(kind, msg);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            smol::Timer::after(Duration::from_millis(2800)).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.toast.dismiss_if(id) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.toast.show_timed(kind, msg, cx, |v| &mut v.toast);
     }
 
-    fn recompute_auto(&mut self, cx: &mut Context<Self>) {
+    fn recompute_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == 1 && self.hash.path().is_none() {
-            self.hash_task = None;
+            self.cancel_hash_task();
             self.hash.reset();
             let raw = self.input.read(cx).value().to_string();
             if raw.len() > 32 * 1024 {
@@ -277,7 +332,11 @@ impl CryptoView {
             if raw.trim().is_empty() {
                 self.jwt_decoded = None;
             } else {
-                self.jwt_decoded = Some(decode_jwt(&raw).map_err(|e| e.to_string()));
+                self.jwt_decoded = Some(
+                    decode_jwt(&raw)
+                        .map(|decoded| jwt::JwtOutput::new(decoded, window, cx))
+                        .map_err(|e| e.to_string()),
+                );
             }
         }
         cx.notify();
@@ -290,20 +349,28 @@ impl CryptoView {
             0 => Ok(encode_text(self.enc_kind, &input)),
             2 => {
                 let key = self.cipher_key.read(cx).value();
-                if reverse {
-                    let iv = self.cipher_iv.read(cx).value();
-                    decrypt_symmetric(self.cipher_kind, &input, &key, &iv, self.cipher_fmt)
+                let transform = if reverse {
+                    decrypt_symmetric
                 } else {
-                    encrypt_with_fresh_iv(self.cipher_kind, &input, &key, self.cipher_fmt)
-                }
+                    encrypt_with_fresh_iv
+                };
+                transform(
+                    self.cipher_kind,
+                    &input,
+                    &key,
+                    self.cipher_key_enc,
+                    self.cipher_fmt,
+                )
             }
             _ => return,
         };
-        self.output.clear();
         self.inline_err = None;
         match result {
-            Ok(output) => self.output = output,
-            Err(error) => self.inline_err = Some(error.to_string()),
+            Ok(output) => self.set_output(output),
+            Err(error) => {
+                self.clear_output();
+                self.inline_err = Some(error.to_string());
+            }
         }
         cx.notify();
     }
@@ -316,7 +383,7 @@ impl CryptoView {
         let prev_in = self.input.read(cx).value().to_string();
         self.input
             .update(cx, |s, cx| s.set_value(next_in, window, cx));
-        self.output = prev_in;
+        self.set_output(prev_in);
         self.inline_err = None;
         cx.notify();
     }
@@ -331,8 +398,8 @@ impl CryptoView {
         }
     }
 
-    fn render_input_card(&self, title: &'static str, p: Palette, cx: &mut Context<Self>) -> Div {
-        surface_card(&p)
+    fn render_input_card(&self, title: &'static str, p: &Palette, cx: &mut Context<Self>) -> Div {
+        surface_card(p)
             .p_0()
             .flex_1()
             .min_h(px(110.))
@@ -346,14 +413,14 @@ impl CryptoView {
                     .pr(px(8.))
                     .border_b_1()
                     .border_color(p.border_subtle)
-                    .child(section_label(title, &p))
+                    .child(section_label(title, p))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(2.))
                             .child(
-                                apple_ghost_btn("paste-in", "粘贴", &p)
+                                apple_ghost_btn("paste-in", "粘贴", p)
                                     .h(px(24.))
                                     .px(px(8.))
                                     .text_size(px(TEXT_XS))
@@ -362,7 +429,7 @@ impl CryptoView {
                                     })),
                             )
                             .child(
-                                apple_ghost_btn("clr-in", "清空", &p)
+                                apple_ghost_btn("clr-in", "清空", p)
                                     .h(px(24.))
                                     .px(px(8.))
                                     .text_size(px(TEXT_XS))
@@ -383,15 +450,21 @@ impl CryptoView {
     }
 
     fn render_output_card(
-        &self,
+        &mut self,
         title: &'static str,
-        value: String,
-        p: Palette,
+        p: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let is_empty = value.is_empty();
-        let val_cp = value.clone();
-        surface_card(&p)
+        // Keep the selection across redraws, but never reuse a previous result's editor history.
+        let field = self.output_field.get_or_insert_with(|| {
+            cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("结果将显示在这里")
+                    .default_value(self.output.as_str())
+            })
+        });
+        surface_card(p)
             .p_0()
             .flex_1()
             .min_h(px(110.))
@@ -405,48 +478,43 @@ impl CryptoView {
                     .pr(px(8.))
                     .border_b_1()
                     .border_color(p.border_subtle)
-                    .child(section_label(title, &p))
+                    .child(section_label(title, p))
                     .child(
-                        apple_ghost_btn("cp-out", "复制", &p)
+                        apple_ghost_btn("cp-out", "复制", p)
                             .h(px(24.))
                             .px(px(8.))
                             .text_size(px(TEXT_XS))
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.copy_with_toast("结果", &val_cp, cx);
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.copy_with_toast("结果", &t.output.clone(), cx);
                             })),
                     ),
             )
             .child(
                 div()
-                    .id("crypto-out-scroll")
+                    .id("crypto-output")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(14.))
-                    .py(px(10.))
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(6.))
                     .font_family(font_mono())
                     .text_size(px(TEXT_SM + 0.5))
-                    .text_color(if is_empty { p.text_placeholder } else { p.text })
-                    .child(if is_empty {
-                        "结果将显示在这里".to_string()
-                    } else {
-                        value
-                    }),
+                    .text_color(p.text)
+                    .child(readonly_output(field, title).h_full())
+                    .test_support(),
             )
     }
 }
 
 impl Render for CryptoView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let body = match self.tab {
-            0 => self.render_encoding_view(p, cx),
-            1 => self.render_hash_view(p, cx),
-            2 => self.render_cipher_view(p, cx),
-            _ => self.render_jwt_view(p, cx),
+            0 => self.render_encoding_view(&p, window, cx),
+            1 => self.render_hash_view(&p, window, cx),
+            2 => self.render_cipher_view(&p, window, cx),
+            _ => self.render_jwt_view(&p, cx),
         };
-        let _ = SPACE_1;
-
         div()
             .relative()
             .flex()
@@ -474,39 +542,139 @@ impl Render for CryptoView {
                 }
                 cx.stop_propagation();
             }))
-            .when(!self.embedded, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(p.border_subtle)
-                        .child(
-                            TabBar::new("crypto-det-tabs")
-                                .segmented()
-                                .small()
-                                .selected_index(self.tab)
-                                .on_click(cx.listener(|this, idx: &usize, w, cx| {
-                                    this.activate_tab(*idx, None, None, w, cx);
-                                }))
-                                .child(Tab::new().label("编解码"))
-                                .child(Tab::new().label("哈希校验"))
-                                .child(Tab::new().label("对称加密"))
-                                .child(Tab::new().label("JWT 解析")),
-                        ),
-                )
-            })
             .child(div().flex_1().min_h_0().child(body))
-            .when_some(self.toast.active().cloned(), |el, t| {
-                el.child(render_toast_overlay(&t, 62.0, &p))
+            .when_some(self.toast.active(), |el, t| {
+                el.child(render_toast_overlay(t, 62.0, &p))
             })
     }
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod interaction_tests {
-    use crate::ui_tests::{app, render};
+    use crate::ui_tests::{app, check_readonly_result, render};
+    use gpui_kit::{px, size, test::TestWindowExt};
+
+    #[test]
+    fn transform_outputs_are_selectable_readonly_and_refresh_on_swap() {
+        for tab in [0, 2] {
+            let mut app = app();
+            let input = "SunTools · 示例输入";
+            let (view, cx) = render(&mut app, |w, cx| {
+                let mut v = super::CryptoView::new(tab, Some(input.into()), None, true, w, cx);
+                if tab == 0 {
+                    v.transform(false, cx);
+                } else {
+                    v.set_output("sample output\n只读结果".into());
+                }
+                v
+            });
+            cx.simulate_resize(size(px(752.), px(590.)));
+            let (bounds, expected) = cx.update(|w, cx| {
+                w.render_frame(cx);
+                (
+                    w.find("crypto-output").bounds(),
+                    view.read(cx).output.clone(),
+                )
+            });
+            check_readonly_result(cx, bounds, &expected);
+            cx.update(|w, cx| {
+                view.update(cx, |v, cx| v.swap_io(w, cx));
+                w.render_frame(cx);
+                let v = view.read(cx);
+                assert_eq!(v.input.read(cx).value().as_str(), expected);
+                assert_eq!(
+                    v.output_field.as_ref().unwrap().read(cx).value().as_str(),
+                    input
+                );
+                v.input.clone().update(cx, |s, cx| s.focus(w, cx));
+            });
+            cx.simulate_input("!");
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                let v = view.read(cx);
+                assert!(v.input.read(cx).value().contains('!'));
+                assert!(v.output_field.as_ref().unwrap().read(cx).value().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn each_hash_digest_supports_partial_and_full_copy_and_updates_with_input() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::CryptoView::new(1, Some("SunTools".into()), None, true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(740.)));
+        let digests = cx.update(|_, cx| view.read(cx).hash.digests.clone());
+        assert_eq!(digests.len(), 6);
+        for (i, (_, digest)) in digests.iter().enumerate() {
+            let bounds = cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.find(("hash-output", i)).bounds()
+            });
+            check_readonly_result(cx, bounds, digest);
+        }
+        cx.update(|w, cx| {
+            view.read(cx)
+                .input
+                .clone()
+                .update(cx, |s, cx| s.focus(w, cx))
+        });
+        cx.simulate_input("!");
+        let (bounds, updated) = cx.update(|w, cx| {
+            w.render_frame(cx);
+            (
+                w.find(("hash-output", 0usize)).bounds(),
+                view.read(cx).hash.digests[0].1.clone(),
+            )
+        });
+        assert_ne!(digests[0].1, updated);
+        check_readonly_result(cx, bounds, &updated);
+    }
+
+    #[test]
+    fn detaching_one_crypto_page_preserves_the_other_drafts() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            let mut cache = super::CryptoTabs::default();
+            cache
+                .activate(0, Some("abc".into()), None, true, w, cx)
+                .update(cx, |page, cx| page.transform(false, cx));
+            cache.activate(3, Some("jwt-draft".into()), None, true, w, cx);
+            cache
+        });
+        let build = cx.update(|_, cx| {
+            view.update(cx, |cache, cx| {
+                let page = cache.get(3).unwrap();
+                let build = page.read(cx).detach(cx);
+                cache.release(page.entity_id());
+                assert!(cache.get(3).is_none());
+                assert_eq!(cache.get(0).unwrap().read(cx).output, "YWJj");
+                build
+            })
+        });
+        let (shell, cx) = render(&mut app, |w, cx| {
+            crate::views::DetachedToolShell::new(build, w, cx)
+        });
+        cx.update(|w, cx| {
+            let detached = shell
+                .read(cx)
+                .inner
+                .clone()
+                .downcast::<super::CryptoTabs>()
+                .ok()
+                .unwrap();
+            detached.update(cx, |tabs, cx| {
+                assert_eq!(tabs.current(), 3);
+                assert!(tabs.get(0).is_none());
+                let encoding = tabs.activate(0, None, None, false, w, cx);
+                assert!(encoding.read(cx).input.read(cx).value().is_empty());
+                let jwt = tabs.activate(3, None, None, false, w, cx);
+                assert_eq!(jwt.read(cx).input.read(cx).value().as_str(), "jwt-draft");
+            });
+        });
+    }
+
     #[test]
     fn detach_keeps_key_and_cipher_output_in_memory() {
         let mut app = app();
@@ -519,7 +687,8 @@ mod interaction_tests {
                 t.cipher_key
                     .update(cx, |s, cx| s.set_value("example", w, cx));
                 t.cipher_kind = super::CipherKind::Aes256Gcm;
-                t.output = "result".into();
+                t.cipher_key_enc = super::KeyEncoding::Utf8;
+                t.set_output("result".into());
                 t.detach(cx)
             })
         });
@@ -531,11 +700,14 @@ mod interaction_tests {
                 .read(cx)
                 .inner
                 .clone()
-                .downcast::<super::CryptoView>()
+                .downcast::<super::CryptoTabs>()
                 .ok()
                 .unwrap();
-            let t = entity.read(cx);
+            let tabs = entity.read(cx);
+            assert!(tabs.get(3).is_none());
+            let t = tabs.get(2).unwrap().read(cx);
             assert_eq!(t.cipher_kind, super::CipherKind::Aes256Gcm);
+            assert_eq!(t.cipher_key_enc, super::KeyEncoding::Utf8);
             assert_eq!(t.cipher_key.read(cx).value().to_string(), "example");
             assert_eq!(t.output, "result");
         });

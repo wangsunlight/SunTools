@@ -1,78 +1,26 @@
 use super::*;
 
 impl LauncherView {
-    pub(super) fn execute_home_action(
-        &mut self,
-        action: HomeAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            HomeAction::Json => self.open_tool(ActiveTool::Json { initial: None }, window, cx),
-            HomeAction::Screenshot => {
-                let state = cx.global::<AppState>().clone();
-                self.hide_self(false, false, window, cx);
-                state.emit(AppEvent::StartScreenshot);
-            }
-            HomeAction::Files => self.open_tool(
-                ActiveTool::Files {
-                    initial_query: None,
-                },
-                window,
-                cx,
-            ),
-            HomeAction::Timestamp => {
-                self.open_tool(ActiveTool::Timestamp { initial: None }, window, cx)
-            }
-            HomeAction::Crypto => self.open_tool(
-                ActiveTool::Crypto {
-                    initial_tab: 0,
-                    initial: None,
-                    initial_enc: None,
-                },
-                window,
-                cx,
-            ),
-            HomeAction::Regex => self.open_tool(
-                ActiveTool::Regex {
-                    pattern: None,
-                    text: None,
-                },
-                window,
-                cx,
-            ),
-            HomeAction::Diff => self.open_tool(
-                ActiveTool::Diff {
-                    left: None,
-                    right: None,
-                    json_mode: false,
-                },
-                window,
-                cx,
-            ),
-            HomeAction::QrHint => {
-                self.search_input
-                    .update(cx, |s, cx| s.set_value("qr ", window, cx));
-                self.on_query_change("qr ".into(), window, cx);
-                self.search_input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            HomeAction::ColorHint => {
-                self.search_input
-                    .update(cx, |s, cx| s.set_value("#2563EB", window, cx));
-                self.on_query_change("#2563EB".into(), window, cx);
-                self.search_input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            HomeAction::Settings => self.open_tool(ActiveTool::Settings, window, cx),
-            HomeAction::App(item) => self.execute_item(*item, false, window, cx),
+    fn tool_for_item(&self, item: &SearchItem) -> Option<ActiveTool> {
+        if !item.opens_tool_view() {
+            return None;
         }
+        let mut tool = ActiveTool::from_feature(item)?;
+        // Restore the last tab only for the generic entry, never an explicit route.
+        if item.plugin_id == "builtin.crypto"
+            && item.feature_code == "crypto.main"
+            && let ActiveTool::Crypto {
+                initial_tab,
+                initial: None,
+                initial_enc: None,
+            } = &mut tool
+        {
+            *initial_tab = self.tool_cache.crypto.current();
+        }
+        Some(tool)
     }
 
-    pub(super) fn execute_selected(
-        &mut self,
-        secondary: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tool.is_some() || self.onboarding.is_some() {
             return;
         }
@@ -83,22 +31,28 @@ impl LauncherView {
             return;
         }
         if self.query.trim().is_empty() {
-            if self.clip_selected
-                && let Some(s) = self.clipboard_suggestion.clone()
-            {
-                self.run_clipboard_action(s.primary, s.raw_text, window, cx);
-                return;
-            }
-            let tiles = self.home_tiles(cx);
-            if let Some(tile) = tiles.get(self.selected.min(tiles.len().saturating_sub(1))) {
-                self.execute_home_action(tile.action.clone(), window, cx);
+            match self.home_focus {
+                HomeFocus::Clipboard => {
+                    if let Some(s) = &self.clipboard_suggestion {
+                        self.run_clipboard_action(s.source_fingerprint, false, window, cx);
+                    }
+                }
+                HomeFocus::Tile(idx) => {
+                    let state = cx.global::<AppState>();
+                    if let Some(tile) = state.home_tile_at(idx).or_else(|| {
+                        // The previous selection may have disappeared during a rescan.
+                        state.home_tile_at(state.home_tile_count().checked_sub(1)?)
+                    }) {
+                        self.execute_item(tile, window, cx);
+                    }
+                }
             }
             return;
         }
         let Some(item) = self.results.get(self.selected).cloned() else {
             return;
         };
-        self.execute_item(item, secondary, window, cx);
+        self.execute_item(item, window, cx);
     }
 
     pub(super) fn execute_index(
@@ -111,48 +65,42 @@ impl LauncherView {
             return;
         }
         if self.query.trim().is_empty() {
-            let tiles = self.home_tiles(cx);
-            if let Some(tile) = tiles.get(idx) {
-                self.clip_selected = false;
-                self.selected = idx;
-                self.execute_home_action(tile.action.clone(), window, cx);
+            if let Some(tile) = cx.global::<AppState>().home_tile_at(idx) {
+                self.home_focus = HomeFocus::Tile(idx);
+                self.execute_item(tile, window, cx);
             }
             return;
         }
         if let Some(item) = self.results.get(idx).cloned() {
             self.selected = idx;
-            self.execute_item(item, false, window, cx);
+            self.execute_item(item, window, cx);
         }
     }
 
     pub(super) fn execute_item(
         &mut self,
         item: SearchItem,
-        secondary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let state = cx.global::<AppState>().clone();
         self.action_menu = None;
 
-        if let Some(qr_text) = item.payload.get("qr_text").and_then(|v| v.as_str()) {
-            match suntools_tools::qr_tool::generate_qr_rgba(qr_text, 8, 2) {
-                Ok(img) => match copy_image_to_clipboard(&img) {
-                    Ok(()) => {
-                        state.engine.record_use(&item.id);
-                        self.show_toast(ToastKind::Success, "已复制二维码图片", cx);
-                    }
-                    Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
-                },
-                Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
-            }
+        if item.id == "tool:settings" || item.plugin_id == "builtin.settings" {
+            self.open_tool(ActiveTool::Settings, window, cx);
             return;
         }
 
-        if let Some(val) = item.inline_result.clone() {
+        if let Some(qr_text) = item.qr_text() {
+            Self::ensure_qr_preview(&mut self.qr_cache, qr_text, cx);
+            self.copy_ready_qr(&item.id, cx);
+            return;
+        }
+
+        if item.kind == ItemKind::Inline {
+            let val = item.title;
             match copy_text_to_clipboard(&val) {
                 Ok(()) => {
-                    self.dismissed_clipboard = Some(val.clone());
                     state.engine.record_use(&item.id);
                     let short: String = if val.chars().count() > 28 {
                         format!("{}…", val.chars().take(28).collect::<String>())
@@ -166,149 +114,189 @@ impl LauncherView {
             return;
         }
 
+        if item.opens_tool_view()
+            && let Some(spec) = suntools_plugin::builtin::entry(&item.plugin_id, &item.feature_code)
+            && spec.route == suntools_plugin::builtin::ToolRoute::Color
+        {
+            state.engine.record_use(&item.id);
+            self.fill_query_prefix("#2563EB", window, cx);
+            return;
+        }
         if item.plugin_id == "builtin.screenshot" {
             state.engine.record_use(&item.id);
-            self.hide_self(false, false, window, cx);
+            self.hide_self(false, window, cx);
             state.emit(AppEvent::StartScreenshot);
             return;
         }
 
-        if item.opens_tool_view()
-            && let Some(tool) = ActiveTool::from_feature(&item.plugin_id, &item.payload)
-        {
+        if let Some(tool) = self.tool_for_item(&item) {
             state.engine.record_use(&item.id);
             self.open_tool(tool, window, cx);
             return;
         }
 
-        if item.kind == ItemKind::File {
-            if let Some(path_str) = item.payload.get("path").and_then(|v| v.as_str()) {
-                state.engine.record_use(&item.id);
-                let res = if secondary {
-                    suntools_platform::reveal_in_file_manager(std::path::Path::new(path_str))
-                } else {
-                    suntools_platform::open_target(path_str)
-                };
-                match res {
-                    Ok(()) => self.hide_self(false, false, window, cx),
-                    Err(err) => self.show_toast(ToastKind::Error, format!("打开失败：{err}"), cx),
-                }
-            }
-            return;
-        }
-
         if let Some(action_val) = item.payload.get("system_action") {
-            let needs_confirm = item
-                .payload
-                .get("confirm")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if needs_confirm && self.pending_confirm_id.as_deref() != Some(&item.id) {
-                self.pending_confirm_id = Some(item.id.clone());
-                cx.notify();
+            let Ok(action) = serde_json::from_value::<SystemAction>(action_val.clone()) else {
                 return;
-            }
-            self.pending_confirm_id = None;
-            if let Ok(action) = serde_json::from_value::<SystemAction>(action_val.clone()) {
-                state.engine.record_use(&item.id);
-                match suntools_platform::execute_system_action(action) {
-                    Ok(()) => self.hide_self(false, false, window, cx),
-                    Err(err) => self.show_toast(ToastKind::Error, format!("执行失败：{err}"), cx),
-                }
+            };
+            if item.payload.get("confirm").and_then(|v| v.as_bool()) == Some(true)
+                || matches!(
+                    action,
+                    SystemAction::Shutdown | SystemAction::Restart | SystemAction::EmptyTrash
+                )
+            {
+                // Only a separate confirmation gesture can execute this action.
+                let since = std::time::Instant::now();
+                self.pending_confirm = Some(PendingConfirmation {
+                    id: item.id,
+                    action,
+                    since,
+                });
+                cx.spawn(async move |this, cx| {
+                    smol::Timer::after(CONFIRM_TIMEOUT).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .pending_confirm
+                            .as_ref()
+                            .is_some_and(|p| p.since == since)
+                        {
+                            this.pending_confirm = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+            } else {
+                self.run_system_action(&item.id, action, window, cx);
             }
             return;
         }
 
-        if let Some(target) = item.payload.get("open").and_then(|v| v.as_str()) {
-            state.engine.record_use(&item.id);
-            match suntools_platform::open_target(target) {
-                Ok(()) => self.hide_self(false, false, window, cx),
-                Err(err) => self.show_toast(ToastKind::Error, format!("启动失败：{err}"), cx),
+        if let Some(target) = item.open_target() {
+            self.finish_launch(
+                &item.id,
+                suntools_platform::open_target(target),
+                "启动失败",
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn fill_query_prefix(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.suppress_query_change = true;
+        self.search_input
+            .update(cx, |s, cx| s.set_value(value, window, cx));
+        self.suppress_query_change = false;
+        self.on_query_change(value.into(), window, cx);
+        self.focus_search(window, cx);
+    }
+
+    pub(super) fn confirm_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_confirm.take() {
+            cx.notify();
+            if pending.since.elapsed() < CONFIRM_TIMEOUT
+                && self
+                    .results
+                    .get(self.selected)
+                    .is_some_and(|item| item.id == pending.id)
+            {
+                self.run_system_action(&pending.id, pending.action, window, cx);
             }
         }
     }
 
-    pub(super) fn open_action_menu(&mut self, item: SearchItem, cx: &mut Context<Self>) {
-        let cfg = cx.global::<AppState>().config();
+    fn run_system_action(
+        &mut self,
+        id: &str,
+        action: SystemAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        let result: anyhow::Result<()> = {
+            self.executed_actions.push(action);
+            Ok(())
+        };
+        #[cfg(not(test))]
+        let result = suntools_platform::execute_system_action(action);
+        self.finish_launch(id, result, "执行失败", window, cx);
+    }
+
+    fn finish_launch(
+        &mut self,
+        id: &str,
+        result: anyhow::Result<()>,
+        failure: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => {
+                cx.global::<AppState>().engine.record_use(id);
+                self.hide_self(false, window, cx);
+            }
+            Err(err) => self.show_toast(ToastKind::Error, format!("{failure}：{err}"), cx),
+        }
+    }
+
+    pub(super) fn open_action_menu(
+        &mut self,
+        item: SearchItem,
+        anchor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         let mut options = Vec::new();
+        let open_label = if item.kind == ItemKind::Inline {
+            "复制结果"
+        } else if item.kind == ItemKind::System {
+            "执行命令"
+        } else {
+            "打开"
+        };
         options.push(ActionOption {
-            label: if item.kind == ItemKind::Inline {
-                "复制结果".into()
-            } else if item.kind == ItemKind::System {
-                "执行命令".into()
-            } else {
-                "打开".into()
-            },
+            label: open_label.into(),
             icon: LucideIcon::ArrowRight,
             kind: ActionKind::Open,
         });
 
-        let is_virtual = item
-            .payload
-            .get("is_virtual")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let path_str = item
-            .payload
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let open_str = item
-            .payload
-            .get("open")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-
-        if item.kind == ItemKind::App && !is_virtual {
-            if cfg!(target_os = "windows")
-                && let Some(target) = open_str.clone()
-            {
+        if item.kind == ItemKind::App && item.open_target().is_some() {
+            if cfg!(target_os = "windows") {
                 options.push(ActionOption {
-                    label: "以管理员身份运行".into(),
+                    label: "以管理员身份打开".into(),
                     icon: LucideIcon::Shield,
-                    kind: ActionKind::RunAsAdmin(target),
+                    kind: ActionKind::RunAsAdmin,
                 });
             }
-            if let Some(p) = path_str.clone() {
+            if item.payload.get("is_virtual").and_then(|v| v.as_bool()) != Some(true) {
                 options.push(ActionOption {
-                    label: "打开所在目录".into(),
+                    label: "在文件管理器中定位".into(),
                     icon: LucideIcon::FolderOpen,
-                    kind: ActionKind::RevealInFolder(p.clone()),
+                    kind: ActionKind::RevealInFolder,
                 });
                 options.push(ActionOption {
                     label: "复制路径".into(),
                     icon: LucideIcon::Copy,
-                    kind: ActionKind::CopyText(p),
+                    kind: ActionKind::CopyPath,
                 });
             }
-        } else if item.kind == ItemKind::File
-            && let Some(p) = path_str
-        {
+        } else if let Some(text) = item.qr_text() {
             options.push(ActionOption {
-                label: "在文件管理器中定位".into(),
-                icon: LucideIcon::FolderOpen,
-                kind: ActionKind::RevealInFolder(p.clone()),
+                label: "在独立窗口中打开".into(),
+                icon: LucideIcon::ExternalLink,
+                kind: ActionKind::OpenDetached(ActiveTool::Qr {
+                    initial: Some(text.into()),
+                    scan: false,
+                }),
             });
+        } else if item.id == "tool:settings" || item.plugin_id == "builtin.settings" {
             options.push(ActionOption {
-                label: "复制路径".into(),
-                icon: LucideIcon::Copy,
-                kind: ActionKind::CopyText(p.clone()),
+                label: "在独立窗口中打开".into(),
+                icon: LucideIcon::ExternalLink,
+                kind: ActionKind::OpenDetached(ActiveTool::Settings),
             });
-            if !item
-                .payload
-                .get("is_dir")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                options.push(ActionOption {
-                    label: "复制文件内容（文本/图片）".into(),
-                    icon: LucideIcon::ClipboardCopy,
-                    kind: ActionKind::CopyFileContent(p),
-                });
-            }
-        } else if item.opens_tool_view()
-            && let Some(tool) = ActiveTool::from_feature(&item.plugin_id, &item.payload)
-        {
+        } else if let Some(tool) = self.tool_for_item(&item) {
             options.push(ActionOption {
                 label: "在独立窗口中打开".into(),
                 icon: LucideIcon::ExternalLink,
@@ -317,7 +305,10 @@ impl LauncherView {
         }
 
         if let Some(pk) = pin_key_for_item(&item) {
-            let is_pinned = cfg.pinned_home_items.contains(&pk);
+            let is_pinned = cx
+                .global::<AppState>()
+                .engine
+                .with_config(|cfg| cfg.pinned_home_items.contains(&pk));
             options.push(ActionOption {
                 label: if is_pinned {
                     "取消固定到首页".into()
@@ -333,12 +324,12 @@ impl LauncherView {
             });
         }
 
-        self.selection_moved = true;
-        self.pending_confirm_id = None;
+        self.pending_confirm = None;
         self.action_menu = Some(ActionMenuState {
             item,
             options,
             selected: 0,
+            anchor,
         });
         cx.notify();
     }
@@ -352,68 +343,46 @@ impl LauncherView {
     ) {
         self.action_menu = None;
         match kind {
-            ActionKind::Open => self.execute_item(item.clone(), false, window, cx),
-            ActionKind::RunAsAdmin(target) => {
-                match suntools_platform::open_target_as_admin(&target) {
-                    Ok(()) => self.hide_self(false, false, window, cx),
-                    Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
-                }
+            ActionKind::Open => self.execute_item(item.clone(), window, cx),
+            ActionKind::RunAsAdmin => {
+                let Some(target) = item.open_target() else {
+                    return;
+                };
+                self.finish_launch(
+                    &item.id,
+                    suntools_platform::open_target_as_admin(target),
+                    "管理员启动失败",
+                    window,
+                    cx,
+                );
             }
-            ActionKind::RevealInFolder(p) => {
-                match suntools_platform::reveal_in_file_manager(std::path::Path::new(&p)) {
-                    Ok(()) => self.hide_self(false, false, window, cx),
+            ActionKind::RevealInFolder => {
+                let Some(target) = item.open_target() else {
+                    return;
+                };
+                match suntools_platform::reveal_in_file_manager(std::path::Path::new(target)) {
+                    Ok(()) => self.hide_self(false, window, cx),
                     Err(err) => self.show_toast(ToastKind::Error, format!("定位失败：{err}"), cx),
                 }
             }
-            ActionKind::CopyText(txt) => match copy_text_to_clipboard(&txt) {
-                Ok(()) => self.show_toast(ToastKind::Success, "已复制", cx),
-                Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
-            },
-            ActionKind::CopyFileContent(p) => {
-                let path = std::path::Path::new(&p);
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if matches!(
-                    ext.as_str(),
-                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
-                ) {
-                    match image::open(path).map(|i| i.to_rgba8()) {
-                        Ok(img) => match copy_image_to_clipboard(&img) {
-                            Ok(()) => self.show_toast(ToastKind::Success, "已复制图片内容", cx),
-                            Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
-                        },
-                        Err(err) => {
-                            self.show_toast(ToastKind::Error, format!("读取图片失败：{err}"), cx)
-                        }
+            ActionKind::CopyPath => {
+                let Some(target) = item.open_target() else {
+                    return;
+                };
+                match copy_text_to_clipboard(target) {
+                    Ok(()) => {
+                        self.show_toast(ToastKind::Success, "已复制", cx);
                     }
-                } else {
-                    match std::fs::metadata(path) {
-                        Ok(m) if m.len() <= 2 * 1024 * 1024 => {
-                            match std::fs::read_to_string(path) {
-                                Ok(txt) => match copy_text_to_clipboard(&txt) {
-                                    Ok(()) => {
-                                        self.show_toast(ToastKind::Success, "已复制文本内容", cx)
-                                    }
-                                    Err(err) => {
-                                        self.show_toast(ToastKind::Error, format!("{err}"), cx)
-                                    }
-                                },
-                                Err(_) => {
-                                    self.show_toast(ToastKind::Info, "该文件不是纯 UTF-8 文本", cx)
-                                }
-                            }
-                        }
-                        Ok(_) => self.show_toast(ToastKind::Info, "文件超过 2 MB，请先打开", cx),
-                        Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
-                    }
+                    Err(err) => self.show_toast(ToastKind::Error, format!("{err}"), cx),
                 }
             }
             ActionKind::OpenDetached(tool) => {
-                window_manager::open_detached_tool(tool, cx);
-                self.hide_self(false, false, window, cx);
+                if matches!(tool, ActiveTool::Settings) {
+                    window_manager::open_settings_window(cx);
+                    self.hide_self(false, window, cx);
+                } else {
+                    self.open_or_detach_tool(tool, window, cx);
+                }
             }
             ActionKind::TogglePin(pk) => {
                 let st = cx.global::<AppState>().clone();
@@ -422,10 +391,10 @@ impl LauncherView {
                     cfg.pinned_home_items.remove(pos);
                     "已取消固定到首页"
                 } else {
-                    if cfg.pinned_home_items.len() >= 12 {
-                        cfg.pinned_home_items.pop();
+                    if let Err(err) = cfg.pin_home_item(&pk) {
+                        self.show_toast(ToastKind::Error, err.to_string(), cx);
+                        return;
                     }
-                    cfg.pinned_home_items.push(pk);
                     "已固定到首页"
                 };
                 if let Err(err) = st.save_config(cfg, cx) {
@@ -435,5 +404,41 @@ impl LauncherView {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::{AppState, LauncherView};
+    use crate::ui_tests::{app, render};
+
+    #[test]
+    fn failed_launch_does_not_increase_search_score() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, LauncherView::new);
+        cx.update(|w, cx| {
+            let engine = cx.global::<AppState>().engine.clone();
+            let item = engine.search_fast("json").items.remove(0);
+            let score = || {
+                engine
+                    .search_fast("json")
+                    .iter()
+                    .find(|r| r.id == item.id)
+                    .unwrap()
+                    .score
+            };
+            view.update(cx, |v, cx| {
+                v.finish_launch(
+                    &item.id,
+                    Err(anyhow::anyhow!("失效路径")),
+                    "启动失败",
+                    w,
+                    cx,
+                );
+                assert_eq!(score(), item.score);
+                v.finish_launch(&item.id, Ok(()), "启动失败", w, cx);
+                assert!(score() > item.score);
+            });
+        });
     }
 }

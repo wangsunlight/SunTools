@@ -1,9 +1,8 @@
 use serde_json::json;
-use std::sync::atomic::AtomicBool;
 use suntools_platform::SystemAction;
+use suntools_plugin::SearchQuery;
 use suntools_plugin::{
-    CmdMatcher, FeatureDef, FuzzyScorer, ItemKind, Permission, PinyinText, PluginManifest,
-    SearchItem, ToolProvider, to_pinyin_text,
+    FuzzyScorer, ItemKind, PinyinText, PluginManifest, SearchItem, ToolProvider, to_pinyin_text,
 };
 
 struct CmdDef {
@@ -64,7 +63,7 @@ impl SystemCommandProvider {
             make(
                 "sys:trash",
                 "清空回收站 / 废纸篓",
-                "清空系统回收站",
+                "清空系统回收站（需二次确认）",
                 "trash-2",
                 SystemAction::EmptyTrash,
                 true,
@@ -111,21 +110,30 @@ impl SystemCommandProvider {
         Self {
             manifest: PluginManifest {
                 id: "builtin.system".into(),
-                name: "系统快捷命令".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                description: "锁屏、睡眠、清空回收站、切换深浅色等".into(),
                 icon: "terminal".into(),
-                permissions: vec![Permission::SystemCommand],
-                features: vec![FeatureDef {
-                    code: "system.cmd".into(),
-                    title: "系统命令".into(),
-                    explain: "快速执行系统操作".into(),
-                    cmds: vec![CmdMatcher::Keyword {
-                        value: "sys".into(),
-                    }],
-                }],
+                features: vec![],
             },
             commands,
+        }
+    }
+}
+
+impl SystemCommandProvider {
+    fn item(cmd: &CmdDef, score: f64) -> SearchItem {
+        SearchItem {
+            id: cmd.id.into(),
+            plugin_id: "builtin.system".into(),
+            feature_code: cmd.id.into(),
+            kind: ItemKind::System,
+            title: cmd.title.into(),
+            subtitle: Some(cmd.subtitle.into()),
+            icon: Some(cmd.icon.into()),
+            icon_path: None,
+            score,
+            payload: json!({
+                "system_action": cmd.action,
+                "confirm": cmd.confirm,
+            }),
         }
     }
 }
@@ -135,10 +143,28 @@ impl ToolProvider for SystemCommandProvider {
         &self.manifest
     }
 
-    fn query(&self, input: &str, _cancel: &AtomicBool) -> Vec<SearchItem> {
-        let q = input.trim();
+    fn query(&self, query: &SearchQuery<'_>) -> Vec<SearchItem> {
+        let q = query.text;
         if q.is_empty() || q.len() > 48 {
             return Vec::new();
+        }
+        // Manifest keyword: `sys` lists all system commands; `sys <filter>` narrows them.
+        let mut q = q;
+        if let Some(head) = q.get(..3)
+            && head.eq_ignore_ascii_case("sys")
+        {
+            let rest = &q[3..];
+            if rest.is_empty() {
+                return self
+                    .commands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cmd)| Self::item(cmd, 1500.0 - i as f64))
+                    .collect();
+            }
+            if rest.starts_with(char::is_whitespace) {
+                q = rest.trim();
+            }
         }
         let mut scorer = FuzzyScorer::new();
         let mut out = Vec::new();
@@ -150,24 +176,32 @@ impl ToolProvider for SystemCommandProvider {
                 }
             }
             if let Some(score) = best {
-                out.push(SearchItem {
-                    id: cmd.id.into(),
-                    plugin_id: "builtin.system".into(),
-                    feature_code: cmd.id.into(),
-                    kind: ItemKind::System,
-                    title: cmd.title.into(),
-                    subtitle: Some(cmd.subtitle.into()),
-                    icon: Some(cmd.icon.into()),
-                    icon_path: None,
-                    score: score - 30.0,
-                    inline_result: None,
-                    payload: json!({
-                        "system_action": cmd.action,
-                        "confirm": cmd.confirm,
-                    }),
-                });
+                out.push(Self::item(cmd, score - 30.0));
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sys_keyword_lists_and_filters_commands() {
+        let p = SystemCommandProvider::new();
+        assert!(!p.match_manifest_in_search());
+        assert_eq!(p.query(&SearchQuery::new("sys")).len(), p.commands.len());
+        assert_eq!(p.query(&SearchQuery::new("SYS")).len(), p.commands.len());
+        let lock = p.query(&SearchQuery::new("sys lock"));
+        assert!(lock.iter().any(|i| i.id == "sys:lock"));
+    }
+
+    #[test]
+    fn confirmed_commands_indicate_confirmation_in_subtitle() {
+        let p = SystemCommandProvider::new();
+        for cmd in p.commands.iter().filter(|c| c.confirm) {
+            assert!(cmd.subtitle.contains("需二次确认"), "{}", cmd.id);
+        }
     }
 }

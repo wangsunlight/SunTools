@@ -16,9 +16,33 @@ struct HotkeyIds {
 
 /// Manages global OS hotkey registration (must live on the main/UI thread on Windows & macOS).
 pub struct HotkeyController {
-    manager: GlobalHotKeyManager,
+    manager: Box<dyn Registration>,
     registered: Vec<HotKey>,
     ids: Arc<RwLock<HotkeyIds>>,
+}
+
+impl gpui_kit::Global for HotkeyController {}
+
+trait Registration {
+    fn register(&self, key: HotKey) -> Result<()>;
+    fn unregister(&self, key: HotKey) -> Result<()>;
+}
+
+impl Registration for GlobalHotKeyManager {
+    fn register(&self, key: HotKey) -> Result<()> {
+        Ok(GlobalHotKeyManager::register(self, key)?)
+    }
+    fn unregister(&self, key: HotKey) -> Result<()> {
+        Ok(GlobalHotKeyManager::unregister(self, key)?)
+    }
+}
+
+fn bindings(cfg: &AppConfig) -> [&str; 3] {
+    [
+        &cfg.launcher_hotkey,
+        &cfg.screenshot_hotkey,
+        &cfg.pin_clipboard_hotkey,
+    ]
 }
 
 impl HotkeyController {
@@ -46,63 +70,134 @@ impl HotkeyController {
                     }
                 }
             })
-            .ok();
+            .context("failed to start hotkey listener")?;
 
         Ok(Self {
-            manager,
+            manager: Box::new(manager),
             registered: Vec::new(),
             ids,
         })
     }
 
-    fn register_one(&mut self, label: &str, spec: &str, warnings: &mut Vec<String>) -> Option<u32> {
-        if spec.trim().is_empty() {
-            return None;
+    /// Keep working combinations live until new registrations AND persistence succeed.
+    /// On startup we can still use the other keys if one is already occupied.
+    pub fn apply_config(
+        &mut self,
+        previous: Option<&AppConfig>,
+        cfg: &AppConfig,
+        persist: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let mut added = Vec::new();
+        let mut next = Vec::new();
+        let mut ids = [None; 3];
+        let active = *self.ids.read().unwrap();
+        let previous_ids = [active.launcher, active.screenshot, active.pin_clipboard];
+        let mut warnings = Vec::new();
+        let result = (|| {
+            for (i, spec) in bindings(cfg).into_iter().enumerate() {
+                if spec.trim().is_empty() {
+                    continue;
+                }
+                let label = ["呼出", "截图", "贴图剪贴板"][i];
+                let register = || -> Result<HotKey> {
+                    let key = parse_hotkey(spec).with_context(|| format!("{label}热键无效"))?;
+                    anyhow::ensure!(!next.contains(&key), "{label}热键与其他操作重复");
+                    if !self.registered.contains(&key) {
+                        self.manager.register(key).with_context(|| {
+                            format!(
+                                "{label}热键 {} 注册失败（可能已被其他程序占用）",
+                                AppConfig::display_hotkey(spec)
+                            )
+                        })?;
+                    }
+                    Ok(key)
+                };
+                match register() {
+                    Ok(key) => {
+                        ids[i] = Some(key.id());
+                        if !self.registered.contains(&key) {
+                            added.push(key);
+                        }
+                        next.push(key);
+                    }
+                    Err(err) => {
+                        // An unchanged, already unavailable startup binding must not block fixing another.
+                        if previous.is_some_and(|prev| {
+                            let prev_spec = bindings(prev)[i];
+                            let same = (prev_spec.trim().is_empty() && spec.trim().is_empty())
+                                || hotkeys_conflict(prev_spec, spec);
+                            !same || previous_ids[i].is_some()
+                        }) {
+                            return Err(err);
+                        }
+                        warnings.push(err.to_string());
+                    }
+                }
+            }
+            persist()
+        })();
+        if let Err(err) = result {
+            self.release(&added);
+            return Err(err);
         }
-        match parse_hotkey(spec) {
-            Ok(hk) => match self.manager.register(hk) {
-                Ok(()) => {
-                    self.registered.push(hk);
-                    tracing::info!("registered {label} hotkey: {spec}");
-                    Some(hk.id())
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "{label}热键 {} 注册失败（可能已被其他程序占用）",
-                        AppConfig::display_hotkey(spec)
-                    );
-                    tracing::warn!("{msg}: {err}");
-                    warnings.push(msg);
-                    None
-                }
-            },
-            Err(err) => {
-                let msg = format!("{label}热键无效：{err}");
-                tracing::warn!("{msg}");
-                warnings.push(msg);
-                None
+        let [launcher, screenshot, pin_clipboard] = ids;
+        *self.ids.write().unwrap() = HotkeyIds {
+            launcher,
+            screenshot,
+            pin_clipboard,
+        };
+        let removed: Vec<_> = self
+            .registered
+            .iter()
+            .copied()
+            .filter(|k| !next.contains(k))
+            .collect();
+        self.release(&removed);
+        self.registered = next;
+        Ok(warnings)
+    }
+
+    fn release(&self, keys: &[HotKey]) {
+        for &key in keys {
+            if let Err(err) = self.manager.unregister(key) {
+                tracing::warn!("failed to release shortcut: {err}");
             }
         }
     }
 
-    /// Registers hotkeys from `cfg` and returns human-readable warnings for any failed registration.
-    pub fn apply_config(&mut self, cfg: &AppConfig) -> Vec<String> {
-        if !self.registered.is_empty() {
-            let _ = self.manager.unregister_all(&self.registered);
-            self.registered.clear();
+    #[cfg(test)]
+    pub fn simulated() -> Self {
+        Self {
+            manager: Box::<SimulatedKeys>::default(),
+            registered: Vec::new(),
+            ids: Default::default(),
         }
-        let mut warnings = Vec::new();
-        let next_ids = HotkeyIds {
-            launcher: self.register_one("呼出", &cfg.launcher_hotkey, &mut warnings),
-            screenshot: self.register_one("截图", &cfg.screenshot_hotkey, &mut warnings),
-            pin_clipboard: self.register_one(
-                "贴图剪贴板",
-                &cfg.pin_clipboard_hotkey,
-                &mut warnings,
-            ),
-        };
-        *self.ids.write().unwrap() = next_ids;
-        warnings
+    }
+}
+
+impl Drop for HotkeyController {
+    fn drop(&mut self) {
+        self.release(&self.registered);
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct SimulatedKeys(std::cell::RefCell<Vec<HotKey>>);
+#[cfg(test)]
+impl Registration for SimulatedKeys {
+    fn register(&self, key: HotKey) -> Result<()> {
+        let mut keys = self.0.borrow_mut();
+        anyhow::ensure!(
+            key != parse_hotkey("F12")? && !keys.contains(&key),
+            "occupied"
+        );
+        keys.push(key);
+        Ok(())
+    }
+    fn unregister(&self, key: HotKey) -> Result<()> {
+        self.0.borrow_mut().retain(|k| *k != key);
+        Ok(())
     }
 }
 
@@ -176,6 +271,19 @@ pub fn keystroke_to_spec(ks: &Keystroke) -> Option<String> {
     Some(spec)
 }
 
+/// Semantic hotkey conflict check using parsed OS hotkey IDs
+/// (e.g. `"Ctrl+A"` conflicts with `"Control+KeyA"`, `"Alt+Space"` with `"Option+Space"`).
+pub fn hotkeys_conflict(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    match (parse_hotkey(a), parse_hotkey(b)) {
+        (Ok(ka), Ok(kb)) => ka.id() == kb.id(),
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
 pub fn parse_hotkey(spec: &str) -> Result<HotKey> {
     let mut mods = Modifiers::empty();
     let mut code: Option<Code> = None;
@@ -191,6 +299,9 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey> {
             "shift" => mods |= Modifiers::SHIFT,
             "super" | "meta" | "cmd" | "command" | "win" => mods |= Modifiers::SUPER,
             other => {
+                if code.is_some() {
+                    bail!("热键 '{spec}' 包含多个主键");
+                }
                 code = Some(parse_code(other)?);
             }
         }
@@ -261,4 +372,54 @@ fn parse_code(s: &str) -> Result<Code> {
         "semicolon" | ";" => Code::Semicolon,
         _ => bail!("不支持的按键: {s}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replacement_keeps_old_keys_on_conflict_or_failed_save() {
+        let mut ctrl = HotkeyController::simulated();
+        let cfg = AppConfig::default();
+        ctrl.apply_config(None, &cfg, || Ok(())).unwrap();
+        let old = ctrl.registered.clone();
+        let mut next = cfg.clone();
+        next.launcher_hotkey = "F8".into();
+        next.screenshot_hotkey = "F12".into();
+        assert!(
+            ctrl.apply_config(Some(&cfg), &next, || panic!("must not save on conflict"))
+                .is_err()
+        );
+        assert_eq!(old, ctrl.registered);
+        next.screenshot_hotkey = cfg.screenshot_hotkey.clone();
+        assert!(
+            ctrl.apply_config(Some(&cfg), &next, || bail!("read-only"))
+                .is_err()
+        );
+        assert_eq!(old, ctrl.registered);
+        assert_eq!(ctrl.ids.read().unwrap().launcher, Some(old[0].id()));
+        ctrl.apply_config(Some(&cfg), &next, || Ok(())).unwrap();
+        assert_eq!(
+            ctrl.ids.read().unwrap().launcher,
+            Some(parse_hotkey("F8").unwrap().id())
+        );
+        std::mem::swap(&mut next.launcher_hotkey, &mut next.screenshot_hotkey);
+        ctrl.apply_config(Some(&cfg), &next, || Ok(())).unwrap();
+        assert_eq!(
+            ctrl.ids.read().unwrap().screenshot,
+            Some(parse_hotkey("F8").unwrap().id())
+        );
+    }
+
+    #[test]
+    fn parse_hotkey_rejects_multiple_primary_keys_and_detects_semantic_conflicts() {
+        assert!(parse_hotkey("Alt+A+B").is_err());
+        assert!(parse_hotkey("Ctrl+Space+K").is_err());
+        assert!(hotkeys_conflict("Ctrl+A", "Control+KeyA"));
+        assert!(hotkeys_conflict("Alt+Space", "Option+Space"));
+        assert!(hotkeys_conflict("Shift+Cmd+P", "Super+Shift+KeyP"));
+        assert!(!hotkeys_conflict("Alt+A", "Alt+P"));
+        assert!(!hotkeys_conflict("", ""));
+        assert!(!hotkeys_conflict("Alt+A", ""));
+    }
 }
