@@ -77,6 +77,9 @@ pub struct AppConfig {
     pub onboarding_done: bool,
     pub auto_check_updates: bool,
     pub skipped_version: Option<String>,
+    /// Plugin IDs explicitly disabled by the user (preserved across updates/restarts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_plugins: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -99,6 +102,7 @@ impl Default for AppConfig {
             onboarding_done: false,
             auto_check_updates: true,
             skipped_version: None,
+            disabled_plugins: Vec::new(),
         }
     }
 }
@@ -107,6 +111,7 @@ fn valid_home_pin(key: &str) -> bool {
     key == "tool:settings"
         || key.strip_prefix("app:").is_some_and(|id| !id.is_empty())
         || suntools_plugin::builtin::pinned(key).is_some()
+        || suntools_plugin::is_valid_plugin_pin(key)
 }
 
 fn normalize_pins(pins: &mut Vec<String>) {
@@ -155,6 +160,10 @@ impl AppConfig {
         if let Some(pins) = &mut self.other_preset_pins {
             normalize_pins(pins);
         }
+        let mut seen_disabled = std::collections::HashSet::new();
+        self.disabled_plugins.retain(|id| {
+            suntools_plugin::is_valid_plugin_id(id) && seen_disabled.insert(id.clone())
+        });
         self.default_window_width = if self.default_window_width.is_finite() {
             self.default_window_width
                 .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)

@@ -14,7 +14,7 @@ mod views;
 mod window_manager;
 
 use gpui_kit::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use suntools_core::{SunToolsEngine, ThemeMode};
 use suntools_platform::AppPaths;
 use suntools_search::AppSearchProvider;
@@ -29,7 +29,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::hotkeys::HotkeyController;
-use crate::state::{AppEvent, AppState, WindowRegistry, apply_theme};
+use crate::state::{AppEvent, AppState, apply_theme};
 use crate::tray::TrayController;
 
 use instance::LaunchAction;
@@ -177,8 +177,9 @@ fn main() {
     };
     let cfg = engine.config();
 
-    let apps = Arc::new(AppSearchProvider::with_extra_dirs(
+    let apps = Arc::new(AppSearchProvider::with_cache(
         paths.icons_dir.clone(),
+        paths.cache_dir.join("apps_cache.json"),
         cfg.extra_app_dirs,
     ));
 
@@ -197,8 +198,8 @@ fn main() {
         paths,
         engine,
         apps,
-        windows: Arc::new(Mutex::new(WindowRegistry::default())),
-        hotkey_warnings: Arc::new(Mutex::new(Vec::new())),
+        windows: state::SharedMutex::default(),
+        hotkey_warnings: state::SharedMutex::default(),
         updater: updater::UpdateManager::new(),
         events_tx: events_tx.clone(),
     };
@@ -221,13 +222,12 @@ fn main() {
                     let warns = ctrl
                         .apply_config(None, &app_state.config(), || Ok(()))
                         .unwrap_or_else(|err| vec![err.to_string()]);
-                    *app_state.hotkey_warnings.lock().unwrap() = warns;
+                    *app_state.hotkey_warnings.lock() = warns;
                     cx.set_global(ctrl);
                 }
                 Err(err) => {
                     tracing::error!("global hotkeys unavailable: {err:#}");
-                    *app_state.hotkey_warnings.lock().unwrap() =
-                        vec!["全局热键不可用，请重启后重试".into()];
+                    *app_state.hotkey_warnings.lock() = vec!["全局热键不可用，请重启后重试".into()];
                 }
             }
 
@@ -279,9 +279,6 @@ fn main() {
                             window_manager::run_pin_command(id, command, cx)
                         }
                         AppEvent::ToggleAllPins => window_manager::toggle_all_pins(cx),
-                        AppEvent::RestoreAllPinsClickThrough => {
-                            window_manager::restore_all_pins_click_through(cx)
-                        }
                         AppEvent::AppsRefreshed => window_manager::apps_refreshed(cx),
                         AppEvent::OpenTool(tool) => window_manager::open_detached_tool(tool, cx),
                         AppEvent::OpenSettings => window_manager::open_settings_window(cx),

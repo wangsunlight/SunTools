@@ -89,13 +89,6 @@ pub fn cursor_screen_position() -> Option<(i32, i32)> {
     Some((mouse.x.round() as i32, (primary_h - mouse.y).round() as i32))
 }
 
-pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
-    let Some(win) = ns_window_from_raw(handle) else {
-        return;
-    };
-    win.setIgnoresMouseEvents(enabled);
-}
-
 pub fn set_window_topmost(handle: RawWindowHandle, topmost: bool) {
     let Some(win) = ns_window_from_raw(handle) else {
         return;
@@ -230,6 +223,7 @@ pub fn scan_applications(icons_dir: &Path, extra_dirs: &[PathBuf]) -> Vec<AppEnt
         collect_bundles(&root, 0, icons_dir, &mut seen, &mut apps);
     }
 
+    crate::prune_orphan_icons(icons_dir, &apps);
     apps
 }
 

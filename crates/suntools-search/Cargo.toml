@@ -10,5 +10,9 @@ description = "Application discovery and launcher search for SunTools"
 [dependencies]
 suntools-plugin.workspace = true
 suntools-platform.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -3,7 +3,7 @@ use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
@@ -63,6 +63,8 @@ impl Usage {
 struct Shared {
     store: JsonStore,
     cache: RwLock<Arc<Usage>>,
+    /// O(1) hash mirror of `cache.entries` for zero-tree-walk frecency lookup on every keystroke.
+    fast_index: RwLock<Arc<HashMap<String, Entry>>>,
     dirty: AtomicBool,
     writing: Mutex<()>,
 }
@@ -120,6 +122,9 @@ fn usage_key(id: &str) -> Cow<'_, str> {
     {
         return Cow::Owned(spec.feature_id());
     }
+    if let Some((plugin_id, feature_code)) = suntools_plugin::parse_plugin_pin(id) {
+        return Cow::Owned(format!("feat:{plugin_id}:{feature_code}"));
+    }
     const AGGREGATED_KEYS: [&str; 5] =
         ["smart:url", "qr:url", "qr:text", "inline:calc", "inline:ts"];
     if let Some(key) = AGGREGATED_KEYS.into_iter().find(|key| {
@@ -147,12 +152,16 @@ impl FrecencyStore {
     fn with_interval(store: JsonStore, interval: Duration) -> Result<Self> {
         let loaded = Usage::load(&store);
         let writable = loaded.is_ok();
+        let usage = loaded.unwrap_or_else(|err| {
+            tracing::warn!("keeping usage in memory to protect original file: {err:#}");
+            Usage::default()
+        });
+        let fast_map: HashMap<String, Entry> =
+            usage.entries.iter().map(|(k, &v)| (k.clone(), v)).collect();
         let shared = Arc::new(Shared {
             store,
-            cache: RwLock::new(Arc::new(loaded.unwrap_or_else(|err| {
-                tracing::warn!("keeping usage in memory to protect original file: {err:#}");
-                Usage::default()
-            }))),
+            cache: RwLock::new(Arc::new(usage)),
+            fast_index: RwLock::new(Arc::new(fast_map)),
             dirty: AtomicBool::new(false),
             writing: Mutex::new(()),
         });
@@ -185,24 +194,42 @@ impl FrecencyStore {
         if item_id.starts_with("file:") {
             return;
         }
-        let mut cache = self.shared.cache.write().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut cache).record(item_id, now_ts);
+        let key = usage_key(item_id).into_owned();
+        let updated_entry = {
+            let mut cache = self.shared.cache.write().unwrap_or_else(|e| e.into_inner());
+            let usage = Arc::make_mut(&mut cache);
+            usage.record(item_id, now_ts);
+            usage.entries.get(&key).copied()
+        };
+        if let Some(entry) = updated_entry {
+            let mut fast = self
+                .shared
+                .fast_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::make_mut(&mut fast).insert(key, entry);
+        }
         if let Some(wake) = &self.wake {
             self.shared.dirty.store(true, Ordering::Release);
             let _ = wake.try_send(());
         }
     }
 
-    /// Clone only the handle. Providers never run while the usage lock is held.
+    /// Clone only the O(1) hash map handle. Providers never run while the usage lock is held.
     pub(crate) fn bonuses(&self) -> impl Fn(&str) -> f64 + use<> {
         let now = Utc::now().timestamp();
-        let snapshot = Arc::clone(&self.shared.cache.read().unwrap_or_else(|e| e.into_inner()));
+        let snapshot = Arc::clone(
+            &self
+                .shared
+                .fast_index
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         move |id| {
-            if snapshot.entries.is_empty() {
+            if snapshot.is_empty() {
                 return 0.;
             }
             snapshot
-                .entries
                 .get(usage_key(id).as_ref())
                 .map_or(0., |&entry| decay_score(entry, now))
         }

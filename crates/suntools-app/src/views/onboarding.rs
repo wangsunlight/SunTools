@@ -136,12 +136,7 @@ impl Render for OnboardingView {
             window.focus(&self.focus_handle, cx);
         }
         let p = Palette::of(cx);
-        let mut hotkey_errors = cx
-            .global::<AppState>()
-            .hotkey_warnings
-            .lock()
-            .unwrap()
-            .clone();
+        let mut hotkey_errors = cx.global::<AppState>().hotkey_warnings.lock().clone();
         hotkey_errors.extend(self.hotkey_conflict.clone());
         let recovery_notice = cx.global::<AppState>().config().recovery_notice;
 

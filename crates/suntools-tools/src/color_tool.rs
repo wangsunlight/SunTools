@@ -302,11 +302,11 @@ impl Default for ColorToolProvider {
 impl ColorToolProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.color".into(),
-                icon: "palette".into(),
-                features: suntools_plugin::builtin::features("builtin.color"),
-            },
+            manifest: PluginManifest::builtin(
+                "builtin.color",
+                "palette",
+                suntools_plugin::builtin::features("builtin.color"),
+            ),
         }
     }
 }

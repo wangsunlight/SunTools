@@ -1,6 +1,6 @@
 use crate::state::{
     AppState, copy_image_to_clipboard, copy_text_to_clipboard, rgba_to_render_image,
-    set_native_click_through, set_native_topmost, spawn_native_dialog,
+    set_native_topmost, spawn_native_dialog,
 };
 use crate::ui::{
     Palette, RADIUS_ITEM, RADIUS_PANEL, TEXT_SM, TEXT_XS, floating_shadow, font_mono,
@@ -37,18 +37,16 @@ pub(crate) enum PinCommand {
     Save,
     Ocr,
     Rotate,
-    PassThrough,
     Reset,
     Close,
 }
 
 impl PinCommand {
-    const ITEMS: [(Self, &'static str); 7] = [
+    const ITEMS: [(Self, &'static str); 6] = [
         (Self::Copy, "复制图片"),
         (Self::Save, "保存为 PNG…"),
         (Self::Ocr, "离线 OCR 识别"),
         (Self::Rotate, "顺时针旋转 90°"),
-        (Self::PassThrough, "开启鼠标穿透"),
         (Self::Reset, "重置缩放与透明度"),
         (Self::Close, "关闭贴图"),
     ];
@@ -83,7 +81,7 @@ impl PinCommand {
 /// Borderless always-on-top pinned window (V03-06, V03-07, V03-08).
 /// - Drag the image to move the window
 /// - Scroll wheel to zoom (`0.25x..4.0x`), `Shift + Scroll` to adjust opacity (`20%..100%`)
-/// - Right-click for context menu (Copy, Save, OCR, Rotate 90°, Click-through, Reset, Close)
+/// - Right-click for context menu (Copy, Save, OCR, Rotate 90°, Reset, Close)
 /// - Double-click or `Esc` to close; `0` / `R` to reset zoom & opacity
 pub struct PinView {
     rgba: Arc<RgbaImage>,
@@ -95,11 +93,9 @@ pub struct PinView {
     ocr_result: Option<Entity<TextareaState>>,
     ocr_busy: bool,
     saving: bool,
-    click_through: bool,
     status_hint: Option<String>,
     status_hint_gen: u64,
     focus_handle: FocusHandle,
-    _active_sub: Subscription,
 }
 
 impl PinView {
@@ -115,14 +111,14 @@ impl PinView {
         // must not hold either image alive after the window closes.
         let handle = window.window_handle();
         {
-            let mut reg = cx.global::<AppState>().windows.lock().unwrap();
+            let mut reg = cx.global::<AppState>().windows.lock();
             reg.pins.push((handle, cx.weak_entity()));
             reg.pins_hidden = false;
         }
         cx.on_release(move |pin, cx| {
             cx.drop_image(pin.render_image.clone(), None);
             if let Some(state) = cx.try_global::<AppState>() {
-                let mut reg = state.windows.lock().unwrap();
+                let mut reg = state.windows.lock();
                 reg.pins.retain(|(h, _)| *h != handle);
                 if reg.pins.is_empty() {
                     reg.pins_hidden = false;
@@ -132,11 +128,6 @@ impl PinView {
         .detach();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let active_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && this.click_through {
-                this.clear_click_through_hint(cx);
-            }
-        });
         Self {
             rgba: Arc::new(image),
             render_image,
@@ -147,11 +138,9 @@ impl PinView {
             ocr_result: None,
             ocr_busy: false,
             saving: false,
-            click_through: false,
             status_hint: None,
             status_hint_gen: 0,
             focus_handle,
-            _active_sub: active_sub,
         }
     }
 
@@ -188,12 +177,6 @@ impl PinView {
         if self.status_hint.take().is_some() {
             cx.notify();
         }
-    }
-
-    /// Clears the click-through state and status hint after tray restore.
-    pub fn clear_click_through_hint(&mut self, cx: &mut Context<Self>) {
-        self.click_through = false;
-        self.clear_status_hint(cx);
     }
 
     fn rotate_90(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -275,17 +258,6 @@ impl PinView {
         }
     }
 
-    fn enable_click_through(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        self.click_through = true;
-        set_native_click_through(window, true);
-        self.set_status_hint(
-            "已开启鼠标穿透（可在系统托盘取消）",
-            Some(Duration::from_secs(4)),
-            cx,
-        );
-    }
-
     fn close_ocr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ocr_result = None;
         window.focus(&self.focus_handle, cx);
@@ -347,7 +319,6 @@ impl PinView {
             PinCommand::Save => self.save_image(window, cx),
             PinCommand::Ocr => self.run_ocr(window, cx),
             PinCommand::Rotate => self.rotate_90(window, cx),
-            PinCommand::PassThrough => self.enable_click_through(window, cx),
             PinCommand::Reset => self.reset_view(window, cx),
             PinCommand::Close => window.remove_window(),
         }
@@ -428,9 +399,6 @@ impl Render for PinView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    if this.click_through {
-                        this.clear_click_through_hint(cx);
-                    }
                     if this.context_menu.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
@@ -448,16 +416,10 @@ impl Render for PinView {
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
-                    if this.click_through {
-                        this.clear_click_through_hint(cx);
-                    }
                     this.show_menu(ev.position, w, cx);
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                if this.click_through {
-                    this.clear_click_through_hint(cx);
-                }
                 let dy = match ev.delta {
                     ScrollDelta::Lines(l) => l.y,
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
@@ -636,13 +598,13 @@ mod size_tests {
                 Some((42, cmd))
             );
         }
-        for id in ["tray.open", "pin.1.7", "pin.3.0.0", "pin.none.0"] {
+        for id in ["tray.open", "pin.1.6", "pin.1.7", "pin.3.0.0", "pin.none.0"] {
             assert_eq!(PinCommand::from_menu_id(id), None);
         }
     }
     #[cfg(target_os = "windows")]
     #[test]
-    fn native_menu_returns_all_seven_commands_in_order() {
+    fn native_menu_returns_all_six_commands_in_order() {
         let menu = PinCommand::native_menu(101).unwrap();
         let commands = menu
             .items()
@@ -734,22 +696,14 @@ mod interaction_tests {
         });
         let (pixels, texture) = cx.update(|_, cx| {
             let pin = pin.read(cx);
-            assert_eq!(
-                cx.global::<super::AppState>()
-                    .windows
-                    .lock()
-                    .unwrap()
-                    .pins
-                    .len(),
-                1
-            );
+            assert_eq!(cx.global::<super::AppState>().windows.lock().pins.len(), 1);
             (Arc::downgrade(&pin.rgba), Arc::downgrade(&pin.render_image))
         });
         drop(pin);
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         app.update(|cx| {
-            let reg = cx.global::<super::AppState>().windows.lock().unwrap();
+            let reg = cx.global::<super::AppState>().windows.lock();
             assert!(reg.pins.is_empty());
             assert!(!reg.pins_hidden);
         });

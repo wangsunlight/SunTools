@@ -267,11 +267,11 @@ impl Default for TimestampProvider {
 impl TimestampProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.timestamp".into(),
-                icon: "clock".into(),
-                features: suntools_plugin::builtin::features("builtin.timestamp"),
-            },
+            manifest: PluginManifest::builtin(
+                "builtin.timestamp",
+                "clock",
+                suntools_plugin::builtin::features("builtin.timestamp"),
+            ),
         }
     }
 }

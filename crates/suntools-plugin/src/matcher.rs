@@ -2,6 +2,9 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use pinyin::ToPinyinMulti;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 const MAX_PINYIN_VARIANTS: usize = 8;
@@ -14,14 +17,38 @@ const FUZZY_SCALE: f64 = 2.0;
 const MAX_FUZZY_SCORE: f64 = FUZZY_BASE + (MAX_QUALITY + MAX_COMPACTNESS) * FUZZY_SCALE;
 
 /// Precomputed searchable representations for a piece of text containing optional Chinese characters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinyinText {
     pub raw: String,
     pub lower: String,
     pub full_pinyin: String,
     pub initials: String,
+    lower_char_count: usize,
+    /// True when every character in `raw` is ASCII or a CJK ideograph/punctuation, guaranteeing
+    /// no non-ASCII character can fold to an ASCII alphanumeric under Unicode normalization.
+    raw_mask_exact: bool,
+    raw_ascii_mask: u64,
+    full_pinyin_mask: u64,
+    initials_mask: u64,
     alt_full_pinyin: Vec<String>,
     alt_initials: Vec<String>,
+}
+
+/// Computes a 36-bit ASCII alphanumeric presence mask (`a..=z` -> 0..26, `0..=9` -> 26..36).
+/// Used as a mathematically lossless O(1) single-instruction prefilter before string/fuzzy scans.
+#[inline]
+fn ascii_alnum_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        let bit = match b {
+            b'a'..=b'z' => b - b'a',
+            b'A'..=b'Z' => b - b'A',
+            b'0'..=b'9' => 26 + (b - b'0'),
+            _ => continue,
+        };
+        mask |= 1u64 << bit;
+    }
+    mask
 }
 
 /// Converts text into lowercase, concatenated full pinyin (no tones), and pinyin initials,
@@ -111,11 +138,33 @@ pub fn to_pinyin_text(text: &str) -> PinyinText {
         }
     }
 
+    let lower_char_count = lower.chars().count();
+    let raw_mask_exact = text.chars().all(|c| {
+        c.is_ascii()
+            || matches!(
+                c,
+                '\u{3000}'..='\u{303F}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+            )
+    });
+    let raw_ascii_mask = ascii_alnum_mask(&lower);
+    let mut full_pinyin_mask = ascii_alnum_mask(&full_pinyin);
+    for alt in &alt_full_pinyin {
+        full_pinyin_mask |= ascii_alnum_mask(alt);
+    }
+    let mut initials_mask = ascii_alnum_mask(&initials);
+    for alt in &alt_initials {
+        initials_mask |= ascii_alnum_mask(alt);
+    }
     PinyinText {
         raw: text.to_string(),
         lower,
         full_pinyin,
         initials,
+        lower_char_count,
+        raw_mask_exact,
+        raw_ascii_mask,
+        full_pinyin_mask,
+        initials_mask,
         alt_full_pinyin,
         alt_initials,
     }
@@ -126,6 +175,8 @@ struct CachedQuery {
     lower: String,
     char_count: usize,
     is_ascii: bool,
+    /// Required ASCII alphanumeric characters when no OR (`|`) or negation (`!`) operator is present.
+    positive_alnum_mask: u64,
     pattern: Pattern,
 }
 
@@ -140,6 +191,22 @@ impl Default for FuzzyScorer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Reuses a thread-local `FuzzyScorer` across providers on the same keystroke so
+/// `nucleo-matcher` scratch slabs and the parsed `Pattern` cache are not reallocated per query.
+pub fn with_fuzzy_scorer<R>(f: impl FnOnce(&mut FuzzyScorer) -> R) -> R {
+    thread_local! {
+        static SCORER: RefCell<FuzzyScorer> = RefCell::new(FuzzyScorer::new());
+    }
+    SCORER.with(|cell| {
+        if let Ok(mut scorer) = cell.try_borrow_mut() {
+            f(&mut scorer)
+        } else {
+            let mut fallback = FuzzyScorer::new();
+            f(&mut fallback)
+        }
+    })
 }
 
 impl FuzzyScorer {
@@ -162,8 +229,17 @@ impl FuzzyScorer {
         let lower = trimmed.to_lowercase();
         let char_count = lower.chars().count();
         let is_ascii = lower.is_ascii();
-        // `Pattern::parse` splits atoms on ASCII spaces; normalize all whitespace.
-        let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+        let positive_alnum_mask = if !lower.contains(['|', '!']) {
+            ascii_alnum_mask(&lower)
+        } else {
+            0
+        };
+        // `Pattern::parse` splits atoms on ASCII spaces; avoid allocating for single-word queries.
+        let normalized: Cow<'_, str> = if lower.contains(char::is_whitespace) {
+            Cow::Owned(lower.split_whitespace().collect::<Vec<_>>().join(" "))
+        } else {
+            Cow::Borrowed(lower.as_str())
+        };
         let mut pattern = Pattern::parse(&normalized, CaseMatching::Ignore, Normalization::Smart);
         if pattern.atoms.is_empty() && !normalized.is_empty() {
             // Bare operator tokens like `!` or `^` would otherwise match everything with score 0.
@@ -179,6 +255,7 @@ impl FuzzyScorer {
             lower,
             char_count,
             is_ascii,
+            positive_alnum_mask,
             pattern,
         });
     }
@@ -191,10 +268,19 @@ impl FuzzyScorer {
         }
         self.ensure_query(q);
         let cq = self.cached.as_ref().expect("query just cached");
+        let q_mask = cq.positive_alnum_mask;
+        let raw_possible =
+            q_mask == 0 || !hay.raw_mask_exact || (q_mask & !hay.raw_ascii_mask) == 0;
+        let init_possible = cq.is_ascii && (q_mask == 0 || (q_mask & !hay.initials_mask) == 0);
+        let full_possible = cq.is_ascii && (q_mask == 0 || (q_mask & !hay.full_pinyin_mask) == 0);
+        if !raw_possible && !init_possible && !full_possible {
+            return None;
+        }
+
         let q_lower = cq.lower.as_str();
         let q_chars = cq.char_count;
         let is_single_char = q_chars == 1;
-        let hay_chars = hay.lower.chars().count();
+        let hay_chars = hay.lower_char_count;
 
         let mut best: Option<f64> = None;
         fn bump(best: &mut Option<f64>, val: f64) {
@@ -202,26 +288,28 @@ impl FuzzyScorer {
         }
 
         // 1. Raw text exact / prefix / substring tiers.
-        if hay.lower == q_lower {
-            bump(&mut best, 1050.0);
-        } else if hay.lower.starts_with(q_lower) {
-            let bonus = if is_single_char {
-                compactness_bonus(q_chars, hay_chars)
-            } else {
-                score_str_raw(&mut self.matcher, &mut self.buf, &cq.pattern, &hay.raw)
+        if raw_possible {
+            if hay.lower == q_lower {
+                bump(&mut best, 1050.0);
+            } else if hay.lower.starts_with(q_lower) {
+                let bonus = if is_single_char {
+                    compactness_bonus(q_chars, hay_chars)
+                } else {
+                    score_str_raw(&mut self.matcher, &mut self.buf, &cq.pattern, &hay.raw)
+                        .map(|s| normalize_nucleo(s, q_chars, hay_chars))
+                        .unwrap_or_else(|| compactness_bonus(q_chars, hay_chars))
+                };
+                bump(&mut best, 800.0 + bonus);
+            } else if !is_single_char && hay.lower.contains(q_lower) {
+                let bonus = score_str_raw(&mut self.matcher, &mut self.buf, &cq.pattern, &hay.raw)
                     .map(|s| normalize_nucleo(s, q_chars, hay_chars))
-                    .unwrap_or_else(|| compactness_bonus(q_chars, hay_chars))
-            };
-            bump(&mut best, 800.0 + bonus);
-        } else if !is_single_char && hay.lower.contains(q_lower) {
-            let bonus = score_str_raw(&mut self.matcher, &mut self.buf, &cq.pattern, &hay.raw)
-                .map(|s| normalize_nucleo(s, q_chars, hay_chars))
-                .unwrap_or_else(|| compactness_bonus(q_chars, hay_chars));
-            bump(&mut best, 600.0 + bonus);
+                    .unwrap_or_else(|| compactness_bonus(q_chars, hay_chars));
+                bump(&mut best, 600.0 + bonus);
+            }
         }
 
         // 2. Pinyin initials & full pinyin tiers (primary + polyphone alternatives).
-        if cq.is_ascii {
+        if init_possible {
             for (idx, init) in std::iter::once(&hay.initials)
                 .chain(hay.alt_initials.iter())
                 .enumerate()
@@ -257,7 +345,9 @@ impl FuzzyScorer {
                     }
                 }
             }
+        }
 
+        if full_possible {
             for (idx, full) in std::iter::once(&hay.full_pinyin)
                 .chain(hay.alt_full_pinyin.iter())
                 .enumerate()
@@ -293,13 +383,15 @@ impl FuzzyScorer {
         }
 
         // 3. Multi-word AND fuzzy matching via nucleo `Pattern::parse`.
-        if let Some(s) = score_str_raw(&mut self.matcher, &mut self.buf, &cq.pattern, &hay.raw) {
+        if raw_possible
+            && let Some(s) = score_str_raw(&mut self.matcher, &mut self.buf, &cq.pattern, &hay.raw)
+        {
             bump(
                 &mut best,
                 FUZZY_BASE + normalize_nucleo(s, q_chars, hay_chars) * FUZZY_SCALE,
             );
         }
-        if cq.is_ascii {
+        if full_possible {
             for (idx, full) in std::iter::once(&hay.full_pinyin)
                 .chain(hay.alt_full_pinyin.iter())
                 .enumerate()
@@ -313,6 +405,8 @@ impl FuzzyScorer {
                     );
                 }
             }
+        }
+        if init_possible {
             for (idx, init) in std::iter::once(&hay.initials)
                 .chain(hay.alt_initials.iter())
                 .enumerate()
@@ -621,5 +715,27 @@ mod tests {
         assert_eq!(hits, 1);
         // Generous upper bound for unoptimized debug test runs; release is < 5ms.
         assert!(elapsed.as_millis() < 2000, "took {elapsed:?}");
+    }
+
+    #[test]
+    fn bitmask_prefilter_preserves_diacritics_polyphones_and_operators() {
+        let mut scorer = FuzzyScorer::new();
+        // Accented Latin must bypass the strict ASCII mask so Unicode Smart normalization still matches.
+        let cafe = to_pinyin_text("Café Studio");
+        assert!(!cafe.raw_mask_exact);
+        assert!(scorer.score_pinyin("cafe", &cafe).is_some());
+
+        // CJK + ASCII sets `raw_mask_exact` while preserving pinyin, polyphones, and nucleo operators.
+        let chongqing = to_pinyin_text("重庆 2026 银行");
+        assert!(chongqing.raw_mask_exact);
+        assert!(scorer.score_pinyin("cq2yh", &chongqing).is_some());
+        assert!(scorer.score_pinyin("zq2yh", &chongqing).is_some());
+        assert!(scorer.score_pinyin("chongqing", &chongqing).is_some());
+        assert!(scorer.score_pinyin("2026", &chongqing).is_some());
+        assert!(scorer.score_pinyin("^cq", &chongqing).is_some());
+        assert!(scorer.score_pinyin("hang$", &chongqing).is_some());
+        assert!(scorer.score_pinyin("2026 !missing", &chongqing).is_some());
+        assert!(scorer.score_pinyin("2026 !2026", &chongqing).is_none());
+        assert!(scorer.score_pinyin("zzzz", &chongqing).is_none());
     }
 }

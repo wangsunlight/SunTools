@@ -54,19 +54,11 @@ impl LaunchAction {
     }
 
     pub fn tool(name: &str) -> Option<Self> {
-        Some(match name.to_ascii_lowercase().as_str() {
-            "json" => Self::Json,
-            "crypto" => Self::Crypto,
-            "hash" => Self::Hash,
-            "cipher" => Self::Cipher,
-            "jwt" => Self::Jwt,
-            "timestamp" | "ts" => Self::Timestamp,
-            "qr" | "qrcode" => Self::Qr,
-            "password" | "pwd" => Self::Password,
-            "ip" => Self::Ip,
-            "settings" | "prefs" => Self::Settings,
-            _ => return None,
-        })
+        if matches!(name.to_ascii_lowercase().as_str(), "settings" | "prefs") {
+            return Some(Self::Settings);
+        }
+        let spec = suntools_plugin::builtin::by_cli_name(name)?;
+        Self::decode(spec.ipc_byte?)
     }
 
     pub fn event(self) -> Option<AppEvent> {
@@ -449,5 +441,24 @@ mod tests {
         });
         wait.recv_timeout(Duration::from_secs(3))
             .expect("shutdown blocked waiting for a second wake-up");
+    }
+
+    #[test]
+    fn launch_action_stays_in_sync_with_builtin_tool_specs() {
+        for spec in suntools_plugin::builtin::TOOLS {
+            if let Some(byte) = spec.ipc_byte {
+                let decoded = LaunchAction::decode(byte).expect("missing LaunchAction byte");
+                assert!(decoded.event().is_some(), "no event for {}", spec.key);
+                for &alias in spec.cli_names {
+                    assert_eq!(LaunchAction::tool(alias), Some(decoded), "alias {alias}");
+                }
+            } else {
+                assert!(
+                    spec.cli_names.is_empty(),
+                    "tool {} has CLI aliases without an IPC byte",
+                    spec.key
+                );
+            }
+        }
     }
 }

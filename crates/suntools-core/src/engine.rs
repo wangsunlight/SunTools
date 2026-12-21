@@ -1,22 +1,28 @@
-use crate::{AppConfig, FrecencyStore, storage::JsonStore};
+use crate::{
+    AppConfig, FrecencyStore, PluginStatus, PluginStore, PluginSummary, storage::JsonStore,
+};
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use suntools_plugin::{
-    FuzzyScorer, ItemKind, PinyinText, PluginRegistry, RESULT_LIMIT, SearchItem, SearchQuery,
-    SmartMatchKind, ToolProvider, compare_rank, to_pinyin_text,
+    ExecuteResult, FuzzyScorer, ItemKind, PinyinText, PluginRegistry, RESULT_LIMIT, SearchItem,
+    SearchQuery, SmartMatchKind, ToolProvider, compare_rank, pin_key, to_pinyin_text,
+    with_fuzzy_scorer,
 };
 
 struct IndexedFeature {
     item: SearchItem,
-    pin: Option<String>,
+    pin: String,
+    pinnable: bool,
     search: Option<FeatureSearch>,
 }
 
 impl IndexedFeature {
     fn matches_id(&self, key: &str) -> bool {
-        self.item.id == key || self.pin.as_deref() == Some(key)
+        self.item.id == key || self.pin == key
     }
 }
 
@@ -55,6 +61,16 @@ pub struct SearchResults {
     kind: Option<SmartMatchKind>,
 }
 
+impl SearchResults {
+    pub fn from_items(items: Vec<SearchItem>) -> Self {
+        Self {
+            items,
+            displaced: Vec::new(),
+            kind: None,
+        }
+    }
+}
+
 impl std::ops::Deref for SearchResults {
     type Target = [SearchItem];
     fn deref(&self) -> &Self::Target {
@@ -70,27 +86,47 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Central launcher engine aggregating manifests, dynamic providers, smart matchers, and frecency.
+/// Central launcher engine aggregating manifests, dynamic providers, smart matchers, frecency,
+/// and installable/uninstallable plugin lifecycle management.
 pub struct SunToolsEngine {
     storage: JsonStore,
+    plugins: PluginStore,
     config: RwLock<AppConfig>,
+    /// Pre-built `Arc<HashSet<String>>` snapshot of `config.disabled_plugins` for zero-alloc search.
+    disabled_plugins: RwLock<Arc<HashSet<String>>>,
     frecency: FrecencyStore,
     registry: RwLock<PluginRegistry>,
     indexed_features: RwLock<Vec<IndexedFeature>>,
+    /// Monotonically incremented on every config or plugin registry mutation so UI caches
+    /// can validate freshness with a single acquire atomic load (zero lock acquisitions).
+    state_version: AtomicU64,
 }
 
 impl SunToolsEngine {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let storage = JsonStore::open(data_dir)?;
+        let plugins = PluginStore::new(data_dir);
         let config = AppConfig::load(&storage);
+        let disabled: HashSet<String> = config.disabled_plugins.iter().cloned().collect();
         let frecency = FrecencyStore::load(storage.clone())?;
         Ok(Self {
             storage,
+            plugins,
             config: RwLock::new(config),
+            disabled_plugins: RwLock::new(Arc::new(disabled)),
             frecency,
             registry: RwLock::new(PluginRegistry::new()),
             indexed_features: RwLock::new(Vec::new()),
+            state_version: AtomicU64::new(1),
         })
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version.load(Ordering::Acquire)
+    }
+
+    pub fn plugin_store(&self) -> &PluginStore {
+        &self.plugins
     }
 
     pub fn flush_usage(&self) -> Result<()> {
@@ -106,7 +142,10 @@ impl SunToolsEngine {
         anyhow::ensure!(!current.read_only, "原配置受保护，请重启后重试");
         next.recovery_notice = None;
         next.save(&self.storage)?;
+        let disabled: HashSet<String> = next.disabled_plugins.iter().cloned().collect();
         *current = next;
+        *write_lock(&self.disabled_plugins) = Arc::new(disabled);
+        self.state_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -119,17 +158,54 @@ impl SunToolsEngine {
         f(&read_lock(&self.config))
     }
 
+    fn disabled_plugin_set(&self) -> Arc<HashSet<String>> {
+        Arc::clone(&read_lock(&self.disabled_plugins))
+    }
+
+    pub fn is_plugin_disabled(&self, plugin_id: &str) -> bool {
+        let disabled = read_lock(&self.disabled_plugins);
+        !disabled.is_empty() && disabled.contains(plugin_id)
+    }
+
+    /// Enables or disables a plugin in-place and persists the change to `config.json`.
+    pub fn set_plugin_enabled(&self, plugin_id: &str, enabled: bool) -> Result<()> {
+        anyhow::ensure!(
+            suntools_plugin::is_valid_plugin_id(plugin_id),
+            "插件 ID 格式无效：{plugin_id}"
+        );
+        let mut cfg = self.config();
+        if enabled {
+            cfg.disabled_plugins.retain(|id| id != plugin_id);
+        } else if !cfg.disabled_plugins.iter().any(|id| id == plugin_id) {
+            cfg.disabled_plugins.push(plugin_id.to_owned());
+        }
+        self.update_config(cfg)
+    }
+
     pub fn feature_item_by_id(&self, id: &str) -> Option<SearchItem> {
+        let disabled = self.disabled_plugin_set();
         read_lock(&self.indexed_features)
             .iter()
-            .find(|f| f.matches_id(id))
+            .find(|f| !disabled.contains(&f.item.plugin_id) && f.matches_id(id))
             .map(|f| f.item.clone())
     }
 
     pub fn has_feature(&self, id: &str) -> bool {
+        let disabled = self.disabled_plugin_set();
         read_lock(&self.indexed_features)
             .iter()
-            .any(|f| f.matches_id(id))
+            .any(|f| !disabled.contains(&f.item.plugin_id) && f.matches_id(id))
+    }
+
+    /// Returns `(pin_key, title)` for every enabled, pinnable feature across built-in and
+    /// installed marketplace plugins.
+    pub fn pinnable_features(&self) -> Vec<(String, String)> {
+        let disabled = self.disabled_plugin_set();
+        read_lock(&self.indexed_features)
+            .iter()
+            .filter(|f| f.pinnable && !disabled.contains(&f.item.plugin_id))
+            .map(|f| (f.pin.clone(), f.item.title.clone()))
+            .collect()
     }
 
     pub fn register_provider<P: ToolProvider + 'static>(&self, provider: P) {
@@ -151,9 +227,10 @@ impl SunToolsEngine {
                     .map(|value| to_pinyin_text(value))
                     .collect(),
             });
+            let icon = feat.icon.clone().unwrap_or_else(|| manifest.icon.clone());
             indexed.push(IndexedFeature {
-                pin: suntools_plugin::builtin::entry(&manifest.id, &feat.code)
-                    .map(|spec| spec.pin()),
+                pin: pin_key(&manifest.id, &feat.code),
+                pinnable: feat.pinnable,
                 item: SearchItem {
                     id: format!("feat:{}:{}", manifest.id, feat.code),
                     plugin_id: manifest.id.clone(),
@@ -161,16 +238,161 @@ impl SunToolsEngine {
                     kind: ItemKind::Tool,
                     title: feat.title.clone(),
                     subtitle: Some(feat.explain.clone()),
-                    icon: Some(manifest.icon.clone()),
+                    icon: Some(icon),
                     icon_path: None,
                     score: 0.,
-                    payload: serde_json::Value::Null,
+                    payload: Value::Null,
                 },
                 search,
             });
         }
         drop(indexed);
-        write_lock(&self.registry).register_arc(provider);
+        let replaced = write_lock(&self.registry).register_arc(provider);
+        self.state_version.fetch_add(1, Ordering::Release);
+        if let Some(old) = replaced {
+            old.on_unload();
+        }
+    }
+
+    /// Hot-unregisters a loaded provider and removes all of its indexed features immediately.
+    pub fn unregister_provider(&self, plugin_id: &str) -> bool {
+        write_lock(&self.indexed_features).retain(|f| f.item.plugin_id != plugin_id);
+        let removed = write_lock(&self.registry).unregister(plugin_id);
+        self.state_version.fetch_add(1, Ordering::Release);
+        if let Some(provider) = removed {
+            provider.on_unload();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unregisters and uninstalls an external plugin from disk, cleaning disabled/pinned config
+    /// entries when the configuration is writable.
+    pub fn uninstall_plugin(&self, plugin_id: &str, purge_data: bool) -> Result<bool> {
+        anyhow::ensure!(
+            suntools_plugin::is_valid_plugin_id(plugin_id),
+            "插件 ID 格式无效：{plugin_id}"
+        );
+        anyhow::ensure!(!plugin_id.starts_with("builtin."), "内置插件不支持卸载");
+
+        let was_loaded = self.unregister_provider(plugin_id);
+        let removed_dir = self.plugins.uninstall(plugin_id, purge_data)?;
+
+        let pin_prefix = format!("plugin:{plugin_id}:");
+        let mut cfg = self.config();
+        let had_cfg_refs = cfg.disabled_plugins.iter().any(|id| id == plugin_id)
+            || cfg
+                .pinned_home_items
+                .iter()
+                .any(|pin| pin.starts_with(&pin_prefix))
+            || cfg
+                .other_preset_pins
+                .as_ref()
+                .is_some_and(|pins| pins.iter().any(|pin| pin.starts_with(&pin_prefix)));
+        if had_cfg_refs && !cfg.read_only {
+            cfg.disabled_plugins.retain(|id| id != plugin_id);
+            cfg.pinned_home_items
+                .retain(|pin| !pin.starts_with(&pin_prefix));
+            if let Some(other) = &mut cfg.other_preset_pins {
+                other.retain(|pin| !pin.starts_with(&pin_prefix));
+            }
+            if let Err(err) = self.update_config(cfg) {
+                tracing::warn!("failed to prune uninstalled plugin config entries: {err:#}");
+            }
+        }
+        Ok(was_loaded || removed_dir)
+    }
+
+    /// Dispatches `ToolProvider::execute` for an enabled plugin feature.
+    /// Should be invoked off the UI thread because external runtimes may block.
+    pub fn execute_plugin(
+        &self,
+        plugin_id: &str,
+        feature_code: &str,
+        payload: &Value,
+    ) -> Result<ExecuteResult, String> {
+        if self.is_plugin_disabled(plugin_id) {
+            return Err("该插件已被禁用".into());
+        }
+        let provider = read_lock(&self.registry)
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到插件：{plugin_id}"))?;
+        provider.execute(feature_code, payload)
+    }
+
+    /// Lists all loaded built-in providers and installed marketplace/local plugins with live status.
+    pub fn list_plugins(&self) -> Vec<PluginSummary> {
+        let disabled = self.disabled_plugin_set();
+        let installed = self.plugins.list_installed();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        for provider in read_lock(&self.registry).providers() {
+            let m = provider.manifest();
+            seen.insert(m.id.clone());
+            let install_dir = installed
+                .iter()
+                .find(|entry| entry.id == m.id)
+                .map(|entry| entry.install_dir.clone());
+            let status = if disabled.contains(&m.id) {
+                PluginStatus::Disabled
+            } else {
+                PluginStatus::Enabled
+            };
+            out.push(PluginSummary {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                version: m.version.clone(),
+                description: m.description.clone(),
+                icon: m.icon.clone(),
+                manifest: Some(m.clone()),
+                status,
+                install_dir,
+                removable: !m.is_builtin(),
+            });
+        }
+
+        for entry in installed {
+            if !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            match entry.manifest {
+                Ok(m) => {
+                    let status = if disabled.contains(&m.id) {
+                        PluginStatus::Disabled
+                    } else {
+                        PluginStatus::Enabled
+                    };
+                    out.push(PluginSummary {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        version: m.version.clone(),
+                        description: m.description.clone(),
+                        icon: m.icon.clone(),
+                        manifest: Some(m),
+                        status,
+                        install_dir: Some(entry.install_dir),
+                        removable: true,
+                    });
+                }
+                Err(reason) => {
+                    out.push(PluginSummary {
+                        id: entry.id.clone(),
+                        name: entry.id,
+                        version: String::new(),
+                        description: String::new(),
+                        icon: "sparkles".into(),
+                        manifest: None,
+                        status: PluginStatus::Failed(reason),
+                        install_dir: Some(entry.install_dir),
+                        removable: true,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Executes fast synchronous/in-memory queries (manifest tools, apps, calculator, smart match).
@@ -179,7 +401,9 @@ impl SunToolsEngine {
         if trimmed.is_empty() {
             return SearchResults::default();
         }
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(16);
+        let disabled = self.disabled_plugin_set();
+        let has_disabled = !disabled.is_empty();
 
         let bonus = self.frecency.bonuses();
         let mut query = SearchQuery::new(trimmed);
@@ -190,7 +414,7 @@ impl SunToolsEngine {
         // 1. Smart recommendations from detected structured inputs.
         if let Some(kind) = &query.kind {
             match kind {
-                SmartMatchKind::Json => {
+                SmartMatchKind::Json if !disabled.contains("builtin.json") => {
                     results.push(SearchItem {
                         id: "smart:builtin.json".into(),
                         plugin_id: "builtin.json".into(),
@@ -204,7 +428,7 @@ impl SunToolsEngine {
                         payload: json!({ "input": trimmed }),
                     });
                 }
-                SmartMatchKind::Jwt => {
+                SmartMatchKind::Jwt if !disabled.contains("builtin.crypto") => {
                     results.push(SearchItem {
                         id: "smart:builtin.crypto.jwt".into(),
                         plugin_id: "builtin.crypto".into(),
@@ -232,40 +456,52 @@ impl SunToolsEngine {
                         payload: json!({ "open": trimmed }),
                     });
                 }
+                _ => {}
             }
         }
 
         let static_start = results.len();
         // Skip the entire fuzzy pass for large pasted inputs.
         if trimmed.len() <= 128 {
-            let mut scorer = FuzzyScorer::new();
-            for feat in read_lock(&self.indexed_features).iter() {
-                if let Some(search) = &feat.search
-                    && let Some(score) = search.score(trimmed, &mut scorer)
-                {
-                    let mut item = feat.item.clone();
-                    item.score = score;
-                    if item.plugin_id == "builtin.qr" {
-                        item.payload = json!({ "query": trimmed });
+            with_fuzzy_scorer(|scorer| {
+                for feat in read_lock(&self.indexed_features).iter() {
+                    if has_disabled && disabled.contains(&feat.item.plugin_id) {
+                        continue;
                     }
-                    results.push(item);
+                    if let Some(search) = &feat.search
+                        && let Some(score) = search.score(trimmed, scorer)
+                    {
+                        let mut item = feat.item.clone();
+                        item.score = score;
+                        if item.plugin_id == "builtin.qr" {
+                            item.payload = json!({ "query": trimmed });
+                        }
+                        results.push(item);
+                    }
                 }
-            }
+            });
         }
 
-        // 3. Query fast dynamic providers (apps, calculator, timestamp, system commands).
-        let providers = read_lock(&self.registry).providers().to_vec();
+        // 3. Query fast dynamic providers via O(1) Arc slice snapshot (zero Vec/Arc refcount churn).
+        let providers = read_lock(&self.registry).snapshot();
 
         for item in &mut results[static_start..] {
             item.score += bonus(&item.id);
         }
-        for provider in providers {
+        for provider in providers.iter() {
+            if has_disabled && disabled.contains(&provider.manifest().id) {
+                continue;
+            }
             results.extend(query_provider(provider.as_ref(), &query));
         }
         rank(results, query.kind)
     }
 
     pub fn refresh_apps(&self, input: &str, mut previous: SearchResults) -> SearchResults {
+        if self.is_plugin_disabled("builtin.apps") {
+            previous.items.retain(|item| item.kind != ItemKind::App);
+            return previous;
+        }
         let apps = read_lock(&self.registry)
             .providers()
             .iter()
@@ -300,7 +536,7 @@ fn query_provider(provider: &dyn ToolProvider, query: &SearchQuery<'_>) -> Vec<S
 
 fn rank(mut candidates: Vec<SearchItem>, kind: Option<SmartMatchKind>) -> SearchResults {
     candidates.sort_by(|a, b| compare_rank((a.score, &a.title, &a.id), (b.score, &b.title, &b.id)));
-    let mut seen = std::collections::HashSet::with_capacity(candidates.len().min(RESULT_LIMIT));
+    let mut seen = HashSet::with_capacity(candidates.len().min(RESULT_LIMIT));
     let mut candidates = candidates.into_iter();
     let items = candidates
         .by_ref()
@@ -321,8 +557,8 @@ fn rank(mut candidates: Vec<SearchItem>, kind: Option<SmartMatchKind>) -> Search
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use suntools_plugin::{FeatureDef, PluginManifest};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use suntools_plugin::{FeatureDef, FeatureMode, PluginManifest, PluginOrigin};
 
     struct DummyJson(PluginManifest);
     impl ToolProvider for DummyJson {
@@ -347,16 +583,19 @@ mod tests {
     fn engine_matches_smart_json_and_pinyin() {
         let dir = tempfile::tempdir().unwrap();
         let engine = SunToolsEngine::open(dir.path()).unwrap();
-        engine.register_provider(DummyJson(PluginManifest {
-            id: "builtin.json".into(),
-            icon: "braces".into(),
-            features: vec![FeatureDef {
+        engine.register_provider(DummyJson(PluginManifest::builtin(
+            "builtin.json",
+            "braces",
+            vec![FeatureDef {
                 code: "json.format".into(),
                 title: "JSON 格式化".into(),
                 explain: "格式化、压缩与实时校验".into(),
                 cmds: vec!["json".into()],
+                mode: FeatureMode::BuiltinView,
+                pinnable: true,
+                icon: None,
             }],
-        }));
+        )));
 
         assert!(engine.search_fast("").is_empty());
 
@@ -393,7 +632,7 @@ mod tests {
                     icon: None,
                     icon_path: None,
                     score: if app { 100. } else { 10. },
-                    payload: serde_json::Value::Null,
+                    payload: Value::Null,
                 };
                 if app {
                     (0..60)
@@ -410,11 +649,7 @@ mod tests {
         let engine = SunToolsEngine::open(dir.path()).unwrap();
         for id in ["builtin.apps", "test.generator"] {
             engine.register_provider(Provider(
-                PluginManifest {
-                    id: id.into(),
-                    icon: String::new(),
-                    features: vec![],
-                },
+                PluginManifest::builtin(id, "", vec![]),
                 Arc::new(AtomicBool::new(false)),
             ));
         }
@@ -456,15 +691,20 @@ mod tests {
     fn register_provider_deduplicates_and_honors_match_manifest_in_search() {
         let dir = tempfile::tempdir().unwrap();
         let engine = SunToolsEngine::open(dir.path()).unwrap();
-        let mk_manifest = |title: &str| PluginManifest {
-            id: "builtin.color".into(),
-            icon: "palette".into(),
-            features: vec![FeatureDef {
-                code: "color.convert".into(),
-                title: title.into(),
-                explain: "HEX/RGB".into(),
-                cmds: vec!["color".into()],
-            }],
+        let mk_manifest = |title: &str| {
+            PluginManifest::builtin(
+                "builtin.color",
+                "palette",
+                vec![FeatureDef {
+                    code: "color.convert".into(),
+                    title: title.into(),
+                    explain: "HEX/RGB".into(),
+                    cmds: vec!["color".into()],
+                    mode: FeatureMode::BuiltinView,
+                    pinnable: true,
+                    icon: None,
+                }],
+            )
         };
 
         engine.register_provider(DynamicOnlyProvider {
@@ -480,5 +720,172 @@ mod tests {
             .feature_item_by_id("feat:builtin.color:color.convert")
             .unwrap();
         assert_eq!(item.title, "New Title");
+    }
+
+    #[test]
+    fn external_plugin_hot_lifecycle_disable_enable_execute_and_uninstall() {
+        struct MarketplaceDemo {
+            manifest: PluginManifest,
+            unloads: Arc<AtomicUsize>,
+        }
+        impl ToolProvider for MarketplaceDemo {
+            fn manifest(&self) -> &PluginManifest {
+                &self.manifest
+            }
+            fn execute(
+                &self,
+                feature_code: &str,
+                _payload: &Value,
+            ) -> Result<ExecuteResult, String> {
+                Ok(ExecuteResult::CopyText {
+                    text: format!("ran:{feature_code}"),
+                    toast: Some("已执行插件".into()),
+                })
+            }
+            fn on_unload(&self) {
+                self.unloads.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SunToolsEngine::open(dir.path()).unwrap();
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let mut manifest = PluginManifest::builtin(
+            "community.weather",
+            "globe",
+            vec![FeatureDef {
+                code: "today".into(),
+                title: "今日天气".into(),
+                explain: "查看本地天气".into(),
+                cmds: vec!["weather".into()],
+                mode: FeatureMode::Command,
+                pinnable: true,
+                icon: None,
+            }],
+        );
+        manifest.origin = PluginOrigin::Marketplace {
+            registry: None,
+            package_sha256: None,
+        };
+        engine.register_provider(MarketplaceDemo {
+            manifest,
+            unloads: Arc::clone(&unloads),
+        });
+
+        // Searchable, pinnable, executable while enabled.
+        let pin = "plugin:community.weather:today";
+        assert!(engine.has_feature(pin));
+        assert!(engine.pinnable_features().iter().any(|(k, _)| k == pin));
+        assert!(
+            engine
+                .search_fast("weather")
+                .iter()
+                .any(|i| i.plugin_id == "community.weather")
+        );
+        let res = engine
+            .execute_plugin("community.weather", "today", &Value::Null)
+            .unwrap();
+        assert!(matches!(res, ExecuteResult::CopyText { text, .. } if text == "ran:today"));
+
+        // Pin to home config, then disable: stays in config, hidden from search & home.
+        let mut cfg = engine.config();
+        assert!(cfg.pin_home_item(pin).unwrap());
+        engine.update_config(cfg).unwrap();
+        engine
+            .set_plugin_enabled("community.weather", false)
+            .unwrap();
+        assert!(!engine.has_feature(pin));
+        assert!(engine.search_fast("weather").is_empty());
+        assert!(
+            engine
+                .execute_plugin("community.weather", "today", &Value::Null)
+                .is_err()
+        );
+        assert!(
+            engine
+                .list_plugins()
+                .iter()
+                .any(|p| p.id == "community.weather"
+                    && p.status == PluginStatus::Disabled
+                    && p.removable)
+        );
+
+        // Re-enable restores visibility.
+        engine
+            .set_plugin_enabled("community.weather", true)
+            .unwrap();
+        assert!(engine.has_feature(pin));
+
+        // Uninstall triggers `on_unload`, removes from search, and prunes pin references.
+        assert!(engine.uninstall_plugin("community.weather", true).unwrap());
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+        assert!(engine.search_fast("weather").is_empty());
+        assert!(!engine.config().pinned_home_items.iter().any(|p| p == pin));
+    }
+
+    #[test]
+    fn search_fast_handles_large_catalog_within_budget() {
+        struct SyntheticCatalog {
+            manifest: PluginManifest,
+            entries: Vec<(String, PinyinText)>,
+        }
+        impl ToolProvider for SyntheticCatalog {
+            fn manifest(&self) -> &PluginManifest {
+                &self.manifest
+            }
+            fn query(&self, query: &SearchQuery<'_>) -> Vec<SearchItem> {
+                with_fuzzy_scorer(|scorer| {
+                    self.entries
+                        .iter()
+                        .filter_map(|(id, py)| {
+                            let score = scorer.score_pinyin(query.text, py)?;
+                            Some(SearchItem {
+                                id: id.clone(),
+                                plugin_id: self.manifest.id.clone(),
+                                feature_code: "apps.launch".into(),
+                                kind: ItemKind::App,
+                                title: py.raw.clone(),
+                                subtitle: None,
+                                icon: None,
+                                icon_path: None,
+                                score,
+                                payload: Value::Null,
+                            })
+                        })
+                        .collect()
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SunToolsEngine::open(dir.path()).unwrap();
+        let entries = (0..500)
+            .map(|i| {
+                let title = if i % 2 == 0 {
+                    format!("开发工具示例应用 {i}")
+                } else {
+                    format!("Studio Code Workspace {i}")
+                };
+                (format!("app:synth:{i}"), to_pinyin_text(&title))
+            })
+            .collect();
+        engine.register_provider(SyntheticCatalog {
+            manifest: PluginManifest::builtin("builtin.apps", "app-window", vec![]),
+            entries,
+        });
+
+        let start = std::time::Instant::now();
+        for q in ["kfgj", "code", "ws 499", "示例", "studio"] {
+            for _ in 0..40 {
+                let hits = engine.search_fast(q);
+                assert!(!hits.is_empty());
+                assert!(hits.len() <= RESULT_LIMIT);
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "200 searches over 500 entries took {:?}",
+            start.elapsed()
+        );
     }
 }

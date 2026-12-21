@@ -41,11 +41,11 @@ pub struct IpProvider(PluginManifest);
 
 impl Default for IpProvider {
     fn default() -> Self {
-        Self(PluginManifest {
-            id: "builtin.ip".into(),
-            icon: "globe".into(),
-            features: suntools_plugin::builtin::features("builtin.ip"),
-        })
+        Self(PluginManifest::builtin(
+            "builtin.ip",
+            "globe",
+            suntools_plugin::builtin::features("builtin.ip"),
+        ))
     }
 }
 
@@ -56,7 +56,7 @@ impl ToolProvider for IpProvider {
 
     fn query(&self, query: &SearchQuery<'_>) -> Vec<SearchItem> {
         let input = query.text;
-        if input.len() > 64 {
+        if input.len() > 64 || !input.bytes().any(|b| b == b'.' || b == b':') {
             return Vec::new();
         }
         let raw = crate::command_argument(input, &["ip"]).unwrap_or(input);

@@ -1,11 +1,11 @@
 //! Real GPUI views on the test platform. No tray, native dialogs, global
 //! shortcuts, desktop clipboard, disk index or user configuration.
-use crate::state::{AppState, WindowRegistry};
+use crate::state::{AppState, SharedMutex, WindowRegistry};
 use gpui_kit::{
     AppContext, Bounds, ClipboardItem, Context, Entity, MouseButton, Pixels, Render,
     TestAppContext, VisualTestContext, Window, base::Root, point, px,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use suntools_core::{SunToolsEngine, ThemeMode};
 use suntools_platform::AppPaths;
 use suntools_plugin::ToolProvider;
@@ -84,11 +84,12 @@ pub fn app_with(opts: TestAppOptions) -> TestAppContext {
                 logs_dir: Default::default(),
                 cache_dir: Default::default(),
                 icons_dir: Default::default(),
+                plugins_dir: Default::default(),
             }),
             engine,
             apps,
             scanner: None,
-            windows: Arc::new(Mutex::new(windows)),
+            windows: SharedMutex::new(windows),
             hotkey_warnings: Default::default(),
             updater: crate::updater::UpdateManager::new(),
             events_tx: async_channel::unbounded().0,

@@ -47,11 +47,7 @@ impl Default for GeneratorProvider {
 impl GeneratorProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.generator".into(),
-                icon: "dices".into(),
-                features: vec![],
-            },
+            manifest: PluginManifest::builtin("builtin.generator", "dices", vec![]),
         }
     }
 }
@@ -98,83 +94,99 @@ impl ToolProvider for GeneratorProvider {
             return Vec::new();
         }
         let mut parts = trimmed.split_whitespace();
-        let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+        let cmd = parts.next().unwrap_or("");
+        let is_uuid = cmd.eq_ignore_ascii_case("uuid")
+            || cmd.eq_ignore_ascii_case("uuid4")
+            || cmd.eq_ignore_ascii_case("guid");
+        let is_uuid7 = !is_uuid && cmd.eq_ignore_ascii_case("uuid7");
+        let is_nanoid = !is_uuid
+            && !is_uuid7
+            && (cmd.eq_ignore_ascii_case("nanoid") || cmd.eq_ignore_ascii_case("nid"));
+        let is_pwd = !is_uuid
+            && !is_uuid7
+            && !is_nanoid
+            && (cmd.eq_ignore_ascii_case("pwd")
+                || cmd.eq_ignore_ascii_case("pass")
+                || cmd.eq_ignore_ascii_case("password")
+                || cmd.eq_ignore_ascii_case("mima")
+                || cmd == "密码");
+        if !is_uuid && !is_uuid7 && !is_nanoid && !is_pwd {
+            return Vec::new();
+        }
         let Ok(arg_len) = parse_len_arg(parts) else {
             return Vec::new();
         };
 
-        match cmd.as_str() {
-            "uuid" | "uuid4" | "guid" if arg_len.is_none() => {
-                let v4 = Uuid::new_v4();
-                let v7 = Uuid::now_v7();
-                vec![
-                    make_inline(
-                        "gen:uuid4",
-                        v4.to_string(),
-                        "UUID v4（随机）· 回车复制".into(),
-                        2480.0,
-                    ),
-                    make_inline(
-                        "gen:uuid4_simple",
-                        v4.simple().to_string(),
-                        "UUID v4（32 位无横线）· 回车复制".into(),
-                        2460.0,
-                    ),
-                    make_inline(
-                        "gen:uuid7",
-                        v7.to_string(),
-                        "UUID v7（时间有序）· 回车复制".into(),
-                        2450.0,
-                    ),
-                ]
-            }
-            "uuid7" if arg_len.is_none() => {
-                let v7 = Uuid::now_v7();
-                vec![
-                    make_inline(
-                        "gen:uuid7",
-                        v7.to_string(),
-                        "UUID v7（时间有序）· 回车复制".into(),
-                        2500.0,
-                    ),
-                    make_inline(
-                        "gen:uuid7_simple",
-                        v7.simple().to_string(),
-                        "UUID v7（32 位无横线）· 回车复制".into(),
-                        2470.0,
-                    ),
-                ]
-            }
-            "nanoid" | "nid" => {
-                let len = arg_len.unwrap_or(21).clamp(4, 128);
-                vec![make_inline(
-                    "gen:nanoid",
-                    generate_nanoid(len),
-                    format!("NanoID（{len} 位）· 回车复制"),
+        if is_uuid && arg_len.is_none() {
+            let v4 = Uuid::new_v4();
+            let v7 = Uuid::now_v7();
+            vec![
+                make_inline(
+                    "gen:uuid4",
+                    v4.to_string(),
+                    "UUID v4（随机）· 回车复制".into(),
                     2480.0,
-                )]
-            }
-            "pwd" | "pass" | "password" | "mima" | "密码" => {
-                let len = arg_len.unwrap_or(16).clamp(MIN_LENGTH, MAX_LENGTH);
-                // Bare descriptive queries open the configurable tool first.
-                // Keep the quick-copy shortcuts and explicit lengths at the top.
-                let quick = arg_len.is_some() || matches!(cmd.as_str(), "pwd" | "pass");
-                vec![
-                    make_inline(
-                        "gen:pwd_strong",
-                        generate_password(len),
-                        format!("随机强密码（{len} 位，含符号）· 回车复制"),
-                        if quick { 2480.0 } else { 1200.0 },
-                    ),
-                    make_inline(
-                        "gen:pwd_alnum",
-                        generate_alnum_password(len),
-                        format!("随机密码（{len} 位，仅字母数字）· 回车复制"),
-                        if quick { 2450.0 } else { 1180.0 },
-                    ),
-                ]
-            }
-            _ => Vec::new(),
+                ),
+                make_inline(
+                    "gen:uuid4_simple",
+                    v4.simple().to_string(),
+                    "UUID v4（32 位无横线）· 回车复制".into(),
+                    2460.0,
+                ),
+                make_inline(
+                    "gen:uuid7",
+                    v7.to_string(),
+                    "UUID v7（时间有序）· 回车复制".into(),
+                    2450.0,
+                ),
+            ]
+        } else if is_uuid7 && arg_len.is_none() {
+            let v7 = Uuid::now_v7();
+            vec![
+                make_inline(
+                    "gen:uuid7",
+                    v7.to_string(),
+                    "UUID v7（时间有序）· 回车复制".into(),
+                    2500.0,
+                ),
+                make_inline(
+                    "gen:uuid7_simple",
+                    v7.simple().to_string(),
+                    "UUID v7（32 位无横线）· 回车复制".into(),
+                    2470.0,
+                ),
+            ]
+        } else if is_nanoid {
+            let len = arg_len.unwrap_or(21).clamp(4, 128);
+            vec![make_inline(
+                "gen:nanoid",
+                generate_nanoid(len),
+                format!("NanoID（{len} 位）· 回车复制"),
+                2480.0,
+            )]
+        } else if is_pwd {
+            let len = arg_len.unwrap_or(16).clamp(MIN_LENGTH, MAX_LENGTH);
+            // Bare descriptive queries open the configurable tool first.
+            // Keep the quick-copy shortcuts and explicit lengths at the top.
+            let quick = arg_len.is_some()
+                || cmd.eq_ignore_ascii_case("pwd")
+                || cmd.eq_ignore_ascii_case("pass");
+            vec![
+                make_inline(
+                    "gen:pwd_strong",
+                    generate_password(len),
+                    format!("随机强密码（{len} 位，含符号）· 回车复制"),
+                    if quick { 2480.0 } else { 1200.0 },
+                ),
+                make_inline(
+                    "gen:pwd_alnum",
+                    generate_alnum_password(len),
+                    format!("随机密码（{len} 位，仅字母数字）· 回车复制"),
+                    if quick { 2450.0 } else { 1180.0 },
+                ),
+            ]
+        } else {
+            Vec::new()
         }
     }
 }

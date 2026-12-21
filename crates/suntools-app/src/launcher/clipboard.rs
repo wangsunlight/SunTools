@@ -21,7 +21,7 @@ impl LauncherView {
     pub(super) fn refresh_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_link_details = false;
         let state = cx.global::<AppState>();
-        let visible = state.windows.lock().unwrap().launcher_visible;
+        let visible = state.windows.lock().launcher_visible;
         if !state
             .engine
             .with_config(|cfg| clipboard_allowed(visible, cfg))
@@ -58,12 +58,7 @@ impl LauncherView {
                     || this.active_tool.is_some()
                     || this.onboarding.is_some()
                     || !this.query.trim().is_empty()
-                    || !cx
-                        .global::<AppState>()
-                        .windows
-                        .lock()
-                        .unwrap()
-                        .launcher_visible
+                    || !cx.global::<AppState>().windows.lock().launcher_visible
                 {
                     return;
                 }
@@ -112,6 +107,9 @@ impl LauncherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.launching {
+            return;
+        }
         // Old frames must not run an action after the clipboard suggestion changes.
         let Some(suggestion) = self.clipboard_suggestion.take_if(|s| {
             s.source_fingerprint == source_fingerprint && (!secondary || s.secondary.is_some())
@@ -157,13 +155,16 @@ impl LauncherView {
                     cx,
                 );
             }
-            ClipAction::OpenUrl(url) => match suntools_platform::open_target(&url) {
-                Ok(()) => self.hide_self(false, window, cx),
-                Err(err) => {
-                    self.sync_window_size(window, true, cx);
-                    self.show_toast(ToastKind::Error, format!("打开链接失败：{err}"), cx);
-                }
-            },
+            ClipAction::OpenUrl(url) => {
+                self.spawn_launch_action(
+                    None,
+                    "打开链接失败",
+                    true,
+                    move || suntools_platform::open_target(&url),
+                    window,
+                    cx,
+                );
+            }
             ClipAction::Copy(value) => match copy_text_to_clipboard(&value) {
                 Ok(()) => {
                     self.sync_window_size(window, true, cx);

@@ -545,11 +545,11 @@ impl Default for CryptoToolProvider {
 impl CryptoToolProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.crypto".into(),
-                icon: "key-round".into(),
-                features: suntools_plugin::builtin::features("builtin.crypto"),
-            },
+            manifest: PluginManifest::builtin(
+                "builtin.crypto",
+                "key-round",
+                suntools_plugin::builtin::features("builtin.crypto"),
+            ),
         }
     }
 }

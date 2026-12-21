@@ -22,34 +22,45 @@ pub fn evaluate_inline(raw: &str) -> Option<CalcResult> {
         return None;
     }
 
-    // 1. Check `<lhs> to/in <unit>` conversion.
-    let lower = s.to_ascii_lowercase();
-    if let Some((lhs, rhs)) = split_conversion(&lower) {
-        if let Some(res) = eval_radix_conversion(lhs, rhs) {
-            return Some(res);
-        }
-        if let Some(res) = eval_unit_conversion(lhs, rhs) {
-            return Some(res);
+    // Fast zero-allocation prefilter: every valid calculation, radix literal, or unit conversion
+    // contains at least one ASCII digit or arithmetic operator byte.
+    let mut has_digit = false;
+    let mut has_op = false;
+    for &b in s.as_bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'^') {
+            has_op = true;
         }
     }
+    if !has_digit && !has_op {
+        return None;
+    }
 
-    // Direct literals and explicit conversions share the same sign and radix rules.
-    if let Some((label, _)) = radix_prefix(lower.trim_start_matches(['+', '-'])) {
-        return Some(CalcResult {
-            value: parse_int_literal(&lower)?.to_string(),
-            subtitle: format!("{label} {s} → 十进制"),
-            exact: true,
-        });
+    // 1. Check `<lhs> to/in <unit>` conversion and direct radix literals (all require a digit).
+    let lower = s.to_ascii_lowercase();
+    if has_digit {
+        if let Some((lhs, rhs)) = split_conversion(&lower) {
+            if let Some(res) = eval_radix_conversion(lhs, rhs) {
+                return Some(res);
+            }
+            if let Some(res) = eval_unit_conversion(lhs, rhs) {
+                return Some(res);
+            }
+        }
+
+        // Direct literals and explicit conversions share the same sign and radix rules.
+        if let Some((label, _)) = radix_prefix(lower.trim_start_matches(['+', '-'])) {
+            return Some(CalcResult {
+                value: parse_int_literal(&lower)?.to_string(),
+                subtitle: format!("{label} {s} → 十进制"),
+                exact: true,
+            });
+        }
     }
 
     // 3. Arithmetic expression (must contain at least one binary operator; skip bare dates/signed literals).
-    if (!explicit && looks_like_date(s)) || looks_like_bare_signed_number(s) {
-        return None;
-    }
-    let has_op = s
-        .chars()
-        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '%' | '^'));
-    if !has_op {
+    if !has_op || (!explicit && looks_like_date(s)) || looks_like_bare_signed_number(s) {
         return None;
     }
     let mut parser = Parser::new(&lower);
@@ -79,14 +90,18 @@ fn looks_like_date(s: &str) -> bool {
     } else {
         return false;
     };
-    let parts: Vec<&str> = s.split(sep).collect();
-    if parts.len() != 3 {
+    let mut parts = s.split(sep);
+    let (Some(y), Some(m), Some(d), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return false;
-    }
-    parts[0].len() == 4
-        && (1..=2).contains(&parts[1].len())
-        && (1..=2).contains(&parts[2].len())
-        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    y.len() == 4
+        && (1..=2).contains(&m.len())
+        && (1..=2).contains(&d.len())
+        && y.bytes().all(|b| b.is_ascii_digit())
+        && m.bytes().all(|b| b.is_ascii_digit())
+        && d.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn looks_like_bare_signed_number(s: &str) -> bool {
@@ -567,11 +582,7 @@ impl Default for CalculatorProvider {
 impl CalculatorProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.calculator".into(),
-                icon: "calculator".into(),
-                features: vec![],
-            },
+            manifest: PluginManifest::builtin("builtin.calculator", "calculator", vec![]),
         }
     }
 }

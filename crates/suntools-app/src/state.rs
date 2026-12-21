@@ -23,7 +23,6 @@ pub enum AppEvent {
     PinClipboard,
     PinCommand(u64, crate::views::pin::PinCommand),
     ToggleAllPins,
-    RestoreAllPinsClickThrough,
     AppsRefreshed,
     OpenSettings,
     CheckForUpdates,
@@ -54,10 +53,15 @@ pub enum ActiveTool {
     },
     Password,
     Settings,
+    PluginDetail {
+        title: String,
+        content: String,
+        copy_text: Option<String>,
+    },
 }
 
 impl ActiveTool {
-    pub fn title(&self) -> &'static str {
+    pub fn title(&self) -> &str {
         match self {
             Self::Json { .. } => "JSON 格式化",
             Self::Crypto { .. } => "加密解密与编解码",
@@ -66,6 +70,7 @@ impl ActiveTool {
             Self::Qr { .. } => "二维码",
             Self::Password => "密码生成",
             Self::Settings => "偏好设置",
+            Self::PluginDetail { title, .. } => title.as_str(),
         }
     }
 
@@ -157,6 +162,32 @@ impl WindowRegistry {
     }
 }
 
+/// Shared mutex that always recovers from poisoning so a panic in one callback
+/// never cascades into subsequent hotkey, tray, or window events.
+pub struct SharedMutex<T>(Arc<Mutex<T>>);
+
+impl<T> Clone for SharedMutex<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: Default> Default for SharedMutex<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> SharedMutex<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Global application state accessible from any GPUI view via `cx.global::<AppState>()`.
 #[derive(Clone)]
 pub struct AppState {
@@ -164,8 +195,8 @@ pub struct AppState {
     pub engine: Arc<SunToolsEngine>,
     pub apps: Arc<AppSearchProvider>,
     pub scanner: Option<std::sync::mpsc::SyncSender<()>>,
-    pub windows: Arc<Mutex<WindowRegistry>>,
-    pub hotkey_warnings: Arc<Mutex<Vec<String>>>,
+    pub windows: SharedMutex<WindowRegistry>,
+    pub hotkey_warnings: SharedMutex<Vec<String>>,
     pub updater: crate::updater::UpdateManager,
     pub events_tx: Sender<AppEvent>,
 }
@@ -204,7 +235,7 @@ impl AppState {
             let warnings =
                 cx.global_mut::<HotkeyController>()
                     .apply_config(Some(&prev), &cfg, persist)?;
-            *self.hotkey_warnings.lock().unwrap() = warnings;
+            *self.hotkey_warnings.lock() = warnings;
         } else {
             persist()?;
         }
@@ -219,7 +250,7 @@ impl AppState {
             let windows = self.windows.clone();
             cx.defer(move |cx| {
                 let target = {
-                    let reg = windows.lock().unwrap();
+                    let reg = windows.lock();
                     reg.launcher.zip(reg.launcher_view.clone())
                 };
                 if let Some((handle, view)) = target {
@@ -249,7 +280,7 @@ impl AppState {
 
     pub fn diagnostics_summary(&self) -> String {
         let cfg = self.config();
-        let warns = self.hotkey_warnings.lock().unwrap().clone();
+        let warns = self.hotkey_warnings.lock().clone();
         let warn_str = if warns.is_empty() {
             "无".to_string()
         } else {
@@ -278,7 +309,7 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
             // Snapshot handles and release the registry lock BEFORE calling `cx.update_window`
             // so any window callback that touches `state.windows` cannot deadlock on the main thread.
             let (launcher, settings, detached) = {
-                let reg = state.windows.lock().unwrap();
+                let reg = state.windows.lock();
                 (reg.launcher, reg.settings, reg.detached.clone())
             };
             if let Some(h) = launcher {
@@ -306,7 +337,6 @@ pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
                 state
                     .windows
                     .lock()
-                    .unwrap()
                     .detached
                     .retain(|h| !dead_detached.contains(h));
             }
@@ -367,6 +397,18 @@ fn sync_auto_launch(enabled: bool) -> Result<()> {
 /// Converts a straight RGBA image into a GPUI `RenderImage` (performing the required RGBA -> BGRA swap).
 pub fn rgba_to_render_image(src: &RgbaImage) -> Arc<RenderImage> {
     let bgra = suntools_capture::rgba_to_bgra(src);
+    Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
+}
+
+/// Converts an owned straight RGBA image into a GPUI `RenderImage` in place with zero full-frame copy.
+#[cfg(all(test, feature = "ui-tests"))]
+pub fn into_render_image(src: RgbaImage) -> Arc<RenderImage> {
+    let bgra = suntools_capture::rgba_to_bgra_in_place(src);
+    Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
+}
+
+/// Wraps an owned top-down BGRA8 buffer directly into a GPUI `RenderImage` with zero copy or swap.
+pub fn bgra_into_render_image(bgra: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
 }
 
@@ -508,12 +550,6 @@ pub fn apply_overlay_native_style(window: &Window, screen_saver_level: bool) {
     }
 }
 
-pub fn set_native_click_through(window: &Window, enabled: bool) {
-    if let Ok(wh) = HasWindowHandle::window_handle(window) {
-        suntools_platform::set_window_click_through(wh.as_raw(), enabled);
-    }
-}
-
 pub fn set_native_topmost(window: &Window, topmost: bool) {
     if let Ok(wh) = HasWindowHandle::window_handle(window) {
         suntools_platform::set_window_topmost(wh.as_raw(), topmost);
@@ -535,6 +571,33 @@ where
         })
         .ok();
     rx
+}
+
+/// Runs a blocking native shell or OS action on a dedicated OS thread (away from GPUI's UI thread
+/// and mutable `App` borrow, and isolated from MTA worker pools so Windows COM STA initializes
+/// cleanly) and returns a future resolving to its result.
+pub fn spawn_shell_action<T, F>(
+    f: F,
+) -> impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    let spawn_err = std::thread::Builder::new()
+        .name("suntools-shell-action".into())
+        .spawn(move || {
+            let _ = tx.send_blocking(f());
+        })
+        .err();
+    async move {
+        if let Some(err) = spawn_err {
+            return Err(anyhow::anyhow!("无法启动后台操作：{err}"));
+        }
+        rx.recv()
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("后台操作意外中断")))
+    }
 }
 
 /// Formats byte sizes cleanly for UI metadata.
@@ -568,6 +631,31 @@ mod tests {
         assert!(!is_self_copied(super::text_fingerprint("hello")));
         record_self_copied(None);
         assert!(!is_self_copied(super::text_fingerprint("hello")));
+    }
+
+    #[test]
+    fn shared_mutex_recovers_from_poison() {
+        let mutex = super::SharedMutex::new(41usize);
+        let cloned = mutex.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = cloned.lock();
+            *guard = 42;
+            panic!("simulated callback panic");
+        })
+        .join();
+        assert_eq!(*mutex.lock(), 42);
+    }
+
+    #[test]
+    fn spawn_shell_action_runs_on_a_separate_os_thread() {
+        let caller = std::thread::current().id();
+        let fut = super::spawn_shell_action(|| Ok(std::thread::current().id()));
+        let worker = smol::block_on(fut).unwrap();
+        assert_ne!(worker, caller);
+
+        let fut = super::spawn_shell_action::<(), _>(|| anyhow::bail!("shell failed"));
+        let err = smol::block_on(fut).unwrap_err();
+        assert!(err.to_string().contains("shell failed"));
     }
 
     #[test]

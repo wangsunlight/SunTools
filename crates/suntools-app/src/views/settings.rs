@@ -5,6 +5,7 @@ use crate::hotkeys;
 use crate::icons::render_setting_icon;
 use crate::state::{
     AppEvent, AppState, copy_text_to_clipboard, set_native_topmost, spawn_native_dialog,
+    spawn_shell_action,
 };
 use crate::ui::{
     EMBEDDED_HEADER_PR_NO_DETACH, Palette, RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
@@ -36,6 +37,7 @@ pub struct SettingsView {
     confirm_clear_launcher: bool,
     pins_expanded: bool,
     picking: bool,
+    launching_installer: bool,
     has_screen_recording_permission: bool,
     toast: ToastState,
     _subs: Vec<Subscription>,
@@ -73,6 +75,7 @@ impl SettingsView {
             confirm_clear_launcher: false,
             pins_expanded: false,
             picking: false,
+            launching_installer: false,
             has_screen_recording_permission,
             toast: ToastState::default(),
             _subs: subscriptions,
@@ -89,6 +92,23 @@ impl SettingsView {
 
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.toast.show_timed(kind, msg, cx, |v| &mut v.toast);
+    }
+
+    fn run_external_action(
+        &self,
+        failure: &'static str,
+        action: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = spawn_shell_action(action);
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = pending.await {
+                let _ = this.update(cx, |t, cx| {
+                    t.show_toast(ToastKind::Error, format!("{failure}：{err}"), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     // The standalone and embedded windows can be open at the same time.

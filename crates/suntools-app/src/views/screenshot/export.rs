@@ -7,10 +7,12 @@ enum Destination {
     Qr(u64),
 }
 
-// Snapshot only the lightweight edit state on the UI thread. The frozen frame
-// and completed annotations are shared with the overlay.
+// Snapshot only the lightweight edit state on the UI thread. The frozen single BGRA
+// RenderImage frame and completed annotations are shared with the overlay.
 struct Crop {
-    pixels: Arc<image::RgbaImage>,
+    frame: Arc<RenderImage>,
+    width: u32,
+    height: u32,
     area: Rect2D,
     scales: (f32, f32),
     annotations: Arc<Vec<Annotation>>,
@@ -18,8 +20,14 @@ struct Crop {
 
 impl Crop {
     fn render(self) -> anyhow::Result<image::RgbaImage> {
-        render_annotated_crop(
-            &self.pixels,
+        let bgra = self
+            .frame
+            .as_bytes(0)
+            .ok_or_else(|| anyhow::anyhow!("截图帧缓冲区不可用"))?;
+        render_annotated_crop_bgra(
+            bgra,
+            self.width,
+            self.height,
             self.area,
             self.scales.0,
             self.scales.1,
@@ -33,7 +41,9 @@ impl ScreenshotOverlayView {
         self.sync_view_size(window);
         self.commit_pending_text(window, cx);
         Crop {
-            pixels: self.monitor.rgba.clone(),
+            frame: self.render_image.clone(),
+            width: self.monitor.physical_width(),
+            height: self.monitor.physical_height(),
             area: self
                 .selection
                 .unwrap_or(Rect2D {
@@ -72,7 +82,7 @@ impl ScreenshotOverlayView {
         let registry = cx.global::<crate::state::AppState>().windows.clone();
         let epoch = match dest {
             Destination::Qr(epoch) => epoch,
-            _ => registry.lock().unwrap().screenshot_epoch,
+            _ => registry.lock().screenshot_epoch,
         };
         let area = crop.area;
         let scales = crop.scales;
@@ -88,14 +98,13 @@ impl ScreenshotOverlayView {
                 .background_executor()
                 .spawn(async move { crop.render() })
                 .await;
-            if registry.lock().unwrap().screenshot_epoch != epoch {
+            if registry.lock().screenshot_epoch != epoch {
                 return;
             }
             let _ = this.update_in(cx, |this, window, cx| match (dest, result) {
                 (Destination::Qr(_), result) => {
                     registry
                         .lock()
-                        .unwrap()
                         .finish_qr_capture(result.map_err(|_| "无法截取选区，请重试"));
                     window_manager::close_screenshots_from(window, cx);
                 }
@@ -138,6 +147,28 @@ impl ScreenshotOverlayView {
             }
             self.complete_export(result, "复制", window, cx);
         }
+    }
+
+    pub(super) fn open_scan_url(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        self.toast = Some("正在打开链接…".into());
+        cx.notify();
+        let pending = spawn_shell_action(move || suntools_platform::open_target(&url));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.complete_export(result, "打开链接", window, cx);
+            });
+        })
+        .detach();
     }
 
     fn pin_crop(

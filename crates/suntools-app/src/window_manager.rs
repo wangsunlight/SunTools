@@ -3,8 +3,8 @@ use crate::launcher::LauncherView;
 use crate::state::apply_overlay_native_style;
 use crate::state::{
     ActiveTool, AppEvent, AppState, QrCaptureResult, apply_launcher_native_style,
-    apply_native_chrome, raw_window_handle_of, read_clipboard_text_bounded,
-    read_image_from_clipboard, run_native_deferred, run_native_for_handle, with_live_raw_handle,
+    apply_native_chrome, read_clipboard_text_bounded, read_image_from_clipboard,
+    run_native_deferred, run_native_for_handle, with_live_raw_handle,
 };
 use crate::views::{self, PinView, ScreenshotOverlayView, SettingsView};
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -27,7 +27,7 @@ pub fn launcher_background() -> WindowBackgroundAppearance {
 /// Recompute the current search and the home layout after the index is swapped.
 pub fn apps_refreshed(cx: &mut App) {
     let launcher = {
-        let reg = cx.global::<AppState>().windows.lock().unwrap();
+        let reg = cx.global::<AppState>().windows.lock();
         reg.launcher.zip(reg.launcher_view.clone())
     };
     if let Some((handle, view)) = launcher {
@@ -43,7 +43,7 @@ pub fn apps_refreshed(cx: &mut App) {
 pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
     let state = cx.global::<AppState>().clone();
     {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         if reg.launcher_opening {
             if show_immediately {
                 reg.launcher_visible = true;
@@ -75,9 +75,9 @@ pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         apply_launcher_native_style(window, is_dark);
         let lv = cx.new(|cx| LauncherView::new(window, cx));
-        state_for_open.windows.lock().unwrap().launcher_view = Some(lv.clone());
+        state_for_open.windows.lock().launcher_view = Some(lv.clone());
         if show_immediately {
-            state_for_open.windows.lock().unwrap().launcher_visible = true;
+            state_for_open.windows.lock().launcher_visible = true;
             lv.update(cx, |v, cx| v.prepare_for_show(false, window, cx));
             run_native_deferred(window, cx, |raw| {
                 suntools_platform::position_window_on_cursor_monitor(raw, 0.22);
@@ -92,7 +92,7 @@ pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
     cx.spawn(async move |cx| match task.await {
         Ok((handle, _view)) => {
             let need_show = {
-                let mut reg = state.windows.lock().unwrap();
+                let mut reg = state.windows.lock();
                 reg.launcher_opening = false;
                 reg.launcher = Some(handle);
                 let want_visible = reg.launcher_visible;
@@ -106,7 +106,7 @@ pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
             }
         }
         Err(err) => {
-            let mut reg = state.windows.lock().unwrap();
+            let mut reg = state.windows.lock();
             reg.launcher_opening = false;
             reg.launcher_visible = false;
             tracing::error!("failed to open launcher window: {err:#}");
@@ -117,7 +117,7 @@ pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
 
 pub fn toggle_launcher(cx: &mut App) {
     let (handle, visible, recently_hidden) = {
-        let reg = cx.global::<AppState>().windows.lock().unwrap();
+        let reg = cx.global::<AppState>().windows.lock();
         let recent = reg
             .last_hidden_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
@@ -137,7 +137,7 @@ pub fn toggle_launcher(cx: &mut App) {
             Ok(_) => {}
             Err(_) => {
                 // Window was closed externally (e.g. Alt+F4): clear stale handle so it reopens immediately.
-                let mut reg = cx.global::<AppState>().windows.lock().unwrap();
+                let mut reg = cx.global::<AppState>().windows.lock();
                 reg.launcher = None;
                 reg.launcher_view = None;
                 reg.launcher_visible = false;
@@ -152,7 +152,7 @@ pub fn toggle_launcher(cx: &mut App) {
 pub fn show_launcher(cx: &mut App) {
     let state = cx.global::<AppState>().clone();
     let (handle, view, was_visible) = {
-        let reg = state.windows.lock().unwrap();
+        let reg = state.windows.lock();
         (
             reg.launcher,
             reg.launcher_view.clone(),
@@ -167,7 +167,7 @@ pub fn show_launcher(cx: &mut App) {
     // Capture the real external foreground app before inspecting clipboard or showing our window.
     suntools_platform::capture_previous_foreground();
 
-    state.windows.lock().unwrap().launcher_visible = true;
+    state.windows.lock().launcher_visible = true;
     let updated = cx.update_window(handle, |_, window, cx| {
         if let Some(ref v) = view {
             v.update(cx, |lv, cx| lv.prepare_for_show(was_visible, window, cx));
@@ -175,14 +175,14 @@ pub fn show_launcher(cx: &mut App) {
     });
     if updated.is_ok() {
         {
-            let mut reg = state.windows.lock().unwrap();
+            let mut reg = state.windows.lock();
             reg.last_hidden_at = None;
             reg.last_shown_at = Some(Instant::now());
         }
         let st = state;
         let view_focus = view;
         cx.spawn(async move |cx| {
-            if !st.windows.lock().unwrap().launcher_visible {
+            if !st.windows.lock().launcher_visible {
                 return;
             }
             // Fetch the raw handle right before OS calls so a closed window is never dereferenced.
@@ -204,7 +204,7 @@ pub fn show_launcher(cx: &mut App) {
             if !was_visible {
                 // Re-align once after Win32 commits an asynchronous resize, re-checking liveness.
                 smol::Timer::after(Duration::from_millis(28)).await;
-                if st.windows.lock().unwrap().launcher_visible {
+                if st.windows.lock().launcher_visible {
                     with_live_raw_handle(handle, cx, |raw| {
                         suntools_platform::position_window_on_cursor_monitor(raw, 0.22);
                     });
@@ -213,7 +213,7 @@ pub fn show_launcher(cx: &mut App) {
         })
         .detach();
     } else {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         reg.launcher = None;
         reg.launcher_view = None;
         reg.launcher_visible = false;
@@ -226,12 +226,12 @@ pub fn show_launcher(cx: &mut App) {
 pub fn hide_launcher_current(window: &mut Window, restore_prev_focus: bool, cx: &mut App) {
     let state = cx.global::<AppState>().clone();
     {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         reg.launcher_visible = false;
         reg.last_hidden_at = Some(Instant::now());
     }
     run_native_deferred(window, cx, move |raw| {
-        if !state.windows.lock().unwrap().launcher_visible {
+        if !state.windows.lock().launcher_visible {
             suntools_platform::set_window_visible(raw, false, false, restore_prev_focus);
         }
     });
@@ -242,7 +242,7 @@ pub fn hide_launcher_current(window: &mut Window, restore_prev_focus: bool, cx: 
 pub fn hide_launcher(restore_prev_focus: bool, cx: &mut App) {
     let state = cx.global::<AppState>().clone();
     let (handle, view) = {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         reg.launcher_visible = false;
         reg.last_hidden_at = Some(Instant::now());
         (reg.launcher, reg.launcher_view.clone())
@@ -255,12 +255,12 @@ pub fn hide_launcher(restore_prev_focus: bool, cx: &mut App) {
         });
         if ok.is_ok() {
             run_native_for_handle(handle, cx, move |raw| {
-                if !state.windows.lock().unwrap().launcher_visible {
+                if !state.windows.lock().launcher_visible {
                     suntools_platform::set_window_visible(raw, false, false, restore_prev_focus);
                 }
             });
         } else {
-            let mut reg = state.windows.lock().unwrap();
+            let mut reg = state.windows.lock();
             if reg.launcher == Some(handle) {
                 reg.launcher = None;
                 reg.launcher_view = None;
@@ -271,8 +271,9 @@ pub fn hide_launcher(restore_prev_focus: bool, cx: &mut App) {
 
 /// Opens a built-in tool inside its own standard resizable window.
 pub fn open_detached_tool(tool: ActiveTool, cx: &mut App) {
+    let title = tool.title().to_owned();
     open_detached_with(
-        tool.title(),
+        &title,
         Box::new(move |window, cx| views::build_tool_view(&tool, false, window, cx)),
         cx,
     )
@@ -309,12 +310,12 @@ pub fn open_detached_with(
     });
     cx.spawn(async move |cx| {
         let (handle, _) = task.await?;
-        let existing = state.windows.lock().unwrap().detached.clone();
+        let existing = state.windows.lock().detached.clone();
         let dead: Vec<AnyWindowHandle> = existing
             .into_iter()
             .filter(|h| cx.update_window(*h, |_, _, _| {}).is_err())
             .collect();
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         if !dead.is_empty() {
             reg.detached.retain(|h| !dead.contains(h));
         }
@@ -326,7 +327,7 @@ pub fn open_detached_with(
 /// Opens (or focuses) the Settings window.
 pub fn open_settings_window(cx: &mut App) {
     let state = cx.global::<AppState>().clone();
-    let existing = state.windows.lock().unwrap().settings;
+    let existing = state.windows.lock().settings;
     if let Some(existing) = existing {
         let ok = cx.update_window(existing, |_, window, cx| {
             window.activate_window();
@@ -335,13 +336,13 @@ pub fn open_settings_window(cx: &mut App) {
         if ok.is_ok() {
             return;
         }
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         if reg.settings == Some(existing) {
             reg.settings = None;
         }
     }
     {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         if reg.settings_opening {
             return;
         }
@@ -371,7 +372,7 @@ pub fn open_settings_window(cx: &mut App) {
     });
     cx.spawn(async move |_| {
         let opened = task.await;
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         reg.settings_opening = false;
         if let Ok((handle, _)) = opened {
             reg.settings = Some(handle);
@@ -383,7 +384,7 @@ pub fn open_settings_window(cx: &mut App) {
 /// Closes all open screenshot overlay windows from OUTSIDE any screenshot window.
 pub fn close_all_screenshots(cx: &mut App) {
     let handles: Vec<AnyWindowHandle> = {
-        let mut reg = cx.global::<AppState>().windows.lock().unwrap();
+        let mut reg = cx.global::<AppState>().windows.lock();
         reg.invalidate_screenshots()
     };
     for h in handles {
@@ -396,13 +397,7 @@ pub fn close_all_screenshots(cx: &mut App) {
 /// Keep the current crop and annotations alive while the native dialog runs.
 /// Show the active monitor last so keyboard focus returns to the selection.
 pub fn show_screenshot_overlays(current: &Window, visible: bool, cx: &mut App) {
-    let handles = cx
-        .global::<AppState>()
-        .windows
-        .lock()
-        .unwrap()
-        .screenshots
-        .clone();
+    let handles = cx.global::<AppState>().windows.lock().screenshots.clone();
     let current_handle = current.window_handle();
     for handle in handles {
         if handle != current_handle {
@@ -420,7 +415,7 @@ pub fn show_screenshot_overlays(current: &Window, visible: bool, cx: &mut App) {
 pub fn close_screenshots_from(current: &mut Window, cx: &mut App) {
     let current_handle = current.window_handle();
     let mut all: Vec<AnyWindowHandle> = {
-        let mut reg = cx.global::<AppState>().windows.lock().unwrap();
+        let mut reg = cx.global::<AppState>().windows.lock();
         reg.invalidate_screenshots()
     };
     if !all.contains(&current_handle) {
@@ -459,7 +454,7 @@ fn begin_capture(
     const BUSY: &str = "已有截图进行中，请先结束当前截图";
     let state = cx.global::<AppState>().clone();
     let existing = {
-        let reg = state.windows.lock().unwrap();
+        let reg = state.windows.lock();
         if reg.pending_screenshots > 0 && reg.screenshots.is_empty() {
             return Err(BUSY);
         }
@@ -488,15 +483,20 @@ fn begin_capture(
 
     // Hide just the requesting window, keeping its view and existing results intact.
     let qr_mode = qr.is_some();
-    if let Some((origin, _)) = &qr {
+    let need_settle = if let Some((origin, _)) = &qr {
         run_native_for_handle(*origin, cx, |raw| {
             suntools_platform::set_window_visible(raw, false, false, false);
         });
+        true
     } else {
-        hide_launcher(false, cx);
-    }
+        let was_visible = state.windows.lock().launcher_visible;
+        if was_visible {
+            hide_launcher(false, cx);
+        }
+        was_visible
+    };
     let epoch = {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         reg.qr_capture = qr.map(|(_, tx)| tx);
         reg.screenshot_epoch = reg.screenshot_epoch.wrapping_add(1);
         reg.pending_screenshots = 1;
@@ -504,25 +504,29 @@ fn begin_capture(
     };
 
     cx.spawn(async move |cx| {
-        smol::Timer::after(Duration::from_millis(120)).await;
+        if need_settle {
+            cx.background_executor()
+                .spawn(async { suntools_platform::wait_for_compositor_settle() })
+                .await;
+        }
 
-        if state.windows.lock().unwrap().screenshot_epoch != epoch {
+        if state.windows.lock().screenshot_epoch != epoch {
             return;
         }
         let captured = cx
             .background_executor()
             .spawn(async {
-                suntools_capture::capture_all_monitors().map(|monitors| {
+                suntools_capture::capture_all_monitors_bgra().map(|monitors| {
                     monitors
                         .into_iter()
-                        .map(views::screenshot::OverlayFrame::from)
+                        .map(views::screenshot::OverlayFrame::from_bgra)
                         .collect::<Vec<_>>()
                 })
             })
             .await;
 
         {
-            let mut reg = state.windows.lock().unwrap();
+            let mut reg = state.windows.lock();
             if reg.screenshot_epoch != epoch {
                 return;
             }
@@ -544,7 +548,7 @@ fn begin_capture(
         };
 
         cx.update(|cx| {
-            if state.windows.lock().unwrap().screenshot_epoch != epoch {
+            if state.windows.lock().screenshot_epoch != epoch {
                 return;
             }
             let displays = cx.displays();
@@ -615,8 +619,20 @@ fn begin_capture(
                 let phys_y = monitor.y;
                 let phys_w = monitor.physical_width() as i32;
                 let phys_h = monitor.physical_height() as i32;
+                #[cfg(target_os = "windows")]
+                let window_bounds = if display_id.is_some() {
+                    // Creates a frameless `WS_POPUP` directly at `display.physical_bounds()`,
+                    // avoiding a redundant D3D11 swapchain resize on open and skipping per-mouse-move
+                    // `WM_NCHITTEST` GPUI callbacks.
+                    WindowBounds::Fullscreen(bounds)
+                } else {
+                    WindowBounds::Windowed(bounds)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let window_bounds = WindowBounds::Windowed(bounds);
+
                 let options = WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     display_id,
                     titlebar: None,
                     window_decorations: Some(WindowDecorations::Client),
@@ -633,13 +649,8 @@ fn begin_capture(
                 let task = gpui_kit::open_window(options, cx, move |window, cx| {
                     if qr_mode {
                         window.on_window_should_close(cx, move |window, cx| {
-                            let active = cx
-                                .global::<AppState>()
-                                .windows
-                                .lock()
-                                .unwrap()
-                                .screenshot_epoch
-                                == epoch;
+                            let active =
+                                cx.global::<AppState>().windows.lock().screenshot_epoch == epoch;
                             if active {
                                 close_screenshots_from(window, cx);
                             }
@@ -680,7 +691,7 @@ fn begin_capture(
                 cx.spawn(async move |cx| {
                     let opened = task.await;
                     let stale = {
-                        let mut reg = st.windows.lock().unwrap();
+                        let mut reg = st.windows.lock();
                         if reg.screenshot_epoch == epoch {
                             reg.pending_screenshots = reg.pending_screenshots.saturating_sub(1);
                             if let Ok((handle, _)) = opened {
@@ -800,7 +811,7 @@ pub fn pin_clipboard_content(cx: &mut App) {
 pub fn toggle_all_pins(cx: &mut App) {
     let state = cx.global::<AppState>().clone();
     let (handles, next_hidden) = {
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         reg.pins_hidden = !reg.pins_hidden;
         (reg.pins.clone(), reg.pins_hidden)
     };
@@ -814,7 +825,7 @@ pub fn toggle_all_pins(cx: &mut App) {
                 dead.push(h);
             }
         }
-        let mut reg = state.windows.lock().unwrap();
+        let mut reg = state.windows.lock();
         if !dead.is_empty() {
             reg.pins.retain(|(h, _)| !dead.contains(h));
         }
@@ -831,7 +842,6 @@ pub fn run_pin_command(id: u64, command: views::pin::PinCommand, cx: &mut App) {
         .global::<AppState>()
         .windows
         .lock()
-        .unwrap()
         .pins
         .iter()
         .find(|(_, pin)| pin.entity_id().as_u64() == id)
@@ -841,41 +851,4 @@ pub fn run_pin_command(id: u64, command: views::pin::PinCommand, cx: &mut App) {
             let _ = pin.update(cx, |pin, cx| pin.run_command(command, w, cx));
         });
     }
-}
-
-/// Disables click-through on all open pin windows so the user can always reclaim them (V03-08).
-pub fn restore_all_pins_click_through(cx: &mut App) {
-    let state = cx.global::<AppState>().clone();
-    let handles = {
-        let mut reg = state.windows.lock().unwrap();
-        reg.pins_hidden = false;
-        reg.pins.clone()
-    };
-    cx.spawn(async move |cx| {
-        let mut dead = Vec::new();
-        for (h, pin_view) in handles {
-            let raw = cx
-                .update_window(h, |_, window, cx| {
-                    let _ = pin_view.update(cx, |p, cx| p.clear_click_through_hint(cx));
-                    raw_window_handle_of(window)
-                })
-                .ok()
-                .flatten();
-            if let Some(raw) = raw {
-                suntools_platform::set_window_click_through(raw, false);
-                suntools_platform::set_window_visible(raw, true, false, false);
-            } else {
-                dead.push(h);
-            }
-        }
-        if !dead.is_empty() {
-            state
-                .windows
-                .lock()
-                .unwrap()
-                .pins
-                .retain(|(h, _)| !dead.contains(h));
-        }
-    })
-    .detach();
 }

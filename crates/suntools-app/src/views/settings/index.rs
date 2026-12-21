@@ -19,13 +19,7 @@ impl SettingsView {
             let picked = rx.recv().await.ok().flatten();
             if embedded {
                 let _ = cx.update_window(window_handle, |_, window, cx| {
-                    if cx
-                        .global::<AppState>()
-                        .windows
-                        .lock()
-                        .unwrap()
-                        .launcher_visible
-                    {
+                    if cx.global::<AppState>().windows.lock().launcher_visible {
                         set_native_topmost(window, true);
                     }
                 });
@@ -150,9 +144,12 @@ impl SettingsView {
                 let path = dir.to_string_lossy().to_string();
                 with_tip(apple_ghost_btn(id, label, p), path.clone())
                     .on_click(cx.listener(move |t, _, _, cx| {
-                        if let Err(err) = suntools_platform::open_target(&path) {
-                            t.show_toast(ToastKind::Error, format!("无法打开目录：{err}"), cx);
-                        }
+                        let path = path.clone();
+                        t.run_external_action(
+                            "无法打开目录",
+                            move || suntools_platform::open_target(&path),
+                            cx,
+                        );
                     }))
                     .test_support()
             }))

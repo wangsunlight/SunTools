@@ -90,7 +90,6 @@ impl ScreenshotOverlayView {
         self.scan_task = None;
         self.toast = None;
         self.commit_pending_text(window, cx);
-        self.cursor = p;
 
         if self.tool == DrawTool::Select {
             if let (Some(sel), Some(handle)) = (self.selection, self.hit_test_handle(p)) {
@@ -234,22 +233,30 @@ impl ScreenshotOverlayView {
     }
 
     pub(super) fn on_pointer_move(&mut self, p: Point2D, cx: &mut Context<Self>) {
-        self.cursor = p;
         let (vw, vh) = self.view_size;
         let px_c = p.x.clamp(0.0, vw);
         let py_c = p.y.clamp(0.0, vh);
         let clamped = Point2D { x: px_c, y: py_c };
 
+        let mut dirty = false;
         match &mut self.drag {
             DragState::None => {
                 if self.selection.is_none() {
-                    self.hover_snap = self.find_snap_rect(clamped);
-                } else {
-                    self.hover_snap = None;
+                    let next_snap = if self.qr_epoch.is_none() {
+                        self.find_snap_rect(clamped)
+                    } else {
+                        None
+                    };
+                    if self.hover_snap != next_snap {
+                        self.hover_snap = next_snap;
+                        dirty = true;
+                    }
+                } else if self.hover_snap.take().is_some() {
+                    dirty = true;
                 }
             }
             DragState::NewSelection { start } => {
-                self.selection = Some(
+                let next = Some(
                     Rect2D {
                         x: start.x,
                         y: start.y,
@@ -258,6 +265,10 @@ impl ScreenshotOverlayView {
                     }
                     .clamped_to(vw, vh),
                 );
+                if self.selection != next {
+                    self.selection = next;
+                    dirty = true;
+                }
             }
             DragState::AdjustSelection {
                 handle,
@@ -307,22 +318,33 @@ impl ScreenshotOverlayView {
                         r.w = origin.w - dx;
                     }
                 }
-                self.selection = Some(r.clamped_to(vw, vh));
+                let next = Some(r.clamped_to(vw, vh));
+                if self.selection != next {
+                    self.selection = next;
+                    dirty = true;
+                }
             }
             DragState::Drawing { start, current } => match &mut current.kind {
                 AnnotationKind::Rect { rect }
                 | AnnotationKind::Ellipse { rect }
                 | AnnotationKind::Mosaic { rect, .. } => {
-                    *rect = Rect2D {
+                    let next = Rect2D {
                         x: start.x,
                         y: start.y,
                         w: clamped.x - start.x,
                         h: clamped.y - start.y,
                     }
                     .normalized();
+                    if *rect != next {
+                        *rect = next;
+                        dirty = true;
+                    }
                 }
                 AnnotationKind::Arrow { end, .. } => {
-                    *end = clamped;
+                    if *end != clamped {
+                        *end = clamped;
+                        dirty = true;
+                    }
                 }
                 AnnotationKind::Brush { points }
                     if points.last().is_none_or(|last| {
@@ -330,11 +352,14 @@ impl ScreenshotOverlayView {
                     }) =>
                 {
                     points.push(clamped);
+                    dirty = true;
                 }
                 _ => {}
             },
         }
-        cx.notify();
+        if dirty {
+            cx.notify();
+        }
     }
 
     pub(super) fn on_pointer_up(

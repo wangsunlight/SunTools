@@ -15,7 +15,6 @@ raw-window-handle.workspace = true
 serde.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-serde_json.workspace = true
 windows-sys.workspace = true
 windows.workspace = true
 
@@ -25,3 +24,6 @@ objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
 objc2-vision.workspace = true
 plist.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

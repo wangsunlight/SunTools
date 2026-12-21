@@ -130,13 +130,12 @@ impl SettingsView {
                     row_controls = row_controls.child(
                         apple_primary_btn("btn-open-download", "前往下载", p).on_click(
                             cx.listener(move |t, _, _, cx| {
-                                if let Err(err) = open_https_url(&dl_page) {
-                                    t.show_toast(
-                                        ToastKind::Error,
-                                        format!("无法打开链接：{err}"),
-                                        cx,
-                                    );
-                                }
+                                let dl_page = dl_page.clone();
+                                t.run_external_action(
+                                    "无法打开链接",
+                                    move || open_https_url(&dl_page),
+                                    cx,
+                                );
                             }),
                         ),
                     );
@@ -274,39 +273,19 @@ impl SettingsView {
                     .child(
                         apple_ghost_btn("btn-reveal-update", "打开目录", p).on_click(cx.listener(
                             move |t, _, _, cx| {
-                                if let Err(err) =
-                                    suntools_platform::reveal_in_file_manager(&reveal_path)
-                                {
-                                    t.show_toast(
-                                        ToastKind::Error,
-                                        format!("无法打开目录：{err}"),
-                                        cx,
-                                    );
-                                }
+                                let reveal_path = reveal_path.clone();
+                                t.run_external_action(
+                                    "无法打开目录",
+                                    move || suntools_platform::reveal_in_file_manager(&reveal_path),
+                                    cx,
+                                );
                             },
                         )),
                     )
                     .child(
                         apple_primary_btn("btn-install-update", primary_label, p)
                             .on_click(cx.listener(move |t, _, _, cx| {
-                                match launch_installer(&install_path) {
-                                    Ok(true) => cx.global::<AppState>().emit(AppEvent::Quit),
-                                    Ok(false) => {
-                                        let msg = if is_zip {
-                                            "已定位便携版压缩包，请解压覆盖替换"
-                                        } else {
-                                            "已打开安装包，请将 SunTools 拖入「应用程序」"
-                                        };
-                                        t.show_toast(ToastKind::Success, msg, cx);
-                                    }
-                                    Err(err) => {
-                                        t.show_toast(
-                                            ToastKind::Error,
-                                            format!("启动失败：{err}"),
-                                            cx,
-                                        );
-                                    }
-                                }
+                                t.install_update(install_path.clone(), is_zip, cx);
                             }))
                             .test_support(),
                     );
@@ -428,6 +407,38 @@ impl SettingsView {
             .test_support()
     }
 
+    fn install_update(
+        &mut self,
+        install_path: std::path::PathBuf,
+        is_zip: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.launching_installer {
+            return;
+        }
+        self.launching_installer = true;
+        let pending = spawn_shell_action(move || launch_installer(&install_path));
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |t, cx| {
+                t.launching_installer = false;
+                match result {
+                    Ok(true) => cx.global::<AppState>().emit(AppEvent::Quit),
+                    Ok(false) => {
+                        let msg = if is_zip {
+                            "已定位便携版压缩包，请解压覆盖替换"
+                        } else {
+                            "已打开安装包，请将 SunTools 拖入「应用程序」"
+                        };
+                        t.show_toast(ToastKind::Success, msg, cx);
+                    }
+                    Err(err) => t.show_toast(ToastKind::Error, format!("启动失败：{err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     fn releases_link_btn(
         id: &'static str,
         url: &str,
@@ -436,9 +447,8 @@ impl SettingsView {
     ) -> Stateful<Div> {
         let target = url.to_string();
         apple_ghost_btn(id, "发布页", p).on_click(cx.listener(move |t, _, _, cx| {
-            if let Err(err) = open_https_url(&target) {
-                t.show_toast(ToastKind::Error, format!("无法打开链接：{err}"), cx);
-            }
+            let target = target.clone();
+            t.run_external_action("无法打开链接", move || open_https_url(&target), cx);
         }))
     }
 }

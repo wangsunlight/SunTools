@@ -9,7 +9,6 @@ const ID_OPEN: &str = "tray.open";
 const ID_SCREENSHOT: &str = "tray.screenshot";
 const ID_PIN_CLIP: &str = "tray.pin_clip";
 const ID_TOGGLE_PINS: &str = "tray.toggle_pins";
-const ID_RESTORE_PINS: &str = "tray.restore_pins";
 const ID_SETTINGS: &str = "tray.settings";
 const ID_CHECK_UPDATES: &str = "tray.check_updates";
 const ID_QUIT: &str = "tray.quit";
@@ -30,7 +29,6 @@ impl TrayController {
                 ID_SCREENSHOT => AppEvent::StartScreenshot,
                 ID_PIN_CLIP => AppEvent::PinClipboard,
                 ID_TOGGLE_PINS => AppEvent::ToggleAllPins,
-                ID_RESTORE_PINS => AppEvent::RestoreAllPinsClickThrough,
                 ID_SETTINGS => AppEvent::OpenSettings,
                 ID_CHECK_UPDATES => AppEvent::CheckForUpdates,
                 ID_QUIT => AppEvent::Quit,
@@ -60,8 +58,6 @@ impl TrayController {
             true,
             None,
         );
-        let item_restore_pins =
-            MenuItem::with_id(MenuId::new(ID_RESTORE_PINS), "取消全部贴图穿透", true, None);
         let item_settings = MenuItem::with_id(MenuId::new(ID_SETTINGS), "设置...", true, None);
         let item_updates =
             MenuItem::with_id(MenuId::new(ID_CHECK_UPDATES), "检查更新...", true, None);
@@ -71,7 +67,6 @@ impl TrayController {
         let _ = menu.append(&item_pin_clip);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_toggle_pins);
-        let _ = menu.append(&item_restore_pins);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_settings);
         let _ = menu.append(&item_updates);

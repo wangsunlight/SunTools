@@ -2,12 +2,14 @@ mod export;
 mod palette;
 mod selection;
 
-use crate::state::rgba_to_render_image;
+#[cfg(all(test, feature = "ui-tests"))]
+use crate::state::into_render_image;
+use crate::state::{bgra_into_render_image, spawn_shell_action};
 #[cfg(not(all(test, feature = "ui-tests")))]
 use crate::state::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::ui::{
     OVERLAY_EDGE_PAD, Palette, RADIUS_CHIP, RADIUS_ITEM, RADIUS_PANEL, SPACE_1, SPACE_2, TEXT_SM,
-    TEXT_XS, floating_shadow, font_mono, place_following_cursor, readonly_output, toolbar_top,
+    TEXT_XS, floating_shadow, font_mono, readonly_output, toolbar_top,
 };
 use crate::window_manager;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -19,9 +21,11 @@ use gpui_kit::*;
 #[cfg(all(test, feature = "ui-tests"))]
 use interaction_tests::{copy_image_to_clipboard, copy_text_to_clipboard};
 use std::sync::Arc;
+#[cfg(all(test, feature = "ui-tests"))]
+use suntools_capture::CapturedMonitor;
 use suntools_capture::{
-    Annotation, AnnotationKind, AnnotationStack, CapturedMonitor, ColorRgba, Point2D, Rect2D,
-    render_annotated_crop, save_rgba,
+    Annotation, AnnotationKind, AnnotationStack, CapturedMonitorBgra, ColorRgba, MonitorMeta,
+    Point2D, Rect2D, render_annotated_crop_bgra, save_rgba,
 };
 
 const BAR_HEIGHT: f32 = 48.;
@@ -83,29 +87,39 @@ struct ScanPopup {
 }
 
 pub(crate) struct OverlayFrame {
-    pub monitor: CapturedMonitor,
+    pub monitor: MonitorMeta,
     render_image: Arc<RenderImage>,
 }
 
+impl OverlayFrame {
+    pub(crate) fn from_bgra(captured: CapturedMonitorBgra) -> Self {
+        Self {
+            monitor: captured.meta,
+            render_image: bgra_into_render_image(captured.bgra),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
 impl From<CapturedMonitor> for OverlayFrame {
     fn from(monitor: CapturedMonitor) -> Self {
-        let render_image = rgba_to_render_image(&monitor.rgba);
+        let (meta, rgba) = monitor.into_parts();
+        let render_image = into_render_image(rgba);
         Self {
-            monitor,
+            monitor: meta,
             render_image,
         }
     }
 }
 
 pub struct ScreenshotOverlayView {
-    monitor: CapturedMonitor,
+    monitor: MonitorMeta,
     qr_epoch: Option<u64>,
     display_id: Option<DisplayId>,
     display_origin: (f32, f32),
     render_image: Arc<RenderImage>,
     focus_handle: FocusHandle,
     view_size: (f32, f32),
-    cursor: Point2D,
     hover_snap: Option<Rect2D>,
     selection: Option<Rect2D>,
     tool: DrawTool,
@@ -119,8 +133,6 @@ pub struct ScreenshotOverlayView {
     scan_popup: Option<ScanPopup>,
     scan_task: Option<Task<()>>,
     toast: Option<String>,
-    loupe_flip_x: bool,
-    loupe_flip_y: bool,
     closing: bool,
 }
 
@@ -165,6 +177,10 @@ impl ScreenshotOverlayView {
             fallback_size
         };
         window.focus(&focus_handle, cx);
+        cx.on_release(|view: &mut Self, cx| {
+            cx.drop_image(view.render_image.clone(), None);
+        })
+        .detach();
 
         Self {
             monitor,
@@ -174,10 +190,6 @@ impl ScreenshotOverlayView {
             render_image,
             focus_handle,
             view_size,
-            cursor: Point2D {
-                x: view_size.0 * 0.5,
-                y: view_size.1 * 0.5,
-            },
             hover_snap: None,
             selection: None,
             tool: DrawTool::Select,
@@ -191,8 +203,6 @@ impl ScreenshotOverlayView {
             scan_popup: None,
             scan_task: None,
             toast: None,
-            loupe_flip_x: false,
-            loupe_flip_y: false,
             closing: false,
         }
     }
@@ -262,38 +272,83 @@ impl ScreenshotOverlayView {
     }
 }
 
+/// Paints an axis-aligned rectangle outline using 4 non-overlapping quads so interactive
+/// borders never trigger CPU `tiny_skia` stroking, `path_winding::bin`, or GPU path buffer uploads.
+fn paint_rect_stroke(rect: Rect2D, stroke_width: f32, color: Hsla, window: &mut Window) {
+    let r = rect.normalized();
+    let t = stroke_width.max(1.0);
+    let half = t * 0.5;
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(r.x - half), px(r.y - half)),
+            size(px(r.w + t), px(t)),
+        ),
+        color,
+    ));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(r.x - half), px(r.y + r.h - half)),
+            size(px(r.w + t), px(t)),
+        ),
+        color,
+    ));
+    let side_h = (r.h - t).max(0.0);
+    if side_h > 0.0 {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(r.x - half), px(r.y + half)),
+                size(px(t), px(side_h)),
+            ),
+            color,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(r.x + r.w - half), px(r.y + half)),
+                size(px(t), px(side_h)),
+            ),
+            color,
+        ));
+    }
+}
+
 fn paint_annotation(ann: &Annotation, window: &mut Window) {
     let color: Hsla = rgb(ann.color.to_u32_rgb()).into();
     match &ann.kind {
         AnnotationKind::Rect { rect } => {
-            let r = rect.normalized();
-            let mut pb = PathBuilder::stroke(px(ann.stroke_width));
-            pb.move_to(point(px(r.x), px(r.y)));
-            pb.line_to(point(px(r.x + r.w), px(r.y)));
-            pb.line_to(point(px(r.x + r.w), px(r.y + r.h)));
-            pb.line_to(point(px(r.x), px(r.y + r.h)));
-            pb.close();
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, color);
-            }
+            paint_rect_stroke(*rect, ann.stroke_width, color, window);
         }
         AnnotationKind::Ellipse { rect } => {
+            const KAPPA: f32 = 0.552_284_8;
             let r = rect.normalized();
             let cx = r.x + r.w * 0.5;
             let cy = r.y + r.h * 0.5;
             let rx = (r.w * 0.5).max(1.0);
             let ry = (r.h * 0.5).max(1.0);
+            let kx = rx * KAPPA;
+            let ky = ry * KAPPA;
             let mut pb = PathBuilder::stroke(px(ann.stroke_width));
-            let steps = 40;
-            for i in 0..=steps {
-                let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
-                let pt = point(px(cx + rx * a.cos()), px(cy + ry * a.sin()));
-                if i == 0 {
-                    pb.move_to(pt);
-                } else {
-                    pb.line_to(pt);
-                }
-            }
+            pb.move_to(point(px(cx + rx), px(cy)));
+            pb.cubic_bezier_to(
+                point(px(cx), px(cy + ry)),
+                point(px(cx + rx), px(cy + ky)),
+                point(px(cx + kx), px(cy + ry)),
+            );
+            pb.cubic_bezier_to(
+                point(px(cx - rx), px(cy)),
+                point(px(cx - kx), px(cy + ry)),
+                point(px(cx - rx), px(cy + ky)),
+            );
+            pb.cubic_bezier_to(
+                point(px(cx), px(cy - ry)),
+                point(px(cx - rx), px(cy - ky)),
+                point(px(cx - kx), px(cy - ry)),
+            );
+            pb.cubic_bezier_to(
+                point(px(cx + rx), px(cy)),
+                point(px(cx + kx), px(cy - ry)),
+                point(px(cx + rx), px(cy - ky)),
+            );
+            pb.close();
             if let Ok(path) = pb.build() {
                 window.paint_path(path, color);
             }
@@ -341,14 +396,14 @@ fn paint_annotation(ann: &Annotation, window: &mut Window) {
                 return;
             }
             // Crisp translucent checkered preview; exact averaged mosaic is baked on export.
-            // Scale grid step with region area so quads per frame stay bounded (<= ~2000).
-            const MAX_PREVIEW_QUADS: f32 = 1800.0;
+            // Scale grid step with region area so quads per frame stay bounded (<= ~400).
+            const MAX_PREVIEW_QUADS: f32 = 400.0;
             let cell = (r.w * r.h / MAX_PREVIEW_QUADS)
                 .sqrt()
                 .max(r.w / MAX_PREVIEW_QUADS)
                 .max(r.h / MAX_PREVIEW_QUADS)
                 .ceil()
-                .max(8.0);
+                .max(10.0);
             let mut y = r.y;
             let mut row = 0;
             while y < r.y + r.h {
@@ -391,83 +446,57 @@ impl Render for ScreenshotOverlayView {
             _ => None,
         };
         // Text and badge overlays built directly from borrows (avoid double-cloning annotations).
-        let text_nodes: Vec<AnyElement> = self
-            .stack
-            .items()
-            .iter()
-            .chain(drawing_ann)
-            .filter_map(|ann| match &ann.kind {
-                AnnotationKind::Text {
-                    pos,
-                    content,
-                    font_size,
-                } => Some(
-                    div()
-                        .absolute()
-                        .left(px(pos.x))
-                        .top(px(pos.y))
-                        .text_size(px(*font_size))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ann.color.to_u32_rgb()))
-                        .child(content.clone())
-                        .into_any_element(),
-                ),
-                AnnotationKind::Badge {
-                    pos,
-                    number,
-                    radius,
-                } => Some(
-                    div()
-                        .absolute()
-                        .left(px(pos.x - *radius))
-                        .top(px(pos.y - *radius))
-                        .size(px(*radius * 2.0))
-                        .rounded_full()
-                        .bg(rgb(ann.color.to_u32_rgb()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(*radius))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(ann.color.badge_text_color().to_u32_rgb()))
-                        .child(number.to_string())
-                        .into_any_element(),
-                ),
-                _ => None,
-            })
-            .collect();
+        let text_nodes: Vec<AnyElement> = if self.stack.items().is_empty() && drawing_ann.is_none()
+        {
+            Vec::new()
+        } else {
+            self.stack
+                .items()
+                .iter()
+                .chain(drawing_ann)
+                .filter_map(|ann| match &ann.kind {
+                    AnnotationKind::Text {
+                        pos,
+                        content,
+                        font_size,
+                    } => Some(
+                        div()
+                            .absolute()
+                            .left(px(pos.x))
+                            .top(px(pos.y))
+                            .text_size(px(*font_size))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ann.color.to_u32_rgb()))
+                            .child(content.clone())
+                            .into_any_element(),
+                    ),
+                    AnnotationKind::Badge {
+                        pos,
+                        number,
+                        radius,
+                    } => Some(
+                        div()
+                            .absolute()
+                            .left(px(pos.x - *radius))
+                            .top(px(pos.y - *radius))
+                            .size(px(*radius * 2.0))
+                            .rounded_full()
+                            .bg(rgb(ann.color.to_u32_rgb()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(*radius))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ann.color.badge_text_color().to_u32_rgb()))
+                            .child(number.to_string())
+                            .into_any_element(),
+                    ),
+                    _ => None,
+                })
+                .collect()
+        };
         let completed = self.stack.snapshot();
         let drawing_ann = drawing_ann.cloned();
-
-        // Live color sample under cursor for magnifier & C shortcut.
-        let (phys_x, phys_y) =
-            self.monitor
-                .logical_to_physical(self.cursor.x, self.cursor.y, vw, vh);
-        let (sample_rgba, sample_hex) = self.monitor.sample_pixel(phys_x, phys_y);
-        let show_magnifier = selection.is_none()
-            || matches!(
-                self.drag,
-                DragState::NewSelection { .. } | DragState::AdjustSelection { .. }
-            );
-        let patch = if show_magnifier {
-            Some(self.monitor.sample_patch(phys_x, phys_y))
-        } else {
-            None
-        };
-        let cursor = self.cursor;
-
-        let loupe_w = 115.0_f32;
-        let loupe_h = 138.0_f32;
-        let (loupe_x, loupe_y) = place_following_cursor(
-            cursor.x,
-            cursor.y,
-            loupe_w,
-            loupe_h,
-            vw,
-            vh,
-            &mut self.loupe_flip_x,
-            &mut self.loupe_flip_y,
-        );
         let dark_p = Palette::from_dark(true);
 
         // GPUI anchors the measured toolbar width to the selection's right edge.
@@ -488,8 +517,6 @@ impl Render for ScreenshotOverlayView {
         } else {
             None
         };
-
-        let hex_for_key = sample_hex.clone();
 
         div()
             .id("screenshot-overlay")
@@ -560,17 +587,11 @@ impl Render for ScreenshotOverlayView {
                 {
                     this.finish_pin(window, cx);
                     cx.stop_propagation();
-                } else if key.eq_ignore_ascii_case("c") {
-                    if ev.keystroke.modifiers.secondary(cx) && this.selection.is_some() {
-                        this.finish_copy(window, cx);
-                    } else {
-                        this.toast = Some(if copy_text_to_clipboard(&hex_for_key).is_ok() {
-                            format!("已复制色值 {hex_for_key}")
-                        } else {
-                            "色值复制失败，请按 C 重试".into()
-                        });
-                        cx.notify();
-                    }
+                } else if ev.keystroke.modifiers.secondary(cx)
+                    && key.eq_ignore_ascii_case("c")
+                    && this.selection.is_some()
+                {
+                    this.finish_copy(window, cx);
                     cx.stop_propagation();
                 } else if ev.keystroke.modifiers.secondary(cx) && key.eq_ignore_ascii_case("z") {
                     if ev.keystroke.modifiers.shift {
@@ -720,17 +741,9 @@ impl Render for ScreenshotOverlayView {
                                 paint_annotation(ann, window);
                             }
 
-                            // Crisp Apple System Blue selection border
+                            // Crisp Apple System Blue selection border (quad-based, zero path tessellation)
                             let accent: Hsla = rgb(0x0A84FF).into();
-                            let mut pb = PathBuilder::stroke(px(1.5));
-                            pb.move_to(point(px(r.x), px(r.y)));
-                            pb.line_to(point(px(r.x + r.w), px(r.y)));
-                            pb.line_to(point(px(r.x + r.w), px(r.y + r.h)));
-                            pb.line_to(point(px(r.x), px(r.y + r.h)));
-                            pb.close();
-                            if let Ok(path) = pb.build() {
-                                window.paint_path(path, accent);
-                            }
+                            paint_rect_stroke(r, 1.5, accent, window);
 
                             // 8 resize handles
                             let pts = [
@@ -765,60 +778,7 @@ impl Render for ScreenshotOverlayView {
                                     Bounds::new(point(px(sr.x), px(sr.y)), size(px(sr.w), px(sr.h))),
                                     accent.opacity(0.08),
                                 ));
-                                let mut pb = PathBuilder::stroke(px(2.0));
-                                pb.move_to(point(px(sr.x), px(sr.y)));
-                                pb.line_to(point(px(sr.x + sr.w), px(sr.y)));
-                                pb.line_to(point(px(sr.x + sr.w), px(sr.y + sr.h)));
-                                pb.line_to(point(px(sr.x), px(sr.y + sr.h)));
-                                pb.close();
-                                if let Ok(path) = pb.build() {
-                                    window.paint_path(path, accent);
-                                }
-                            }
-                        }
-
-                        // Pixel magnifier loupe positioned with 24px hysteresis (Tip 026)
-                        if let Some(grid) = &patch {
-                            let cell = 11.0;
-                            let gw = grid.len() as f32 * cell;
-                            let lx = loupe_x + 8.0;
-                            let ly = loupe_y + 8.0;
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(loupe_x), px(loupe_y)),
-                                    size(px(loupe_w), px(loupe_h)),
-                                ),
-                                dark_p.surface_raised.opacity(0.95),
-                            ));
-                            window.paint_quad(fill(
-                                Bounds::new(point(px(lx - 1.), px(ly - 1.)), size(px(gw + 2.), px(gw + 2.))),
-                                dark_p.border_strong,
-                            ));
-                            for (ry, row) in grid.iter().enumerate() {
-                                for (rx, px_rgba) in row.iter().enumerate() {
-                                    let c = ((px_rgba[0] as u32) << 16)
-                                        | ((px_rgba[1] as u32) << 8)
-                                        | (px_rgba[2] as u32);
-                                    window.paint_quad(fill(
-                                        Bounds::new(
-                                            point(px(lx + rx as f32 * cell), px(ly + ry as f32 * cell)),
-                                            size(px(cell), px(cell)),
-                                        ),
-                                        rgb(c),
-                                    ));
-                                }
-                            }
-                            let mid = grid.len() / 2;
-                            let cxp = lx + mid as f32 * cell;
-                            let cyp = ly + mid as f32 * cell;
-                            let mut cb = PathBuilder::stroke(px(1.5));
-                            cb.move_to(point(px(cxp), px(cyp)));
-                            cb.line_to(point(px(cxp + cell), px(cyp)));
-                            cb.line_to(point(px(cxp + cell), px(cyp + cell)));
-                            cb.line_to(point(px(cxp), px(cyp + cell)));
-                            cb.close();
-                            if let Ok(path) = cb.build() {
-                                window.paint_path(path, rgb(0x0A84FF));
+                                paint_rect_stroke(sr, 2.0, accent, window);
                             }
                         }
                     },
@@ -829,43 +789,6 @@ impl Render for ScreenshotOverlayView {
             )
             // Crisp text & badge overlays
             .children(text_nodes)
-            // Magnifier info caption inside unified loupe card
-            .when(show_magnifier, |el| {
-                let swatch = ((sample_rgba[0] as u32) << 16)
-                    | ((sample_rgba[1] as u32) << 8)
-                    | (sample_rgba[2] as u32);
-                el.child(
-                    div()
-                        .absolute()
-                        .left(px(loupe_x))
-                        .top(px(loupe_y + 111.0))
-                        .w(px(loupe_w))
-                        .px(px(SPACE_2))
-                        .py(px(2.))
-                        .text_color(dark_p.text)
-                        .text_size(px(TEXT_XS))
-                        .font_family(font_mono())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_1))
-                                .child(
-                                    div()
-                                        .size(px(10.))
-                                        .rounded(px(2.))
-                                        .border_1()
-                                        .border_color(dark_p.border_strong)
-                                        .bg(rgb(swatch)),
-                                )
-                                .child(sample_hex.clone()),
-                        )
-                        .child(div().text_color(dark_p.text_muted).child("C")),
-                )
-            })
             // Keep the dimensions clear of the toolbar when it flips above the selection.
             .when_some(selection, |el, r| {
                 let pw = (r.w * sx).round() as u32;
@@ -1099,8 +1022,8 @@ impl Render for ScreenshotOverlayView {
                                             .xsmall()
                                             .ghost()
                                             .label("打开链接")
-                                            .on_click(cx.listener(move |t,_,w,cx| {
-                                                t.complete_export(suntools_platform::open_target(&url),"打开链接",w,cx);
+                                            .on_click(cx.listener(move |t, _, w, cx| {
+                                                t.open_scan_url(url.clone(), w, cx);
                                             })),
                                     )
                                 })
@@ -1142,7 +1065,7 @@ impl Render for ScreenshotOverlayView {
                                         .unwrap_or_else(|| if self.qr_epoch.is_some() {
                                             "拖动框选二维码，松开鼠标识别 · Esc 或右键取消".into()
                                         } else {
-                                            "单击吸附窗口或拖拽框选 · C 取色 · 1–8 切工具 · Esc 取消".into()
+                                            "单击吸附窗口或拖拽框选 · 1–8 切工具 · Esc 取消".into()
                                         }),
                                 ),
                         ),
@@ -1158,591 +1081,4 @@ impl Focusable for ScreenshotOverlayView {
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
-mod interaction_tests {
-    use crate::ui_tests::{app, render};
-    use gpui_kit::Focusable as _;
-    use gpui_kit::{
-        Modifiers, MouseButton, MouseDownEvent, Pixels, Point, VisualTestContext, point, px, size,
-    };
-    use image::RgbaImage;
-    use std::cell::RefCell;
-    use suntools_capture::{CapturedMonitor, Rect2D};
-
-    thread_local! {
-        static COPIES: RefCell<Vec<RgbaImage>> = const { RefCell::new(Vec::new()) };
-        static TEXT_COPIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    // Holding a read borrow simulates the OS clipboard being busy during a copy.
-    pub(super) fn copy_text_to_clipboard(value: &str) -> anyhow::Result<()> {
-        TEXT_COPIES.with(|values| {
-            values.try_borrow_mut()?.push(value.to_owned());
-            Ok(())
-        })
-    }
-
-    pub(super) fn copy_image_to_clipboard(image: &RgbaImage) -> anyhow::Result<()> {
-        COPIES.with(|images| {
-            images.try_borrow_mut()?.push(image.clone());
-            Ok(())
-        })
-    }
-
-    fn monitor() -> CapturedMonitor {
-        CapturedMonitor {
-            x: 0,
-            y: 0,
-            logical_width: 640,
-            logical_height: 480,
-            scale_factor: 1.,
-            is_primary: true,
-            rgba: RgbaImage::new(640, 480).into(),
-            snap_rects: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn magnifier_repeats_the_edge_and_keeps_the_center() {
-        let mut display = monitor();
-        display.rgba =
-            RgbaImage::from_fn(6, 6, |x, y| image::Rgba([x as u8, y as u8, 7, 255])).into();
-        let patch = display.sample_patch(0, 5);
-        assert_eq!(patch[4][4], [0, 5, 7, 255]);
-        assert_eq!(patch[8][0], patch[4][4]);
-        assert_eq!(patch[0][8], [4, 1, 7, 255]);
-    }
-
-    fn double_click(cx: &mut VisualTestContext, position: Point<Pixels>) {
-        cx.simulate_click(position, Modifiers::default());
-        cx.simulate_event(MouseDownEvent {
-            position,
-            button: MouseButton::Left,
-            click_count: 2,
-            ..Default::default()
-        });
-    }
-
-    #[test]
-    fn qr_region_returns_only_the_high_dpi_crop_without_copying() {
-        use crate::state::AppState;
-        let mut app = app();
-        let (tx, rx) = async_channel::bounded(1);
-        let mut frame = monitor();
-        frame.scale_factor = 2.;
-        let mut screen = RgbaImage::from_pixel(1280, 960, image::Rgba([255; 4]));
-        let code = suntools_tools::qr_tool::qr_image("selected").unwrap();
-        image::imageops::replace(&mut screen, &code, 260, 200);
-        image::imageops::replace(
-            &mut screen,
-            &suntools_tools::qr_tool::qr_image("outside").unwrap(),
-            830,
-            250,
-        );
-        frame.rgba = screen.into();
-        let (view, cx) = render(&mut app, |w, cx| {
-            cx.global::<AppState>().windows.lock().unwrap().qr_capture = Some(tx);
-            super::ScreenshotOverlayView::new(frame.into(), None, (0., 0.), Some(0), w, cx)
-        });
-        cx.simulate_resize(size(px(640.), px(480.)));
-        let start = point(px(330.), px(300.));
-        cx.simulate_keystrokes("3 enter");
-        cx.simulate_click(start, Modifiers::default());
-        cx.update(|_, cx| {
-            let v = view.read(cx);
-            assert!(v.tool == super::DrawTool::Select);
-            assert!(v.selection.is_none() && !v.closing);
-        });
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_move(
-            point(px(130.), px(90.)),
-            Some(MouseButton::Left),
-            Modifiers::default(),
-        );
-        cx.simulate_mouse_up(
-            point(px(110.), px(80.)),
-            MouseButton::Left,
-            Modifiers::default(),
-        );
-        cx.run_until_parked();
-        let result = rx.try_recv().unwrap().unwrap();
-        assert_eq!(result.dimensions(), (440, 440));
-        assert_eq!(suntools_capture::decode_qr_codes(&result), ["selected"]);
-        assert!(cx.windows().is_empty());
-        assert!(COPIES.take().is_empty());
-    }
-
-    #[test]
-    fn qr_escape_and_right_click_cancel_without_export() {
-        use crate::state::AppState;
-        for right_click in [false, true] {
-            let mut app = app();
-            let (tx, rx) = async_channel::bounded(1);
-            let (_, cx) = render(&mut app, |w, cx| {
-                cx.global::<AppState>().windows.lock().unwrap().qr_capture = Some(tx);
-                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), Some(0), w, cx)
-            });
-            cx.simulate_resize(size(px(640.), px(480.)));
-            if right_click {
-                cx.simulate_mouse_down(
-                    point(px(30.), px(60.)),
-                    MouseButton::Right,
-                    Modifiers::default(),
-                );
-            } else {
-                cx.simulate_keystrokes("escape");
-            }
-            cx.run_until_parked();
-            assert!(cx.windows().is_empty());
-            assert!(rx.is_closed() && rx.is_empty());
-            assert!(COPIES.take().is_empty());
-        }
-    }
-
-    #[test]
-    fn scan_popup_is_readonly_and_keeps_text_selection_inside_the_overlay() {
-        use gpui_kit::test::TestWindowExt;
-        for (text, is_url) in [
-            ("SunTools OCR\n第二行", false),
-            ("https://example.org/qr", true),
-        ] {
-            let mut app = app();
-            let (view, cx) = render(&mut app, |w, cx| {
-                let mut view = super::ScreenshotOverlayView::new(
-                    monitor().into(),
-                    None,
-                    (0., 0.),
-                    None,
-                    w,
-                    cx,
-                );
-                view.selection = Some(Rect2D {
-                    x: 20.,
-                    y: 24.,
-                    w: 590.,
-                    h: 300.,
-                });
-                view.scan_popup = Some(super::ScanPopup {
-                    title: "识别结果",
-                    content: text.into(),
-                    field: None,
-                    is_url,
-                });
-                view
-            });
-            cx.simulate_resize(size(px(640.), px(480.)));
-            let bounds = cx.update(|w, cx| {
-                w.render_frame(cx);
-                w.find("pop-text-scroll").bounds()
-            });
-            crate::ui_tests::check_readonly_result(cx, bounds, text);
-            double_click(cx, bounds.origin + point(px(30.), px(15.)));
-            assert!(COPIES.take().is_empty());
-            assert!(TEXT_COPIES.take().is_empty());
-            cx.update(|_, cx| assert!(view.read(cx).scan_popup.is_some()));
-            if is_url {
-                TEXT_COPIES.with_borrow(|_| cx.simulate_keystrokes("enter"));
-                cx.update(|_, cx| {
-                    let popup = view.read(cx).scan_popup.as_ref().unwrap();
-                    assert_eq!(popup.content, text);
-                    assert_eq!(popup.title, "复制失败，请重试");
-                });
-                cx.simulate_keystrokes("enter");
-                assert_eq!(TEXT_COPIES.take(), [text]);
-                assert!(cx.windows().is_empty());
-                continue;
-            }
-            cx.simulate_keystrokes("escape");
-            cx.update(|w, cx| {
-                assert!(view.read(cx).scan_popup.is_none());
-                assert!(view.read(cx).focus_handle.is_focused(w));
-            });
-        }
-    }
-
-    #[test]
-    fn double_click_copies_once_and_closes_with_every_tool() {
-        for key in ["1", "2", "3", "4", "5", "6", "7", "8"] {
-            let mut app = app();
-            let (view, cx) = render(&mut app, |w, cx| {
-                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-            });
-            cx.simulate_resize(size(px(640.), px(480.)));
-            let rect = Rect2D {
-                x: 40.,
-                y: 50.,
-                w: 450.,
-                h: 260.,
-            };
-            cx.update(|_, cx| {
-                view.update(cx, |t, cx| {
-                    t.selection = Some(rect);
-                    cx.notify();
-                })
-            });
-            // Preserve a real, previously placed badge. The double-click must
-            // not add a second badge or leave an empty text editor open.
-            cx.simulate_keystrokes("8");
-            cx.simulate_click(point(px(95.), px(105.)), Modifiers::default());
-            let expected = cx.update(|_, cx| {
-                let t = view.read(cx);
-                assert_eq!(t.stack.items().len(), 1);
-                super::render_annotated_crop(&t.monitor.rgba, rect, 1., 1., t.stack.items())
-                    .unwrap()
-            });
-            cx.simulate_keystrokes(key);
-            double_click(cx, point(px(200.), px(150.)));
-            assert!(cx.windows().is_empty(), "tool {key} did not close");
-            let copies = COPIES.take();
-            assert_eq!(copies.len(), 1, "tool {key}");
-            assert!(copies[0] == expected, "tool {key} changed the screenshot");
-        }
-    }
-
-    #[test]
-    fn toolbar_buttons_fit_regular_and_compact_displays() {
-        use gpui_kit::test::TestWindowExt;
-
-        for (width, edge, caret_width) in [(700., 28., 18.), (640., 28., 15.), (560., 26., 12.)] {
-            let mut app = app();
-            let (view, cx) = render(&mut app, |w, cx| {
-                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-            });
-            cx.simulate_resize(size(px(width), px(480.)));
-            cx.simulate_click(point(px(80.), px(100.)), Modifiers::default());
-            let caret_id = ("shot-caret", super::DrawTool::Arrow as usize);
-            let face_id = ("shot-caret-face", super::DrawTool::Arrow as usize);
-            let (arrow, caret) = cx.update(|w, cx| {
-                w.render_frame(cx);
-                let caret = w.find(caret_id).bounds();
-                assert_eq!(caret.size, size(px(caret_width), px(edge)));
-                (w.find("t-arr").bounds().center(), caret)
-            });
-            cx.simulate_click(arrow, Modifiers::default());
-            let (green, cancel) = cx.update(|w, cx| {
-                w.render_frame(cx);
-                assert!(w.try_find("shot-palette").is_none());
-                assert_eq!(w.find(caret_id).bounds(), caret);
-                let face = w.find(face_id).bounds();
-                assert_eq!(face.origin, caret.origin);
-                assert_eq!(face.size, size(px(caret_width.min(14.)), px(edge)));
-                w.click_at(caret_id, point(px(caret_width - 1.), px(edge / 2.)), cx);
-                w.render_frame(cx);
-                assert_eq!(w.find(caret_id).bounds(), caret);
-                assert_eq!(w.find(face_id).bounds(), face);
-                let bar = w.find("shot-toolbar").bounds();
-                let palette = w.find("shot-palette").bounds();
-                let swatch = w.find("c-g").bounds();
-                let cancel = w.find("t-no").bounds();
-                let pad = px(super::OVERLAY_EDGE_PAD);
-                assert_eq!(bar.size.height, px(48.));
-                assert!(bar.left() >= pad && bar.right() <= px(width) - pad);
-                assert!(bar.bottom() <= px(480.) - pad);
-                assert!(
-                    palette.bottom() < bar.top()
-                        && palette.left() >= px(0.)
-                        && palette.right() <= px(width),
-                    "{palette:?} / {bar:?}"
-                );
-                assert_eq!(swatch.size, size(px(28.), px(28.)));
-                assert_eq!(cancel.size, size(px(edge), px(edge)));
-                assert!(cancel.right() <= bar.right());
-                (swatch.center(), cancel.center())
-            });
-            cx.simulate_click(green, Modifiers::default());
-            cx.update(|_, cx| assert_eq!(view.read(cx).color.to_u32_rgb(), 0x91d000));
-            cx.simulate_click(cancel, Modifiers::default());
-            assert!(cx.windows().is_empty(), "cancel out of reach at {width}");
-            assert!(COPIES.take().is_empty());
-        }
-    }
-
-    #[test]
-    fn palette_carets_toggle_without_changing_the_style_or_drawing() {
-        use super::DrawTool;
-        use gpui_kit::test::TestWindowExt;
-
-        let mut app = app();
-        let (view, cx) = render(&mut app, |w, cx| {
-            super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-        });
-        cx.simulate_resize(size(px(560.), px(480.)));
-        cx.update(|w, cx| {
-            view.update(cx, |v, cx| {
-                v.selection = Some(Rect2D {
-                    x: 16.,
-                    y: 438.,
-                    w: 528.,
-                    h: 42.,
-                });
-                cx.notify();
-            });
-            w.render_frame(cx);
-            for tool in [DrawTool::Select, DrawTool::Mosaic] {
-                assert!(w.try_find(("shot-caret", tool as usize)).is_none());
-            }
-        });
-        for (tool, id) in [
-            (DrawTool::Rect, "t-rect"),
-            (DrawTool::Ellipse, "t-ell"),
-            (DrawTool::Arrow, "t-arr"),
-            (DrawTool::Brush, "t-bru"),
-            (DrawTool::Text, "t-txt"),
-            (DrawTool::Badge, "t-num"),
-        ] {
-            let caret = cx.update(|w, cx| {
-                w.render_frame(cx);
-                let caret = w.find(("shot-caret", tool as usize)).bounds();
-                let button = w.find(id).bounds();
-                assert_eq!(caret.left(), button.right());
-                assert_eq!(caret.center().y, button.center().y);
-                caret.center()
-            });
-            cx.simulate_click(caret, Modifiers::default());
-            cx.update(|w, cx| {
-                w.render_frame(cx);
-                assert!(view.read(cx).tool == tool);
-                let bar = w.find("shot-toolbar").bounds();
-                assert!(w.find("shot-palette").bounds().bottom() < bar.top());
-                assert!(w.find("shot-dimensions").bounds().top() > bar.bottom());
-                w.click("size-l", cx);
-                w.click("c-b", cx);
-            });
-            cx.simulate_click(caret, Modifiers::default());
-            cx.update(|w, cx| {
-                w.render_frame(cx);
-                assert!(w.try_find("shot-palette").is_none());
-                let v = view.read(cx);
-                assert!(v.tool == tool && v.stack.items().is_empty());
-                assert_eq!(v.color.to_u32_rgb(), 0x10aeff);
-                assert_eq!(v.mark_size.stroke_width, 6.);
-            });
-        }
-        assert!(COPIES.take().is_empty());
-    }
-
-    #[test]
-    fn only_the_caret_opens_the_palette() {
-        use super::DrawTool;
-        use gpui_kit::test::TestWindowExt;
-
-        let mut app = app();
-        let (view, cx) = render(&mut app, |w, cx| {
-            super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-        });
-        cx.simulate_resize(size(px(640.), px(480.)));
-        cx.simulate_click(point(px(80.), px(100.)), Modifiers::default());
-        cx.update(|w, cx| {
-            w.render_frame(cx);
-            for (tool, id) in [
-                (DrawTool::Rect, "t-rect"),
-                (DrawTool::Ellipse, "t-ell"),
-                (DrawTool::Arrow, "t-arr"),
-                (DrawTool::Brush, "t-bru"),
-                (DrawTool::Text, "t-txt"),
-                (DrawTool::Badge, "t-num"),
-            ] {
-                w.click(id, cx);
-                assert!(view.read(cx).tool == tool);
-                assert!(w.try_find("shot-palette").is_none(), "{id}");
-                w.click(("shot-caret", tool as usize), cx);
-                assert!(w.try_find("shot-palette").is_some());
-            }
-            // A different caret moves the panel. Clicking its tool hides it.
-            w.click(("shot-caret", DrawTool::Rect as usize), cx);
-            assert!(view.read(cx).tool == DrawTool::Rect);
-            assert!(w.try_find("shot-palette").is_some());
-            w.click("t-rect", cx);
-            assert!(w.try_find("shot-palette").is_none());
-            assert!(view.read(cx).stack.items().is_empty());
-        });
-        assert!(COPIES.take().is_empty());
-    }
-
-    #[test]
-    fn palette_follows_the_tool_and_preserves_the_style_of_finished_marks() {
-        use gpui_kit::test::TestWindowExt;
-        let mut app = app();
-        let (view, cx) = render(&mut app, |w, cx| {
-            super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-        });
-        cx.simulate_resize(size(px(640.), px(480.)));
-        cx.update(|_, cx| {
-            view.update(cx, |t, cx| {
-                t.selection = Some(Rect2D {
-                    x: 0.,
-                    y: 0.,
-                    w: 600.,
-                    h: 240.,
-                });
-                cx.notify();
-            })
-        });
-        for key in ["1", "6", "2", "3", "4", "7", "8", "5"] {
-            cx.simulate_keystrokes(key);
-            cx.update(|w, cx| {
-                w.render_frame(cx);
-                assert!(w.try_find("shot-palette").is_none(), "shortcut {key}");
-                if !matches!(key, "1" | "6") {
-                    let tool = view.read(cx).tool;
-                    w.click(("shot-caret", tool as usize), cx);
-                    let panel = w.find("shot-palette").bounds();
-                    assert!(panel.top() > w.find("shot-toolbar").bounds().bottom());
-                    assert!(panel.left() >= px(0.) && panel.right() <= px(640.));
-                }
-            });
-        }
-        let control = |cx: &mut VisualTestContext, id: &'static str| {
-            cx.update(|w, cx| {
-                w.render_frame(cx);
-                w.find(id).bounds().center()
-            })
-        };
-        let large = control(cx, "size-l");
-        double_click(cx, large);
-        cx.simulate_mouse_up(large, MouseButton::Left, Modifiers::default());
-        assert!(COPIES.take().is_empty());
-        let blue = control(cx, "c-b");
-        cx.simulate_click(blue, Modifiers::default());
-        let start = point(px(40.), px(80.));
-        let end = point(px(140.), px(80.));
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
-        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-
-        cx.simulate_keystrokes("8");
-        cx.update(|w, cx| {
-            w.render_frame(cx);
-            assert!(w.try_find("shot-palette").is_none());
-            w.click(("shot-caret", super::DrawTool::Badge as usize), cx);
-        });
-        for id in ["size-s", "c-y"] {
-            let pos = control(cx, id);
-            cx.simulate_click(pos, Modifiers::default());
-        }
-        cx.simulate_click(point(px(200.), px(90.)), Modifiers::default());
-        cx.simulate_keystrokes("7");
-        cx.simulate_click(point(px(250.), px(100.)), Modifiers::default());
-        cx.simulate_input("Hello");
-        cx.simulate_keystrokes("enter");
-        cx.update(|_, cx| {
-            let marks = view.read(cx).stack.items();
-            assert_eq!(marks.len(), 3);
-            assert_eq!(marks[0].stroke_width, 6.);
-            assert_eq!(marks[0].color.to_u32_rgb(), 0x10aeff);
-            assert_eq!(marks[1].color.to_u32_rgb(), 0xffc300);
-            assert!(matches!(
-                marks[1].kind,
-                super::AnnotationKind::Badge { radius: 10., .. }
-            ));
-            assert!(matches!(
-                marks[2].kind,
-                super::AnnotationKind::Text { font_size: 12., .. }
-            ));
-        });
-        cx.simulate_keystrokes("enter");
-        let copies = COPIES.take();
-        assert_eq!(copies.len(), 1);
-        assert_eq!(copies[0].get_pixel(80, 82).0, [0x10, 0xae, 0xff, 255]);
-        assert_eq!(copies[0].get_pixel(80, 84).0[3], 0);
-    }
-
-    #[test]
-    fn toolbar_clicks_stay_local_and_double_clicking_the_editor_keeps_typed_text() {
-        let mut app = app();
-        let (view, cx) = render(&mut app, |w, cx| {
-            super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-        });
-        cx.simulate_resize(size(px(640.), px(480.)));
-        cx.simulate_click(point(px(80.), px(100.)), Modifiers::default());
-        // With a full-screen selection the toolbar sits inside the crop.
-        use gpui_kit::test::TestWindowExt;
-        let first_tool = cx.update(|w, cx| {
-            w.render_frame(cx);
-            let bar = w.find("shot-toolbar").bounds();
-            assert!(
-                (f32::from(bar.right()) - 624.).abs() <= 1.,
-                "toolbar bounds {bar:?}"
-            );
-            point(bar.left() + px(20.), bar.center().y)
-        });
-        double_click(cx, first_tool);
-        assert!(!cx.windows().is_empty());
-        assert!(COPIES.take().is_empty());
-        cx.simulate_mouse_up(first_tool, MouseButton::Left, Modifiers::default());
-        cx.simulate_keystrokes("7");
-        cx.simulate_click(point(px(100.), px(100.)), Modifiers::default());
-        cx.update(|w, cx| {
-            let editor = view.read(cx).pending_text.as_ref().unwrap();
-            assert!(editor.input.read(cx).focus_handle(cx).is_focused(w));
-        });
-        cx.simulate_input("suntools");
-        cx.update(|_, cx| {
-            let editor = view.read(cx).pending_text.as_ref().unwrap();
-            assert_eq!(editor.input.read(cx).value().as_ref(), "suntools");
-        });
-        double_click(cx, point(px(130.), px(115.)));
-        assert!(cx.windows().is_empty());
-        let copies = COPIES.take();
-        assert_eq!(copies.len(), 1);
-        assert!(copies[0].pixels().any(|pixel| pixel[3] > 0));
-    }
-
-    #[test]
-    fn failed_export_keeps_selection_available_for_retry() {
-        let mut app = app();
-        let (view, cx) = render(&mut app, |w, cx| {
-            super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
-        });
-        let rect = Rect2D {
-            x: 5.,
-            y: 10.,
-            w: 100.,
-            h: 100.,
-        };
-        cx.update(|w, cx| {
-            view.update(cx, |t, cx| {
-                t.selection = Some(rect);
-                t.closing = true;
-                t.complete_export(Err(anyhow::anyhow!("read-only")), "保存", w, cx);
-                assert!(!t.closing);
-                assert_eq!(t.selection, Some(rect));
-                assert!(t.toast.as_deref().unwrap().contains("重试"));
-            })
-        });
-        cx.simulate_resize(gpui_kit::size(gpui_kit::px(640.), gpui_kit::px(480.)));
-        cx.simulate_keystrokes("right");
-        cx.update(|_, cx| assert_eq!(view.read(cx).selection.unwrap().x, 6.));
-        cx.update(|_, cx| {
-            view.update(cx, |t, _| {
-                for scale in [1., 1.25, 1.5, 2.] {
-                    t.view_size = (640. / scale, 480. / scale);
-                    t.selection = Some(rect);
-                    let origin = |r: Rect2D| ((r.x * scale).floor(), (r.y * scale).floor());
-                    let (x, y) = origin(rect);
-                    t.nudge_selection(1., 10.);
-                    assert_eq!(origin(t.selection.unwrap()), (x + 1., y + 10.));
-                    t.nudge_selection(-1., -10.);
-                    assert_eq!(origin(t.selection.unwrap()), (x, y));
-                }
-            })
-        });
-        // Invalidate the fixture session before the worker can open a native pin.
-        cx.update(|w, cx| {
-            use gpui_kit::{KeyDownEvent, Keystroke, PlatformInput};
-            w.dispatch_event(
-                PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke: Keystroke::parse("p").unwrap(),
-                    is_held: false,
-                    prefer_character_input: false,
-                }),
-                cx,
-            );
-            assert!(view.read(cx).closing);
-            cx.global::<crate::state::AppState>()
-                .windows
-                .lock()
-                .unwrap()
-                .invalidate_screenshots();
-        });
-    }
-}
+mod interaction_tests;

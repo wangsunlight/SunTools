@@ -702,7 +702,7 @@ pub fn kbd_chip(label: impl Into<SharedString>, p: &Palette) -> Div {
         .child(label.into())
 }
 
-/// Soft ambient shadow for floating HUD cards (toast, screenshot toolbar, magnifier).
+/// Soft ambient shadow for floating HUD cards (toast, screenshot toolbar).
 pub fn floating_shadow(p: &Palette) -> Vec<BoxShadow> {
     let alpha = if p.is_dark { 0.44 } else { 0.09 };
     let tight = if p.is_dark { 0.28 } else { 0.05 };
@@ -795,51 +795,6 @@ pub fn toolbar_top(y: f32, height: f32, bar_height: f32, viewport_height: f32) -
     } else {
         (y + height - bar_height - OVERLAY_GAP).clamp(pad, max_y)
     }
-}
-
-/// Places a pointer-following floating box with 24px flip hysteresis so it never jitters near edges.
-#[allow(clippy::too_many_arguments)]
-pub fn place_following_cursor(
-    cx: f32,
-    cy: f32,
-    box_w: f32,
-    box_h: f32,
-    vw: f32,
-    vh: f32,
-    flipped_x: &mut bool,
-    flipped_y: &mut bool,
-) -> (f32, f32) {
-    let pad = OVERLAY_EDGE_PAD;
-    let offset = 18.0;
-    let hysteresis = 24.0;
-
-    if !*flipped_x && cx + offset + box_w + pad > vw {
-        *flipped_x = true;
-    } else if *flipped_x && cx + offset + box_w + pad + hysteresis < vw {
-        *flipped_x = false;
-    }
-
-    if !*flipped_y && cy + offset + box_h + pad > vh {
-        *flipped_y = true;
-    } else if *flipped_y && cy + offset + box_h + pad + hysteresis < vh {
-        *flipped_y = false;
-    }
-
-    let raw_x = if *flipped_x {
-        cx - offset - box_w
-    } else {
-        cx + offset
-    };
-    let raw_y = if *flipped_y {
-        cy - offset - box_h
-    } else {
-        cy + offset
-    };
-
-    (
-        raw_x.clamp(pad, (vw - box_w - pad).max(pad)),
-        raw_y.clamp(pad, (vh - box_h - pad).max(pad)),
-    )
 }
 
 /// Arrow keys wrap, whereas paging stops at the first or last result.

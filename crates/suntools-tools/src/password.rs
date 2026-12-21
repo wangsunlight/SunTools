@@ -78,11 +78,11 @@ pub struct PasswordProvider(PluginManifest);
 
 impl Default for PasswordProvider {
     fn default() -> Self {
-        Self(PluginManifest {
-            id: "builtin.password".into(),
-            icon: "dices".into(),
-            features: suntools_plugin::builtin::features("builtin.password"),
-        })
+        Self(PluginManifest::builtin(
+            "builtin.password",
+            "dices",
+            suntools_plugin::builtin::features("builtin.password"),
+        ))
     }
 }
 

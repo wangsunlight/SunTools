@@ -4,6 +4,7 @@ pub mod json;
 pub mod onboarding;
 pub mod password;
 pub mod pin;
+pub mod plugin_detail;
 pub mod qr;
 pub mod screenshot;
 pub mod settings;
@@ -52,6 +53,17 @@ pub fn build_tool_view(
             .into(),
         ActiveTool::Settings => cx
             .new(|cx| settings::SettingsView::new(embedded, window, cx))
+            .into(),
+        ActiveTool::PluginDetail {
+            title,
+            content,
+            copy_text,
+        } => cx
+            .new(|cx| {
+                plugin_detail::PluginDetailView::new(
+                    title, content, copy_text, embedded, window, cx,
+                )
+            })
             .into(),
     }
 }

@@ -10,6 +10,7 @@ enum ToolSlot {
     Ip,
     Qr,
     Password,
+    PluginDetail,
 }
 
 fn record_route_use(route: ToolRoute, cx: &App) {
@@ -96,8 +97,10 @@ impl LauncherView {
                     entity.into()
                 }
             }
-            // Generated passwords live only in the currently open view.
-            ActiveTool::Password => views::build_tool_view(tool, true, window, cx),
+            // Generated passwords and one-shot external plugin views live only while open.
+            ActiveTool::Password | ActiveTool::PluginDetail { .. } => {
+                views::build_tool_view(tool, true, window, cx)
+            }
             ActiveTool::Settings => {
                 if let Some(existing) = &self.active_settings_view {
                     let fh = existing.read(cx).focus_handle(cx);
@@ -153,6 +156,14 @@ impl LauncherView {
                     window.focus(&fh, cx);
                 }
             }
+            ActiveTool::PluginDetail { .. } => {
+                if let Ok(page) = active
+                    .clone()
+                    .downcast::<views::plugin_detail::PluginDetailView>()
+                {
+                    window.focus(&page.read(cx).focus_handle(cx), cx);
+                }
+            }
         }
     }
 
@@ -181,7 +192,8 @@ impl LauncherView {
             self.refresh_clipboard(window, cx);
             self.clamp_home_focus(cx);
         } else {
-            self.scroll_handle.scroll_to_item(self.selected);
+            self.scroll_handle
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         }
         self.sync_window_size(window, true, cx);
         self.focus_search(window, cx);
@@ -201,7 +213,7 @@ impl LauncherView {
                 }
             }
             ToolSlot::Crypto => self.tool_cache.crypto.release(id),
-            ToolSlot::Password => {}
+            ToolSlot::Password | ToolSlot::PluginDetail => {}
             ToolSlot::Ip => {
                 if self
                     .tool_cache
@@ -237,7 +249,7 @@ impl LauncherView {
 
     fn spawn_detach(
         &mut self,
-        title: &'static str,
+        title: &str,
         source: (ToolSlot, EntityId),
         hide_if_not_active: bool,
         build: views::ToolBuilder,
@@ -281,7 +293,7 @@ impl LauncherView {
         let Some((tool, active)) = &self.active_tool else {
             return;
         };
-        let title = tool.title();
+        let title = tool.title().to_owned();
         let id = active.entity_id();
         let extracted = match tool {
             ActiveTool::Json { .. } => self
@@ -314,10 +326,15 @@ impl LauncherView {
                 .downcast::<views::password::PasswordView>()
                 .ok()
                 .map(|page| (ToolSlot::Password, page.read(cx).detach(cx))),
+            ActiveTool::PluginDetail { .. } => active
+                .clone()
+                .downcast::<views::plugin_detail::PluginDetailView>()
+                .ok()
+                .map(|page| (ToolSlot::PluginDetail, page.read(cx).detach())),
             ActiveTool::Settings => None,
         };
         if let Some((slot, build)) = extracted {
-            self.spawn_detach(title, (slot, id), false, build, window, cx);
+            self.spawn_detach(&title, (slot, id), false, build, window, cx);
         }
     }
 
@@ -332,7 +349,7 @@ impl LauncherView {
         if self.detaching {
             return;
         }
-        let title = tool.title();
+        let title = tool.title().to_owned();
         let cached = match &tool {
             ActiveTool::Json { initial: None } => self
                 .tool_cache
@@ -369,7 +386,7 @@ impl LauncherView {
             _ => None,
         };
         if let Some((slot, id, build)) = cached {
-            self.spawn_detach(title, (slot, id), true, build, window, cx);
+            self.spawn_detach(&title, (slot, id), true, build, window, cx);
         } else {
             window_manager::open_detached_tool(tool, cx);
             self.hide_self(false, window, cx);
@@ -394,6 +411,7 @@ impl LauncherView {
             ActiveTool::Qr { .. } => "qr",
             ActiveTool::Password => "password",
             ActiveTool::Settings => "settings",
+            ActiveTool::PluginDetail { .. } => "plugin",
         };
         let is_settings = matches!(tool, ActiveTool::Settings);
         let mod_key = if cfg!(target_os = "macos") {

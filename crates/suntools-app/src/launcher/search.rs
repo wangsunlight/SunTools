@@ -27,7 +27,8 @@ impl LauncherView {
                 self.pending_confirm = None;
             }
             self.selected = selected.unwrap_or(0);
-            self.scroll_handle.scroll_to_item(self.selected);
+            self.scroll_handle
+                .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         }
         self.sync_window_size(window, true, cx);
         cx.notify();
@@ -67,7 +68,7 @@ impl LauncherView {
         self.replace_results(results);
         self.selected = 0;
         self.home_focus = HomeFocus::Tile(0);
-        self.scroll_handle.scroll_to_item(0);
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
 
         self.sync_window_size(window, true, cx);
         cx.notify();
@@ -242,124 +243,153 @@ impl LauncherView {
 
         let selected = self.selected.min(self.results.len() - 1);
         let version = self.result_version;
+        let result_count = self.results.len();
         let selected_item = &self.results[selected];
 
-        let rows: Vec<AnyElement> = self
-            .results
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let is_sel = idx == selected;
-                let swatch = item.payload.get("color").and_then(|v| v.as_str());
+        let list = uniform_list(
+            "results-scroll",
+            result_count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let p = Palette::of(cx);
+                let sel = this.selected.min(this.results.len().saturating_sub(1));
+                let cur_version = this.result_version;
                 let hover_bg = p.surface_hover;
-                div()
-                    .id(("result-row", idx))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .h(px(44.))
-                    .px(px(10.))
-                    .mx(px(8.))
-                    .my(px(1.5))
-                    .rounded(px(RADIUS_ITEM - 2.))
-                    .border_1()
-                    .border_color(if is_sel {
-                        p.row_selected_border
-                    } else {
-                        Hsla::transparent_black()
+                range
+                    .filter_map(|idx| {
+                        let item = this.results.get(idx)?;
+                        let is_sel = idx == sel;
+                        let swatch = item.payload.get("color").and_then(|v| v.as_str());
+                        Some(
+                            div()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(1.5))
+                                .child(
+                                    div()
+                                        .id(("result-row", idx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.))
+                                        .h(px(44.))
+                                        .px(px(10.))
+                                        .rounded(px(RADIUS_ITEM - 2.))
+                                        .border_1()
+                                        .border_color(if is_sel {
+                                            p.row_selected_border
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .bg(if is_sel {
+                                            p.row_selected_bg
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .when(!is_sel, |el| el.hover(move |s| s.bg(hover_bg)))
+                                        .cursor_pointer()
+                                        .on_mouse_move(cx.listener(
+                                            move |this, ev: &MouseMoveEvent, _, cx| {
+                                                if this.result_version == cur_version
+                                                    && ev.pressed_button.is_none()
+                                                    && this.pointer_actually_moved(ev.position)
+                                                    && this.selected != idx
+                                                    && this.action_menu.is_none()
+                                                {
+                                                    this.selected = idx;
+                                                    this.pending_confirm = None;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                if this.result_version == cur_version
+                                                    && let Some(item) =
+                                                        this.results.get(idx).cloned()
+                                                {
+                                                    this.selected = idx;
+                                                    this.open_action_menu(
+                                                        item,
+                                                        Some(ev.position),
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }
+                                            }),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.result_version == cur_version {
+                                                this.execute_index(idx, window, cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(render_item_badge_with_path(
+                                                    28.,
+                                                    item.kind,
+                                                    item.icon.as_deref(),
+                                                    item.icon_path.as_ref(),
+                                                    swatch,
+                                                    p.is_dark,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(TEXT_BASE))
+                                                                .font_weight(if is_sel {
+                                                                    FontWeight::MEDIUM
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(p.text)
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .text_ellipsis()
+                                                                .child(item.title.clone()),
+                                                        )
+                                                        .when_some(
+                                                            item.display_subtitle()
+                                                                .map(str::to_owned),
+                                                            |el, sub| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_size(px(TEXT_2XS))
+                                                                        .text_color(p.text_muted)
+                                                                        .whitespace_nowrap()
+                                                                        .overflow_hidden()
+                                                                        .text_ellipsis()
+                                                                        .child(sub),
+                                                                )
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                        .test_support(),
+                                )
+                                .into_any_element(),
+                        )
                     })
-                    .bg(if is_sel {
-                        p.row_selected_bg
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .when(!is_sel, |el| el.hover(move |s| s.bg(hover_bg)))
-                    .cursor_pointer()
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        if this.result_version == version
-                            && ev.pressed_button.is_none()
-                            && this.pointer_actually_moved(ev.position)
-                            && this.selected != idx
-                            && this.action_menu.is_none()
-                        {
-                            this.selected = idx;
-                            this.pending_confirm = None;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            if this.result_version == version
-                                && let Some(item) = this.results.get(idx).cloned()
-                            {
-                                this.selected = idx;
-                                this.open_action_menu(item, Some(ev.position), cx);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.result_version == version {
-                            this.execute_index(idx, window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .flex_1()
-                            .min_w_0()
-                            .child(render_item_badge_with_path(
-                                28.,
-                                item.kind,
-                                item.icon.as_deref(),
-                                item.icon_path.as_deref(),
-                                swatch,
-                                p.is_dark,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_BASE))
-                                            .font_weight(if is_sel {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(p.text)
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(item.title.clone()),
-                                    )
-                                    .when_some(
-                                        item.display_subtitle().map(str::to_owned),
-                                        |el, sub| {
-                                            el.child(
-                                                div()
-                                                    .text_size(px(TEXT_2XS))
-                                                    .text_color(p.text_muted)
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .text_ellipsis()
-                                                    .child(sub),
-                                            )
-                                        },
-                                    ),
-                            ),
-                    )
-                    .test_support()
-                    .into_any_element()
-            })
-            .collect();
+                    .collect::<Vec<AnyElement>>()
+            }),
+        )
+        .flex_1()
+        .min_w(px(300.))
+        .h_full()
+        .track_scroll(&self.scroll_handle)
+        .py(px(8.))
+        .border_r_1()
+        .border_color(p.border_subtle);
 
         // Right-hand preview inspector
         let is_confirm = self
@@ -442,7 +472,6 @@ impl LauncherView {
                                                 .global::<AppState>()
                                                 .windows
                                                 .lock()
-                                                .unwrap()
                                                 .launcher_visible;
                                             if visible {
                                                 set_native_topmost(w, true);
@@ -623,7 +652,7 @@ impl LauncherView {
                     52.,
                     selected_item.kind,
                     selected_item.icon.as_deref(),
-                    selected_item.icon_path.as_deref(),
+                    selected_item.icon_path.as_ref(),
                     swatch,
                     p.is_dark,
                 ))
@@ -698,19 +727,7 @@ impl LauncherView {
             .flex()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .id("results-scroll")
-                    .flex_1()
-                    .min_w(px(300.))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .py(px(8.))
-                    .border_r_1()
-                    .border_color(p.border_subtle)
-                    .children(rows),
-            )
+            .child(list)
             .child(div().w(px(292.)).flex_shrink_0().h_full().child(preview))
     }
 }

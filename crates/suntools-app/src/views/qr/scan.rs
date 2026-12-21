@@ -219,13 +219,7 @@ impl QrView {
         cx.spawn_in(w, async move |view, cx| {
             let result = rx.recv().await;
             let _ = cx.update(|w, cx| {
-                let visible = !embedded
-                    || cx
-                        .global::<AppState>()
-                        .windows
-                        .lock()
-                        .unwrap()
-                        .launcher_visible;
+                let visible = !embedded || cx.global::<AppState>().windows.lock().launcher_visible;
                 if visible {
                     run_native_deferred(w, cx, move |raw| {
                         suntools_platform::set_window_visible(raw, true, true, false);
@@ -268,14 +262,7 @@ impl QrView {
             let file = rx.recv().await;
             let _ = view.update_in(cx, |v, w, cx| {
                 v.scanner.picking = false;
-                if v.embedded
-                    && cx
-                        .global::<AppState>()
-                        .windows
-                        .lock()
-                        .unwrap()
-                        .launcher_visible
-                {
+                if v.embedded && cx.global::<AppState>().windows.lock().launcher_visible {
                     set_native_topmost(w, true);
                 }
                 match file {

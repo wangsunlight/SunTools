@@ -1,5 +1,5 @@
 use super::*;
-use crate::launcher::{PINNABLE_TOOL_KEYS, home_item_label};
+use crate::launcher::{home_item_label, pinnable_tool_items};
 use gpui_kit::component::tab::{Tab, TabBar};
 use suntools_core::config::{
     MAX_HOME_PINS, MAX_TOOL_HEIGHT, MAX_WINDOW_WIDTH, MIN_TOOL_HEIGHT, MIN_WINDOW_WIDTH,
@@ -96,9 +96,13 @@ impl SettingsView {
                         "截图需要屏幕录制权限",
                         apple_ghost_btn("open-perms", "打开系统设置", p)
                             .text_color(p.brand_text)
-                            .on_click(|_, _, _| {
-                                let _ = suntools_platform::open_screen_recording_settings();
-                            }),
+                            .on_click(cx.listener(|t, _, _, cx| {
+                                t.run_external_action(
+                                    "无法打开系统设置",
+                                    suntools_platform::open_screen_recording_settings,
+                                    cx,
+                                );
+                            })),
                         p,
                     ))
                 },
@@ -111,12 +115,7 @@ impl SettingsView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let warnings = cx
-            .global::<AppState>()
-            .hotkey_warnings
-            .lock()
-            .unwrap()
-            .clone();
+        let warnings = cx.global::<AppState>().hotkey_warnings.lock().clone();
         let mut rows = surface_card(p).px(px(14.)).py(px(SPACE_1));
         for slot in HotkeySlot::ALL {
             if slot != HotkeySlot::Launcher {
@@ -365,14 +364,9 @@ impl SettingsView {
                 None => (key.clone(), format!("{key}（不可用）"), false),
             })
             .collect();
-        let available_tools: Vec<(&'static str, String)> = PINNABLE_TOOL_KEYS
-            .iter()
-            .copied()
-            .filter(|key| !cfg.pinned_home_items.iter().any(|item| item == key))
-            .map(|key| {
-                let label = home_item_label(key, cx).unwrap_or_else(|| key.to_string());
-                (key, label)
-            })
+        let available_tools: Vec<(String, String)> = pinnable_tool_items(cx)
+            .into_iter()
+            .filter(|(key, _)| !cfg.pinned_home_items.iter().any(|item| item == key))
             .collect();
         let is_default = cfg.pinned_home_items == cfg.home_preset.default_pins();
 
@@ -503,15 +497,16 @@ impl SettingsView {
                 el.child(section_label("添加内置工具", p)).child(
                     div().flex().flex_wrap().gap(px(SPACE_1)).children(
                         available_tools.into_iter().map(|(key, label)| {
+                            let key_add = key;
                             apple_pill_chip(
-                                SharedString::from(format!("pin-add-{key}")),
+                                SharedString::from(format!("pin-add-{key_add}")),
                                 format!("+ {label}"),
                                 false,
                                 p,
                             )
                             .on_click(cx.listener(move |t, _, _, cx| {
                                 let mut cfg = cx.global::<AppState>().config();
-                                match cfg.pin_home_item(key) {
+                                match cfg.pin_home_item(&key_add) {
                                     Ok(true) => {
                                         t.save(cfg, cx);
                                     }

@@ -210,12 +210,18 @@ impl AnnotationStack {
 }
 
 fn straight_to_premul(base: &RgbaImage, pixmap: &mut Pixmap) {
-    for (src_px, dst_px) in base
-        .as_raw()
+    let src = base.as_raw();
+    let dst = pixmap.data_mut();
+    // Captured screenshots are almost always 100% opaque (alpha == 255): fast memcpy path.
+    if src.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    for (src_px, dst_px) in src
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut())
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
     {
         let a = src_px[3] as u32;
         if a == 255 {
@@ -230,12 +236,17 @@ fn straight_to_premul(base: &RgbaImage, pixmap: &mut Pixmap) {
 }
 
 fn premul_to_straight(pixmap: &Pixmap, base: &mut RgbaImage) {
-    for (src_px, dst_px) in pixmap
-        .data()
+    let src = pixmap.data();
+    let dst = base.as_mut();
+    if src.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    for (src_px, dst_px) in src
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(base.as_mut().as_chunks_mut::<4>().0.iter_mut())
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
     {
         let a = src_px[3] as u32;
         if a == 0 {
@@ -286,14 +297,46 @@ pub fn render_annotated_crop(
     scale_y: f32,
     annotations: &[Annotation],
 ) -> Result<RgbaImage> {
+    let phys_rect = logical_to_phys_rect(crop_logical, scale_x, scale_y);
+    let (base, crop_x, crop_y) = crate::crop_rgba_with_origin(source, phys_rect)?;
+    composite_annotations(base, crop_x, crop_y, scale_x, scale_y, annotations)
+}
+
+/// Crops `bgra` (physical BGRA bytes, e.g. straight from GPUI's `RenderImage`) into an RGBA image
+/// and composites `annotations` in stack order without keeping a duplicate full-screen RGBA buffer.
+pub fn render_annotated_crop_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    crop_logical: Rect2D,
+    scale_x: f32,
+    scale_y: f32,
+    annotations: &[Annotation],
+) -> Result<RgbaImage> {
+    let phys_rect = logical_to_phys_rect(crop_logical, scale_x, scale_y);
+    let (base, crop_x, crop_y) =
+        crate::crop_bgra_to_rgba_with_origin(bgra, width, height, phys_rect)?;
+    composite_annotations(base, crop_x, crop_y, scale_x, scale_y, annotations)
+}
+
+fn logical_to_phys_rect(crop_logical: Rect2D, scale_x: f32, scale_y: f32) -> Rect2D {
     let crop_n = crop_logical.normalized();
-    let phys_rect = Rect2D {
+    Rect2D {
         x: crop_n.x * scale_x,
         y: crop_n.y * scale_y,
         w: crop_n.w * scale_x,
         h: crop_n.h * scale_y,
-    };
-    let (mut base, crop_x, crop_y) = crate::crop_rgba_with_origin(source, phys_rect)?;
+    }
+}
+
+fn composite_annotations(
+    mut base: RgbaImage,
+    crop_x: u32,
+    crop_y: u32,
+    scale_x: f32,
+    scale_y: f32,
+    annotations: &[Annotation],
+) -> Result<RgbaImage> {
     if annotations.is_empty() {
         return Ok(base);
     }
@@ -497,11 +540,16 @@ fn vector_style(ann: &Annotation, scale: f32) -> (Paint<'static>, Stroke) {
 fn apply_mosaic(img: &mut RgbaImage, rx: i32, ry: i32, rw: i32, rh: i32, block_size: u32) {
     let w = img.width() as i32;
     let h = img.height() as i32;
-    let x0 = rx.clamp(0, w) as u32;
-    let y0 = ry.clamp(0, h) as u32;
-    let x1 = (rx + rw).clamp(0, w) as u32;
-    let y1 = (ry + rh).clamp(0, h) as u32;
-    let bs = block_size.max(2);
+    let x0 = rx.clamp(0, w) as usize;
+    let y0 = ry.clamp(0, h) as usize;
+    let x1 = (rx + rw).clamp(0, w) as usize;
+    let y1 = (ry + rh).clamp(0, h) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let bs = block_size.max(2) as usize;
+    let stride = img.width() as usize * 4;
+    let raw = img.as_mut();
 
     let mut by = y0;
     while by < y1 {
@@ -510,26 +558,29 @@ fn apply_mosaic(img: &mut RgbaImage, rx: i32, ry: i32, rw: i32, rh: i32, block_s
         while bx < x1 {
             let bx_end = (bx + bs).min(x1);
             let mut sum = [0u64; 4];
-            let mut count = 0u64;
+            let count = ((by_end - by) * (bx_end - bx)) as u64;
             for y in by..by_end {
-                for x in bx..bx_end {
-                    let p = img.get_pixel(x, y).0;
-                    for i in 0..4 {
-                        sum[i] += p[i] as u64;
-                    }
-                    count += 1;
+                let row_start = y * stride + bx * 4;
+                let row_end = y * stride + bx_end * 4;
+                for px in raw[row_start..row_end].as_chunks::<4>().0 {
+                    sum[0] += px[0] as u64;
+                    sum[1] += px[1] as u64;
+                    sum[2] += px[2] as u64;
+                    sum[3] += px[3] as u64;
                 }
             }
             if let Some(avg_r) = sum[0].checked_div(count) {
-                let avg = image::Rgba([
+                let avg = [
                     avg_r as u8,
                     (sum[1].checked_div(count).unwrap_or(0)) as u8,
                     (sum[2].checked_div(count).unwrap_or(0)) as u8,
                     (sum[3].checked_div(count).unwrap_or(0)) as u8,
-                ]);
+                ];
                 for y in by..by_end {
-                    for x in bx..bx_end {
-                        img.put_pixel(x, y, avg);
+                    let row_start = y * stride + bx * 4;
+                    let row_end = y * stride + bx_end * 4;
+                    for px in raw[row_start..row_end].as_chunks_mut::<4>().0 {
+                        *px = avg;
                     }
                 }
             }

@@ -37,6 +37,7 @@ impl AppState {
             .with_config(|cfg| self.visible_home_keys(&cfg.pinned_home_items).count())
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(super) fn home_tile_at(&self, index: usize) -> Option<SearchItem> {
         self.engine.with_config(|cfg| {
             let key = self.visible_home_keys(&cfg.pinned_home_items).nth(index)?;
@@ -55,9 +56,41 @@ impl AppState {
 }
 
 impl LauncherView {
+    /// Returns cached resolved home tiles validated via two lock-free atomic version counters
+    /// (engine config/registry + app snapshot), avoiding RwLock acquisitions and `SearchItem`
+    /// clones on hover, arrow navigation, and cursor-blink repaints.
+    pub(super) fn cached_home_tiles(&mut self, cx: &App) -> Arc<[Arc<SearchItem>]> {
+        let state = cx.global::<AppState>();
+        let engine_version = state.engine.state_version();
+        let apps_version = state.apps.version();
+        if let Some(cached) = &self.home_tiles_cache
+            && cached.engine_version == engine_version
+            && cached.apps_version == apps_version
+        {
+            return Arc::clone(&cached.tiles);
+        }
+        let tiles: Arc<[Arc<SearchItem>]> = state.home_tiles().into_iter().map(Arc::new).collect();
+        self.home_tiles_cache = Some(HomeTilesCache {
+            engine_version,
+            apps_version,
+            tiles: Arc::clone(&tiles),
+        });
+        tiles
+    }
+
+    pub(super) fn cached_home_tile_count(&mut self, cx: &App) -> usize {
+        self.cached_home_tiles(cx).len()
+    }
+
+    pub(super) fn cached_home_tile_at(&mut self, index: usize, cx: &App) -> Option<SearchItem> {
+        self.cached_home_tiles(cx)
+            .get(index)
+            .map(|tile| (**tile).clone())
+    }
+
     fn render_home_tile(
         i: usize,
-        tile: SearchItem,
+        tile: Arc<SearchItem>,
         selected: bool,
         compact: bool,
         p: &Palette,
@@ -74,7 +107,6 @@ impl LauncherView {
             format!("{} · 右键管理固定项", tile.title)
         };
         let spacing = if compact { 8. } else { SPACE_3 };
-        let tile = Arc::new(tile);
         let action = Arc::clone(&tile);
         let (hover, border, active) = (p.fill_secondary, p.border_strong, p.brand_soft);
         with_tip(
@@ -118,7 +150,7 @@ impl LauncherView {
             if compact { 32. } else { 36. },
             tile.kind,
             tile.icon.as_deref(),
-            tile.icon_path.as_deref(),
+            tile.icon_path.as_ref(),
             None,
             p.is_dark,
         ))
@@ -165,7 +197,7 @@ impl LauncherView {
     #[inline(never)]
     pub(super) fn render_home_body(
         &self,
-        tiles: Vec<SearchItem>,
+        tiles: &[Arc<SearchItem>],
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -211,8 +243,8 @@ impl LauncherView {
                 .grid_rows(count.div_ceil(HOME_COLS) as u16)
                 .gap(px(TILE_GAP))
                 .h(px(grid_height(count)))
-                .children(tiles.into_iter().enumerate().map(|(i, tile)| {
-                    Self::render_home_tile(i, tile, selected == Some(i), compact, p, cx)
+                .children(tiles.iter().enumerate().map(|(i, tile)| {
+                    Self::render_home_tile(i, Arc::clone(tile), selected == Some(i), compact, p, cx)
                         .test_support()
                 }))
         };

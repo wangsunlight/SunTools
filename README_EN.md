@@ -102,8 +102,8 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 
 - **Window Snapping & Mixed-DPI Displays**: Opens an independent overlay per monitor. Hover to highlight visible windows and click to snap, or drag to select freely.
 - **Annotation styles** Clicking a tool icon or pressing its shortcut selects the tool and keeps the color panel closed. Click the chevron beside the tool to open the panel, then click it again to close it. The dots on the left set one of three sizes, and the squares on the right offer six colors. Changes apply to new marks.
-- **Color sampling and adjustments** Press `C` to copy the magnified pixel's HEX value. Arrow keys move the selection by one source image pixel, or ten with `Shift`. You can undo and redo edits and save as PNG, JPG, or WebP.
-- **In-Place & Clipboard Pinning**: Press `Ctrl/Cmd + T`, `Ctrl/Cmd + P`, or `P` to pin a capture at its exact screen position, or press `Alt/Option + P` globally to pin the current clipboard image or plain text as a floating card. Supports scroll zoom, `Shift + Scroll` opacity, 90° rotation, OCR, click-through, and tray controls to show/hide or restore all pins.
+- **Selection adjustments and export** Arrow keys move the selection by one source image pixel, or ten with `Shift`. You can undo and redo edits and save as PNG, JPG, or WebP.
+- **In-Place & Clipboard Pinning**: Press `Ctrl/Cmd + T`, `Ctrl/Cmd + P`, or `P` to pin a capture at its exact screen position, or press `Alt/Option + P` globally to pin the current clipboard image or plain text as a floating card. Supports scroll zoom, `Shift + Scroll` opacity, 90° rotation, OCR, and tray controls to show/hide all pins.
 - **Offline OCR & QR Decoding**: Uses native OS recognition engines (`Windows.Media.Ocr` on Windows, Vision on macOS) without bundling extra ML models, plus built-in QR code decoding with direct URL launch.
 
 ### Built-in Offline Utilities
@@ -189,7 +189,7 @@ Pre-built release binaries are not currently signed with paid code-signing certi
 | Decode or decrypt | `Ctrl + Shift + Enter` | `Cmd + Shift + Enter` |
 | Select a file for hashing | `Ctrl + O` | `Cmd + O` |
 | Back / Hide | `Esc` | `Esc` |
-| Pick color / Save / Pin in-place | `C` / `Ctrl + S` / `Ctrl + T`, `Ctrl + P`, or `P` | `C` / `Cmd + S` / `Cmd + T`, `Cmd + P`, or `P` |
+| Save / Pin screenshot in-place | `Ctrl + S` / `Ctrl + T`, `Ctrl + P`, or `P` | `Cmd + S` / `Cmd + T`, `Cmd + P`, or `P` |
 | Nudge selection / Switch tool | `Arrows` / `1–8` | `Arrows` / `1–8` |
 | Copy the screenshot and close with any tool | Double-click the selection | Double-click the selection |
 | Move / Close a pin | Drag the image / Double-click it or press `Esc` | Drag the image / Double-click it or press `Esc` |

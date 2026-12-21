@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use suntools_plugin::ItemKind;
 
@@ -91,12 +92,12 @@ pub fn render_item_badge_sized(
     render_item_badge_with_path(size_px, kind, icon_name, None, hex_swatch, is_dark)
 }
 
-/// Renders a sized badge, preferring an extracted native PNG icon on disk when available (V02-06).
+/// Renders a sized badge, preferring a cached native PNG icon on disk when available (V02-06).
 pub fn render_item_badge_with_path(
     size_px: f32,
     kind: ItemKind,
     icon_name: Option<&str>,
-    icon_path: Option<&str>,
+    icon_path: Option<&Arc<Path>>,
     hex_swatch: Option<&str>,
     is_dark: bool,
 ) -> Div {
@@ -117,10 +118,9 @@ pub fn render_item_badge_with_path(
             })
             .flex_shrink_0();
     }
-    if let Some(raw_path) = icon_path
-        && !raw_path.is_empty()
+    if let Some(path) = icon_path
+        && !path.as_os_str().is_empty()
     {
-        let p = std::path::PathBuf::from(raw_path);
         return div()
             .flex()
             .items_center()
@@ -130,7 +130,7 @@ pub fn render_item_badge_with_path(
             .overflow_hidden()
             .flex_shrink_0()
             .child(
-                img(p)
+                img(Arc::clone(path))
                     .size(px((size_px - 2.0).max(16.0)))
                     .object_fit(ObjectFit::Contain)
                     .with_fallback({

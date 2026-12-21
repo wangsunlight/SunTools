@@ -191,14 +191,7 @@ impl QrView {
             let result = rx.recv().await;
             let _ = this.update_in(cx, |this, w, cx| {
                 this.saving = false;
-                if this.embedded
-                    && cx
-                        .global::<AppState>()
-                        .windows
-                        .lock()
-                        .unwrap()
-                        .launcher_visible
-                {
+                if this.embedded && cx.global::<AppState>().windows.lock().launcher_visible {
                     set_native_topmost(w, true);
                 }
                 match result {

@@ -5,9 +5,21 @@ mod windows;
 
 use anyhow::Result;
 use directories::ProjectDirs;
+use image::RgbaImage;
 use raw_window_handle::RawWindowHandle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Raw display capture already in top-down BGRA8 order (matching GPUI's `RenderImage`).
+pub struct NativeMonitorBgra {
+    pub x: i32,
+    pub y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub scale_factor: f32,
+    pub is_primary: bool,
+    pub bgra: RgbaImage,
+}
 
 /// Represents an installed desktop application discovered on the host OS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,12 +47,13 @@ pub enum SystemAction {
     Shutdown,
 }
 
-/// Resolves standard per-user data, logs, and cache directories for SunTools.
+/// Resolves standard per-user data, logs, cache, and plugin directories for SunTools.
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub icons_dir: PathBuf,
+    pub plugins_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -51,6 +64,7 @@ impl AppPaths {
         let logs_dir = data_dir.join("logs");
         let cache_dir = proj.cache_dir().to_path_buf();
         let icons_dir = cache_dir.join("icons");
+        let plugins_dir = data_dir.join("plugins");
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&logs_dir)?;
         std::fs::create_dir_all(&icons_dir)?;
@@ -59,6 +73,7 @@ impl AppPaths {
             logs_dir,
             cache_dir,
             icons_dir,
+            plugins_dir,
         })
     }
 }
@@ -72,6 +87,39 @@ pub(crate) fn fnv1a_hex(input: &str) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Removes cached icon files in `icons_dir` that are no longer referenced by any discovered app.
+/// Skipped when `apps` is empty so a transient scan failure never wipes the icon cache.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn prune_orphan_icons(icons_dir: &Path, apps: &[AppEntry]) {
+    if apps.is_empty() {
+        return;
+    }
+    let active: std::collections::HashSet<&std::ffi::OsStr> = apps
+        .iter()
+        .filter_map(|app| app.icon_path.as_deref()?.file_name())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(icons_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("png" | "tmp")) && !active.contains(name.as_os_str()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Configures a native window to behave as a floating launcher overlay
@@ -120,6 +168,20 @@ pub fn set_overlay_physical_bounds(
     let _ = (handle, x, y, width, height, activate);
 }
 
+/// Returns true if a native window ID is currently DWM-cloaked (hidden on another virtual desktop
+/// or suspended UWP frame on Windows). Always false on other platforms.
+pub fn is_window_cloaked(hwnd_id: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_window_cloaked(hwnd_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_id;
+        false
+    }
+}
+
 /// Returns the mouse cursor position in physical virtual-screen coordinates on Windows,
 /// or CoreGraphics logical display coordinates on macOS (matching `xcap` display bounds).
 pub fn cursor_screen_position() -> Option<(i32, i32)> {
@@ -137,14 +199,42 @@ pub fn cursor_screen_position() -> Option<(i32, i32)> {
     }
 }
 
-/// Enables or disables mouse click-through on an overlay/pin window.
-pub fn set_window_click_through(handle: RawWindowHandle, enabled: bool) {
+/// Captures all connected displays directly into BGRA8 buffers on platforms with a fast native
+/// BGRA path (Windows GDI), returning `None` when the caller should fall back to `xcap`.
+pub fn capture_monitors_bgra() -> Option<Result<Vec<NativeMonitorBgra>>> {
     #[cfg(target_os = "windows")]
-    windows::set_window_click_through(handle, enabled);
-    #[cfg(target_os = "macos")]
-    macos::set_window_click_through(handle, enabled);
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = (handle, enabled);
+    {
+        Some(windows::capture_monitors_bgra())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Fast native enumeration of visible, non-minimized, non-cloaked top-level window rects in
+/// front-to-back Z order (`(x, y, width, height)`), returning `None` to fall back to `xcap`.
+pub fn collect_visible_window_rects() -> Option<Vec<(i32, i32, u32, u32)>> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(windows::collect_visible_window_rects())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Waits briefly for the OS compositor to finish hiding a SunTools window before capturing.
+pub fn wait_for_compositor_settle() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::wait_for_compositor_settle();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(70));
+    }
 }
 
 /// Toggles always-on-top window level (temporarily dropped while native file dialogs run).
@@ -238,6 +328,8 @@ pub fn scan_applications_with_dirs(icons_dir: &Path, extra_dirs: &[PathBuf]) -> 
 }
 
 /// Opens a file, application, or URL using the OS default handler.
+///
+/// May block and (on Windows) pump COM/Shell messages; call off the GPUI UI thread.
 pub fn open_target(target: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -254,6 +346,8 @@ pub fn open_target(target: &str) -> Result<()> {
 }
 
 /// Launches an application with elevated privileges on Windows (falls back to `open_target` elsewhere).
+///
+/// May block on elevation prompts and pump COM/Shell messages; call off the GPUI UI thread.
 pub fn open_target_as_admin(target: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -266,6 +360,8 @@ pub fn open_target_as_admin(target: &str) -> Result<()> {
 }
 
 /// Reveals a file or directory in Explorer (Windows) or Finder (macOS).
+///
+/// May block while invoking the OS file manager; call off the GPUI UI thread.
 pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
@@ -285,6 +381,8 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
 }
 
 /// Executes a system-level quick command.
+///
+/// May block or pump OS/Shell messages; call off the GPUI UI thread.
 pub fn execute_system_action(action: SystemAction) -> Result<()> {
     #[cfg(target_os = "windows")]
     {

@@ -35,11 +35,11 @@ impl Default for ScreenshotProvider {
 impl ScreenshotProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.screenshot".into(),
-                icon: "scissors".into(),
-                features: suntools_plugin::builtin::features("builtin.screenshot"),
-            },
+            manifest: PluginManifest::builtin(
+                "builtin.screenshot",
+                "scissors",
+                suntools_plugin::builtin::features("builtin.screenshot"),
+            ),
         }
     }
 }

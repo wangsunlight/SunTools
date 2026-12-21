@@ -13,11 +13,11 @@ impl Default for JsonToolProvider {
 impl JsonToolProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.json".into(),
-                icon: "braces".into(),
-                features: suntools_plugin::builtin::features("builtin.json"),
-            },
+            manifest: PluginManifest::builtin(
+                "builtin.json",
+                "braces",
+                suntools_plugin::builtin::features("builtin.json"),
+            ),
         }
     }
 }

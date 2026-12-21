@@ -2,7 +2,8 @@ use serde_json::json;
 use suntools_platform::SystemAction;
 use suntools_plugin::SearchQuery;
 use suntools_plugin::{
-    FuzzyScorer, ItemKind, PinyinText, PluginManifest, SearchItem, ToolProvider, to_pinyin_text,
+    ItemKind, PinyinText, PluginManifest, SearchItem, ToolProvider, to_pinyin_text,
+    with_fuzzy_scorer,
 };
 
 struct CmdDef {
@@ -108,11 +109,7 @@ impl SystemCommandProvider {
         ];
 
         Self {
-            manifest: PluginManifest {
-                id: "builtin.system".into(),
-                icon: "terminal".into(),
-                features: vec![],
-            },
+            manifest: PluginManifest::builtin("builtin.system", "terminal", vec![]),
             commands,
         }
     }
@@ -166,20 +163,21 @@ impl ToolProvider for SystemCommandProvider {
                 q = rest.trim();
             }
         }
-        let mut scorer = FuzzyScorer::new();
-        let mut out = Vec::new();
-        for cmd in &self.commands {
-            let mut best = scorer.score_pinyin(q, &cmd.title_py);
-            for kw in &cmd.keywords_py {
-                if let Some(s) = scorer.score_pinyin(q, kw) {
-                    best = Some(best.map_or(s, |b| b.max(s)));
+        with_fuzzy_scorer(|scorer| {
+            let mut out = Vec::new();
+            for cmd in &self.commands {
+                let mut best = scorer.score_pinyin(q, &cmd.title_py);
+                for kw in &cmd.keywords_py {
+                    if let Some(s) = scorer.score_pinyin(q, kw) {
+                        best = Some(best.map_or(s, |b| b.max(s)));
+                    }
+                }
+                if let Some(score) = best {
+                    out.push(Self::item(cmd, score - 30.0));
                 }
             }
-            if let Some(score) = best {
-                out.push(Self::item(cmd, score - 30.0));
-            }
-        }
-        out
+            out
+        })
     }
 }
 

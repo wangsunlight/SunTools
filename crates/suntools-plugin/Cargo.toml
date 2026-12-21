@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Plugin manifest contract, ToolProvider trait, and fuzzy/pinyin/smart matching engine for SunTools"
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
 nucleo-matcher.workspace = true
 pinyin.workspace = true

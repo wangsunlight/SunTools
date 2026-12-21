@@ -65,10 +65,9 @@ impl TimestampView {
                             return;
                         }
                         if this.embedded {
-                            let visible =
-                                cx.try_global::<crate::state::AppState>().is_none_or(|s| {
-                                    s.windows.lock().map(|w| w.launcher_visible).unwrap_or(true)
-                                });
+                            let visible = cx
+                                .try_global::<crate::state::AppState>()
+                                .is_none_or(|s| s.windows.lock().launcher_visible);
                             if !visible || this.render_pending {
                                 return;
                             }

@@ -52,11 +52,11 @@ impl Default for QrToolProvider {
 impl QrToolProvider {
     pub fn new() -> Self {
         Self {
-            manifest: PluginManifest {
-                id: "builtin.qr".into(),
-                icon: "qr-code".into(),
-                features: suntools_plugin::builtin::features("builtin.qr"),
-            },
+            manifest: PluginManifest::builtin(
+                "builtin.qr",
+                "qr-code",
+                suntools_plugin::builtin::features("builtin.qr"),
+            ),
         }
     }
 }

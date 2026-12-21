@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,7 +22,7 @@ const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
-const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,9 +344,10 @@ impl UpdateManager {
             return Ok(DownloadOutcome::Cancelled);
         }
 
-        let client = build_client(DOWNLOAD_READ_TIMEOUT)?;
+        let client = shared_client()?;
         let mut resp = client
             .get(&asset.download_url)
+            .timeout(DOWNLOAD_TIMEOUT)
             .send()
             .map_err(friendly_request_error)?;
         if !resp.status().is_success() {
@@ -518,7 +519,13 @@ fn is_allowed_release_url(url: &str) -> bool {
         .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some_and(is_allowed_release_host))
 }
 
-fn build_client(timeout: Duration) -> Result<Client> {
+// Lazily initialize and reuse a single TLS/HTTP connection pool for update checks and downloads.
+// Individual requests specify explicit timeouts (15s for metadata, 300s for installer downloads).
+fn shared_client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("重定向次数过多");
@@ -532,13 +539,13 @@ fn build_client(timeout: Duration) -> Result<Client> {
         }
         attempt.follow()
     });
-    Client::builder()
+    let client = Client::builder()
         .user_agent(format!("SunTools/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(12))
-        .timeout(timeout)
         .redirect(redirect_policy)
         .build()
-        .context("无法初始化网络客户端")
+        .context("无法初始化网络客户端")?;
+    Ok(CLIENT.get_or_init(|| client))
 }
 
 fn friendly_request_error(err: reqwest::Error) -> anyhow::Error {
@@ -552,9 +559,10 @@ fn friendly_request_error(err: reqwest::Error) -> anyhow::Error {
 }
 
 fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
-    let client = build_client(Duration::from_secs(15))?;
+    let client = shared_client()?;
     let resp = client
         .get(LATEST_RELEASE_API)
+        .timeout(Duration::from_secs(15))
         .header("Accept", "application/vnd.github+json")
         .send()
         .map_err(friendly_request_error)?;
@@ -585,8 +593,12 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
 }
 
 fn fetch_text_bounded(url: &str, max_bytes: usize) -> Result<String> {
-    let client = build_client(Duration::from_secs(15))?;
-    let resp = client.get(url).send().map_err(friendly_request_error)?;
+    let client = shared_client()?;
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .map_err(friendly_request_error)?;
     if !resp.status().is_success() {
         bail!("HTTP {}", resp.status().as_u16());
     }
