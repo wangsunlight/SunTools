@@ -119,38 +119,44 @@ fn build_snap_rects(
 /// Captures all connected displays directly into top-down BGRA8 frames (zero RGBA<->BGRA double
 /// swizzle on Windows; parallel capture + in-place BGRA conversion on macOS/other) while
 /// concurrently collecting visible top-level window bounds for snap selection.
+#[cfg(target_os = "windows")]
 pub fn capture_all_monitors_bgra() -> Result<Vec<CapturedMonitorBgra>> {
-    if cfg!(target_os = "windows") {
-        let (all_windows, native_captures) = std::thread::scope(|scope| {
-            let win_handle = scope.spawn(collect_visible_window_rects);
-            let native = suntools_platform::capture_monitors_bgra();
-            let windows = win_handle.join().unwrap_or_default();
-            (windows, native)
-        });
-        if let Some(Ok(monitors)) = native_captures {
-            let mut out = Vec::with_capacity(monitors.len());
-            for m in monitors {
-                let snap_rects =
-                    build_snap_rects(m.x, m.y, m.logical_width, m.logical_height, &all_windows);
-                let meta = MonitorMeta {
-                    x: m.x,
-                    y: m.y,
-                    logical_width: m.logical_width,
-                    logical_height: m.logical_height,
-                    physical_width: m.bgra.width(),
-                    physical_height: m.bgra.height(),
-                    scale_factor: m.scale_factor,
-                    is_primary: m.is_primary,
-                    snap_rects,
-                };
-                out.push(CapturedMonitorBgra { meta, bgra: m.bgra });
-            }
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
+    let (all_windows, native_captures) = std::thread::scope(|scope| {
+        let win_handle = scope.spawn(collect_visible_window_rects);
+        let native = suntools_platform::capture_monitors_bgra();
+        let windows = win_handle.join().unwrap_or_default();
+        (windows, native)
+    });
+    let monitors = native_captures
+        .ok_or_else(|| anyhow::anyhow!("native Windows display capture unavailable"))??;
+    let mut out = Vec::with_capacity(monitors.len());
+    for m in monitors {
+        let snap_rects =
+            build_snap_rects(m.x, m.y, m.logical_width, m.logical_height, &all_windows);
+        let meta = MonitorMeta {
+            x: m.x,
+            y: m.y,
+            logical_width: m.logical_width,
+            logical_height: m.logical_height,
+            physical_width: m.bgra.width(),
+            physical_height: m.bgra.height(),
+            scale_factor: m.scale_factor,
+            is_primary: m.is_primary,
+            snap_rects,
+        };
+        out.push(CapturedMonitorBgra { meta, bgra: m.bgra });
     }
+    if out.is_empty() {
+        anyhow::bail!("no displays available to capture");
+    }
+    Ok(out)
+}
 
+/// Captures all connected displays directly into top-down BGRA8 frames (zero RGBA<->BGRA double
+/// swizzle on Windows; parallel capture + in-place BGRA conversion on macOS/other) while
+/// concurrently collecting visible top-level window bounds for snap selection.
+#[cfg(not(target_os = "windows"))]
+pub fn capture_all_monitors_bgra() -> Result<Vec<CapturedMonitorBgra>> {
     struct RawBgraCapture {
         x: i32,
         y: i32,
@@ -229,101 +235,21 @@ pub fn capture_all_monitors_bgra() -> Result<Vec<CapturedMonitorBgra>> {
     Ok(out)
 }
 
-/// Captures all connected displays via `xcap` while concurrently collecting visible window bounds
-/// for snap-selection.
-pub fn capture_all_monitors() -> Result<Vec<CapturedMonitor>> {
-    struct RawCapture {
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        scale_factor: f32,
-        is_primary: bool,
-        rgba: RgbaImage,
-    }
-
-    let (all_windows, raw_captures, last_err) = std::thread::scope(|scope| {
-        let win_handle = scope.spawn(collect_visible_window_rects);
-        let monitors = xcap::Monitor::all().context("failed to enumerate displays");
-        let (raws, last_err) = match monitors {
-            Ok(monitors) => {
-                let mut raws = Vec::with_capacity(monitors.len());
-                let mut last_err: Option<anyhow::Error> = None;
-                for m in monitors {
-                    let rgba = match m.capture_image() {
-                        Ok(img) => img,
-                        Err(err) => {
-                            last_err =
-                                Some(anyhow::Error::new(err).context(format!(
-                                    "failed to capture display {:?}",
-                                    m.name().ok()
-                                )));
-                            continue;
-                        }
-                    };
-                    let width = m.width().unwrap_or(rgba.width());
-                    let height = m.height().unwrap_or(rgba.height());
-                    raws.push(RawCapture {
-                        x: m.x().unwrap_or(0),
-                        y: m.y().unwrap_or(0),
-                        width,
-                        height,
-                        scale_factor: m.scale_factor().unwrap_or(1.0),
-                        is_primary: m.is_primary().unwrap_or(false),
-                        rgba,
-                    });
-                }
-                (Ok(raws), last_err)
-            }
-            Err(err) => (Err(err), None),
-        };
-        let windows = win_handle.join().unwrap_or_default();
-        (windows, raws, last_err)
-    });
-
-    let raw_captures = raw_captures?;
-    let mut out = Vec::with_capacity(raw_captures.len());
-    for cap in raw_captures {
-        let snap_rects = build_snap_rects(cap.x, cap.y, cap.width, cap.height, &all_windows);
-
-        out.push(CapturedMonitor {
-            x: cap.x,
-            y: cap.y,
-            logical_width: cap.width,
-            logical_height: cap.height,
-            scale_factor: cap.scale_factor,
-            is_primary: cap.is_primary,
-            rgba: Arc::new(cap.rgba),
-            snap_rects,
-        });
-    }
-    if out.is_empty() {
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        anyhow::bail!("no displays available to capture");
-    }
-    Ok(out)
+#[cfg(target_os = "windows")]
+fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
+    suntools_platform::collect_visible_window_rects().unwrap_or_default()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn collect_visible_window_rects() -> Vec<(i32, i32, u32, u32)> {
-    if let Some(rects) = suntools_platform::collect_visible_window_rects() {
-        return rects;
-    }
-    // `xcap::Window::all()` already yields windows front-to-back on both Windows
-    // (`EnumWindows`) and macOS (`CGWindowListCopyWindowInfo`), avoiding an O(N^2)
-    // re-enumeration per window via `w.z()` (where larger `z` means closer to front).
+    // `xcap::Window::all()` already yields windows front-to-back on macOS
+    // (`CGWindowListCopyWindowInfo`), avoiding an O(N^2) re-enumeration per window via `w.z()`.
     let Ok(windows) = xcap::Window::all() else {
         return Vec::new();
     };
     let mut rects = Vec::new();
     for w in windows {
         if w.is_minimized().unwrap_or(true) {
-            continue;
-        }
-        if let Ok(id) = w.id()
-            && suntools_platform::is_window_cloaked(id)
-        {
             continue;
         }
         let width = w.width().unwrap_or(0);

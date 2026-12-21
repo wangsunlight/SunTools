@@ -21,9 +21,9 @@ pub use shell::{
 };
 pub use window::{
     apply_window_chrome, capture_previous_foreground, configure_launcher_window,
-    configure_overlay_window, cursor_screen_position, is_window_cloaked,
-    position_window_in_work_area, position_window_on_cursor_monitor, set_overlay_physical_bounds,
-    set_window_topmost, set_window_visible,
+    configure_overlay_window, cursor_screen_position, position_window_in_work_area,
+    position_window_on_cursor_monitor, set_overlay_physical_bounds, set_window_topmost,
+    set_window_visible,
 };
 
 pub(super) fn to_wide(s: impl AsRef<OsStr>) -> Vec<u16> {

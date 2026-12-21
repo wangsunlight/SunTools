@@ -10,7 +10,6 @@ description = "Core dispatch engine, JSON storage, configuration, and frecency r
 [dependencies]
 suntools-plugin.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
 tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true

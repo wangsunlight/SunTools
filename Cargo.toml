@@ -39,7 +39,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6.0"
-chrono = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 async-channel = "2.3"
 smol = "2.0"
 uuid = { version = "1", features = ["v4", "v7", "fast-rng"] }
@@ -52,7 +52,6 @@ num-traits = "0.2"
 tempfile = "3.27"
 nucleo-matcher = "0.3"
 pinyin = "0.10"
-regex = "1.11"
 
 # Desktop & OS integration
 global-hotkey = "0.7"
@@ -68,9 +67,9 @@ semver = "1.0"
 # Capture & Imaging
 xcap = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
-tiny-skia = "0.11"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 ab_glyph = "0.2"
-rqrr = "0.11"
+rqrr = { version = "0.11", default-features = false }
 qrcode = { version = "0.15", default-features = false }
 
 # Crypto & Encoding (compatible RustCrypto family)
@@ -108,7 +107,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
     "Graphics_Imaging",

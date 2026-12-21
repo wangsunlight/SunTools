@@ -12,5 +12,4 @@ serde.workspace = true
 serde_json.workspace = true
 nucleo-matcher.workspace = true
 pinyin.workspace = true
-regex.workspace = true
 url.workspace = true

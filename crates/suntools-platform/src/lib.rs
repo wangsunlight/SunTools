@@ -168,20 +168,6 @@ pub fn set_overlay_physical_bounds(
     let _ = (handle, x, y, width, height, activate);
 }
 
-/// Returns true if a native window ID is currently DWM-cloaked (hidden on another virtual desktop
-/// or suspended UWP frame on Windows). Always false on other platforms.
-pub fn is_window_cloaked(hwnd_id: u32) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        windows::is_window_cloaked(hwnd_id)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd_id;
-        false
-    }
-}
-
 /// Returns the mouse cursor position in physical virtual-screen coordinates on Windows,
 /// or CoreGraphics logical display coordinates on macOS (matching `xcap` display bounds).
 pub fn cursor_screen_position() -> Option<(i32, i32)> {

@@ -8,11 +8,14 @@ repository.workspace = true
 description = "Cross-platform screen capture, BGRA conversion, and tiny-skia annotation synthesis for SunTools"
 
 [dependencies]
-suntools-platform.workspace = true
 anyhow.workspace = true
 ab_glyph.workspace = true
 image.workspace = true
 tiny-skia.workspace = true
-xcap.workspace = true
 rqrr.workspace = true
-serde.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+suntools-platform.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+xcap.workspace = true

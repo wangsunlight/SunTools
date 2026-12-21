@@ -1,11 +1,9 @@
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use pinyin::ToPinyinMulti;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::OnceLock;
 
 const MAX_PINYIN_VARIANTS: usize = 8;
 const MAX_SMART_JSON_BYTES: usize = 64 * 1024;
@@ -507,6 +505,29 @@ pub fn has_json_delimiters(text: &str) -> bool {
     matches!(text.as_bytes(), [b'{', .., b'}'] | [b'[', .., b']'])
 }
 
+#[inline]
+fn is_base64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Matches three base64url JWT segments starting with `"eyJ"` (empty signature allowed).
+fn is_jwt_token(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("eyJ") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(header_tail), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !header_tail.is_empty()
+        && !payload.is_empty()
+        && header_tail.bytes().all(is_base64url_byte)
+        && payload.bytes().all(is_base64url_byte)
+        && sig.bytes().all(is_base64url_byte)
+}
+
 /// The supported input formats are mutually exclusive.
 pub fn detect_smart_kind(input: &str) -> Option<SmartMatchKind> {
     let trimmed = input.trim();
@@ -517,17 +538,8 @@ pub fn detect_smart_kind(input: &str) -> Option<SmartMatchKind> {
     }
 
     // JWT: three base64url segments starting with "eyJ".
-    if trimmed.starts_with("eyJ")
-        && trimmed.len() <= 16_384
-        && !trimmed.contains(char::is_whitespace)
-    {
-        static JWT_RE: OnceLock<Regex> = OnceLock::new();
-        let re = JWT_RE.get_or_init(|| {
-            Regex::new(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$").unwrap()
-        });
-        if re.is_match(trimmed) {
-            return Some(SmartMatchKind::Jwt);
-        }
+    if trimmed.len() <= 16_384 && is_jwt_token(trimmed) {
+        return Some(SmartMatchKind::Jwt);
     }
 
     parse_http_url(trimmed).map(SmartMatchKind::Url)
@@ -692,6 +704,31 @@ mod tests {
         let kinds = detect_smart_kind(&huge);
         assert!(kinds.is_none());
         assert!(start.elapsed().as_millis() < 50);
+    }
+
+    #[test]
+    fn smart_detect_validates_jwt_segments_strictly() {
+        for valid in [
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_123-abc",
+            "eyJa.b.",
+        ] {
+            assert_eq!(
+                detect_smart_kind(valid),
+                Some(SmartMatchKind::Jwt),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            "eyJ.abc.def",
+            "eyJa..def",
+            "eyJa.b",
+            "eyJa.b.c.d",
+            "eyJa.b.c!",
+            "eyJ a.b.c",
+            "abc.def.ghi",
+        ] {
+            assert_eq!(detect_smart_kind(invalid), None, "{invalid}");
+        }
     }
 
     #[test]

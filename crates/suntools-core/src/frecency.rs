@@ -1,16 +1,21 @@
 use crate::storage::{JsonStore, USAGE};
 use anyhow::Result;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: u32 = 1;
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Entry {
@@ -187,7 +192,7 @@ impl FrecencyStore {
     }
 
     pub fn record_use(&self, item_id: &str) {
-        self.record_use_at(item_id, Utc::now().timestamp());
+        self.record_use_at(item_id, now_unix_secs());
     }
 
     pub fn record_use_at(&self, item_id: &str, now_ts: i64) {
@@ -217,7 +222,7 @@ impl FrecencyStore {
 
     /// Clone only the O(1) hash map handle. Providers never run while the usage lock is held.
     pub(crate) fn bonuses(&self) -> impl Fn(&str) -> f64 + use<> {
-        let now = Utc::now().timestamp();
+        let now = now_unix_secs();
         let snapshot = Arc::clone(
             &self
                 .shared
@@ -318,7 +323,7 @@ mod tests {
             "inline:ts:secret",
         ] {
             store.record_use(id);
-            assert!(store.bonus_at(id, Utc::now().timestamp()) > 0.);
+            assert!(store.bonus_at(id, now_unix_secs()) > 0.);
         }
         store.flush().unwrap();
         let raw = std::fs::read_to_string(dir.path().join(USAGE)).unwrap();

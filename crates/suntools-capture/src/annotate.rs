@@ -1,20 +1,19 @@
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use anyhow::{Result, anyhow};
 use image::{Pixel as _, Rgb, RgbaImage};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point2D {
     pub x: f32,
     pub y: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect2D {
     pub x: f32,
     pub y: f32,
@@ -48,7 +47,7 @@ impl Rect2D {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorRgba {
     pub r: u8,
     pub g: u8,
@@ -88,7 +87,7 @@ impl ColorRgba {
 }
 
 /// Vector/raster annotation stored in overlay-local logical coordinates.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum AnnotationKind {
     Rect {
         rect: Rect2D,
@@ -119,7 +118,7 @@ pub enum AnnotationKind {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Annotation {
     pub kind: AnnotationKind,
     pub color: ColorRgba,

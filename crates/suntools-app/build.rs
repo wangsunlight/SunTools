@@ -7,11 +7,13 @@ fn main() {
         println!("cargo:rustc-link-arg=/STACK:8388608");
     }
 
+    #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_resources();
     }
 }
 
+#[cfg(target_os = "windows")]
 fn embed_windows_resources() {
     let icon_path = "../../assets/icon.ico";
     println!("cargo:rerun-if-changed={icon_path}");

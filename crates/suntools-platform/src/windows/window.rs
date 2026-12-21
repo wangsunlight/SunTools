@@ -1,10 +1,9 @@
 use raw_window_handle::RawWindowHandle;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, S_OK, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -234,24 +233,6 @@ pub fn set_overlay_physical_bounds(
             let _ = SetForegroundWindow(hwnd);
         }
     }
-}
-
-pub fn is_window_cloaked(hwnd_id: u32) -> bool {
-    if hwnd_id == 0 {
-        return false;
-    }
-    let hwnd = hwnd_id as usize as HWND;
-    let mut cloaked: u32 = 0;
-    // SAFETY: `DwmGetWindowAttribute` writes a `u32` into `cloaked` for `DWMWA_CLOAKED`.
-    let hr = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED as u32,
-            (&mut cloaked as *mut u32).cast::<core::ffi::c_void>(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    hr == S_OK && cloaked != 0
 }
 
 pub fn cursor_screen_position() -> Option<(i32, i32)> {

@@ -55,7 +55,7 @@ pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
     let result = engine
         .RecognizeAsync(&bitmap)
         .context("启动 OCR 识别失败")?
-        .get()
+        .join()
         .context("执行 OCR 识别失败")?;
 
     let lines = result.Lines().context("读取 OCR 行结果失败")?;
