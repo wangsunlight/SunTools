@@ -457,6 +457,23 @@ enum DownloadOutcome {
     Cancelled,
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_installer_args(path: &Path) -> &'static [&'static str] {
+    let is_nsis_setup = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("-setup.exe"));
+    if is_nsis_setup {
+        // Passive in-place upgrade for cargo-packager NSIS installers:
+        // - `/P`: passive progress UI only (skips the uninstall/reinstall wizard and overwrites in place)
+        // - `/R`: automatically relaunch SunTools once overwriting completes
+        // - `/NS`: preserve existing shortcuts without recreating deleted desktop shortcuts
+        &["/P", "/R", "/NS"]
+    } else {
+        &[]
+    }
+}
+
 /// Opens or executes a verified update package. Returns `Ok(true)` when SunTools should quit
 /// immediately so the launched installer can replace the running executable cleanly.
 pub fn launch_installer(path: &Path) -> Result<bool> {
@@ -476,6 +493,7 @@ pub fn launch_installer(path: &Path) -> Result<bool> {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new(path)
+            .args(windows_installer_args(path))
             .spawn()
             .context("无法启动安装程序")?;
         Ok(true)
@@ -1149,5 +1167,19 @@ xattr -dr com.apple.quarantine /Applications/SunTools.app
             mgr.visible_badge(Some("0.1.9")).as_deref(),
             Some("新版本 v0.2.0")
         );
+    }
+
+    #[test]
+    fn windows_installer_args_enables_passive_in_place_upgrade_for_nsis_setup() {
+        assert_eq!(
+            windows_installer_args(Path::new(r"C:\cache\suntools_0.1.4_x64-setup.exe")),
+            &["/P", "/R", "/NS"]
+        );
+        assert_eq!(
+            windows_installer_args(Path::new("SunTools_0.1.4_ARM64-SETUP.EXE")),
+            &["/P", "/R", "/NS"]
+        );
+        assert!(windows_installer_args(Path::new("suntools_0.1.4_x64-portable.zip")).is_empty());
+        assert!(windows_installer_args(Path::new("custom.exe")).is_empty());
     }
 }

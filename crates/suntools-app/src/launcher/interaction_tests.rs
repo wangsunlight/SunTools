@@ -1625,3 +1625,56 @@ fn external_marketplace_plugin_executes_pins_and_uninstalls_cleanly() {
         );
     });
 }
+
+#[test]
+fn header_shows_update_icon_before_settings_when_new_version_available() {
+    use crate::updater::{RELEASES_PAGE_URL, ReleaseInfo, UpdateStatus};
+    use gpui_kit::{px, size, test::TestWindowExt};
+
+    let mut app = app();
+    let (view, cx) = render(&mut app, super::LauncherView::new);
+    cx.simulate_resize(size(px(640.), px(super::home_height(6, false))));
+    cx.update(|w, cx| {
+        let state = cx.global::<super::AppState>().clone();
+        w.render_frame(cx);
+        assert!(w.try_find("quick-update").is_none());
+
+        let info = ReleaseInfo {
+            version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            notes: "- 测试新版本".into(),
+            html_url: RELEASES_PAGE_URL.into(),
+            published_date: Some("2026-12-21".into()),
+            asset: None,
+            checksums_url: None,
+        };
+        state
+            .updater
+            .set_status_for_test(UpdateStatus::Available(info));
+        cx.refresh_windows();
+        w.render_frame(cx);
+
+        let update = w.find("quick-update").bounds();
+        let settings = w.find("quick-settings").bounds();
+        assert!(update.right() < settings.left());
+
+        let mut cfg = state.config();
+        cfg.skipped_version = Some("9.9.9".into());
+        state.engine.update_config(cfg).unwrap();
+        cx.refresh_windows();
+        w.render_frame(cx);
+        assert!(w.try_find("quick-update").is_none());
+
+        let mut cfg = state.config();
+        cfg.skipped_version = None;
+        state.engine.update_config(cfg).unwrap();
+        cx.refresh_windows();
+        w.render_frame(cx);
+        w.click("quick-update", cx);
+        w.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).active_tool,
+            Some((super::ActiveTool::Settings, _))
+        ));
+    });
+}

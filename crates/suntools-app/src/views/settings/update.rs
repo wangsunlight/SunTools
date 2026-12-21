@@ -258,7 +258,7 @@ impl SettingsView {
                 let primary_label = if is_zip {
                     "打开压缩包"
                 } else if cfg!(target_os = "windows") {
-                    "安装并退出"
+                    "更新并重启"
                 } else {
                     "打开安装包"
                 };
@@ -417,7 +417,15 @@ impl SettingsView {
             return;
         }
         self.launching_installer = true;
-        let pending = spawn_shell_action(move || launch_installer(&install_path));
+        let engine = cx.global::<AppState>().engine.clone();
+        let pending = spawn_shell_action(move || {
+            // Flush usage/frecency before spawning the passive NSIS installer so an immediate
+            // process termination during in-place overwrite never loses recent updates.
+            if let Err(err) = engine.flush_usage() {
+                tracing::warn!("failed to flush usage before launching installer: {err:#}");
+            }
+            launch_installer(&install_path)
+        });
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |t, cx| {

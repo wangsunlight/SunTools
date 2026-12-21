@@ -128,7 +128,7 @@ impl SettingsView {
         }
     }
 
-    fn reveal_update_section(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reveal_update_section(&mut self, cx: &mut Context<Self>) {
         self.pins_expanded = false;
         self.confirm_clear_launcher = false;
         self.scroll.scroll_to_bottom();

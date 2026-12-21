@@ -779,6 +779,11 @@ impl Render for LauncherView {
         } else if let Some((tool, tool_view)) = &self.active_tool {
             Self::render_workspace(tool, tool_view.clone(), &p, cx).into_any_element()
         } else {
+            let state = cx.global::<AppState>();
+            let update_label = state
+                .engine
+                .with_config(|cfg| state.updater.visible_badge(cfg.skipped_version.as_deref()));
+            let update_hover = p.brand_soft;
             div()
                 .flex()
                 .flex_col()
@@ -816,16 +821,62 @@ impl Render for LauncherView {
                                     .test_support(),
                             )
                         .child(
-                            div().flex().items_center().gap(px(4.)).occlude().child(
-                                with_tip(
-                                    apple_icon_btn("quick-settings", LucideIcon::Settings, &p),
-                                    format!("设置 ({primary_key}+,)"),
-                                )
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.open_tool(ActiveTool::Settings, w, cx);
-                                }))
-                                .test_support(),
-                            ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .occlude()
+                                .when_some(update_label, |el, label| {
+                                    el.child(
+                                        with_tip(
+                                            div()
+                                                .id("quick-update")
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(28.))
+                                                .rounded(px(6.))
+                                                .hover(move |s| s.bg(update_hover))
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Icon::new(LucideIcon::Download)
+                                                        .size(px(15.))
+                                                        .text_color(p.brand_text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(4.))
+                                                        .right(px(4.))
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(p.brand),
+                                                ),
+                                            format!("{label} · 点击查看更新"),
+                                        )
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.open_tool(ActiveTool::Settings, w, cx);
+                                            if let Some(settings) = &this.active_settings_view {
+                                                settings.update(cx, |v, cx| {
+                                                    v.reveal_update_section(cx)
+                                                });
+                                            }
+                                        }))
+                                        .test_support(),
+                                    )
+                                })
+                                .child(
+                                    with_tip(
+                                        apple_icon_btn("quick-settings", LucideIcon::Settings, &p),
+                                        format!("设置 ({primary_key}+,)"),
+                                    )
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.open_tool(ActiveTool::Settings, w, cx);
+                                    }))
+                                    .test_support(),
+                                ),
                         ),
                 )
                 .child(if is_home {
