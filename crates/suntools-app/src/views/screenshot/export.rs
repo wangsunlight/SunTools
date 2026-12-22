@@ -62,7 +62,7 @@ impl ScreenshotOverlayView {
         self.finish_image(Destination::Clipboard, window, cx);
     }
 
-    pub(super) fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_image(Destination::Pin, window, cx);
     }
 
@@ -77,6 +77,7 @@ impl ScreenshotOverlayView {
             return;
         }
         self.closing = true;
+        self.drag = DragState::None;
         self.scan_task = None;
         let crop = self.snapshot(window, cx);
         let registry = cx.global::<crate::state::AppState>().windows.clone();

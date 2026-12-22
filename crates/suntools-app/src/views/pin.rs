@@ -148,6 +148,11 @@ impl PinView {
         (self.base_size.0.min(60.0), self.base_size.1.min(40.0))
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(crate) fn base_size(&self) -> (f32, f32) {
+        self.base_size
+    }
+
     fn set_status_hint(
         &mut self,
         msg: impl Into<String>,

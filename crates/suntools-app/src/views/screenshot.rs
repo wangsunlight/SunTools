@@ -137,6 +137,21 @@ pub struct ScreenshotOverlayView {
 }
 
 impl ScreenshotOverlayView {
+    pub(crate) fn is_qr_mode(&self) -> bool {
+        self.qr_epoch.is_some()
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    pub(crate) fn has_valid_selection(&self) -> bool {
+        self.selection.is_some_and(|r| {
+            let n = r.normalized();
+            n.w > 0.0 && n.h > 0.0
+        })
+    }
+
     fn close_scan_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scan_popup = None;
         window.focus(&self.focus_handle, cx);
@@ -570,6 +585,15 @@ impl Render for ScreenshotOverlayView {
                     // Allow Ctrl/Cmd+Z/S/T/P/C and regular text keys to reach the inline Input.
                     return;
                 }
+                let matches_pin_hotkey = cx
+                    .global::<crate::state::AppState>()
+                    .engine
+                    .with_config(|cfg| {
+                        crate::hotkeys::keystroke_matches_hotkey(
+                            &ev.keystroke,
+                            &cfg.pin_clipboard_hotkey,
+                        )
+                    });
                 if key == "escape" {
                     this.closing = true;
                     window_manager::close_screenshots_from(window, cx);
@@ -584,6 +608,7 @@ impl Render for ScreenshotOverlayView {
                     && (key.eq_ignore_ascii_case("t") || key.eq_ignore_ascii_case("p")))
                     || (key.eq_ignore_ascii_case("p")
                         && ev.keystroke.modifiers == Modifiers::default())
+                    || matches_pin_hotkey
                 {
                     this.finish_pin(window, cx);
                     cx.stop_propagation();
@@ -860,10 +885,36 @@ impl Render for ScreenshotOverlayView {
                     .foreground(dark_p.text)
                     .hover(dark_p.fill_secondary_hover)
                     .active(dark_p.surface_active);
-                let button = |id: &'static str, icon: LucideIcon, tip: &'static str, active: bool| {
+                let button = |id: &'static str,
+                              icon: LucideIcon,
+                              tip: SharedString,
+                              active: bool| {
                     let b = Button::new(id).size(px(button_edge)).icon(icon).tooltip(tip);
                     if active { b.primary() } else { b.custom(idle) }
                 };
+                let pin_tip: SharedString = cx
+                    .global::<crate::state::AppState>()
+                    .engine
+                    .with_config(|cfg| {
+                        let hotkey = cfg.pin_clipboard_hotkey.trim();
+                        let (local_t, local_p, local_label) = if cfg!(target_os = "macos") {
+                            ("Super+KeyT", "Super+KeyP", "Cmd+T / P")
+                        } else {
+                            ("Control+KeyT", "Control+KeyP", "Ctrl+T / P")
+                        };
+                        if hotkey.is_empty()
+                            || crate::hotkeys::hotkeys_conflict(hotkey, local_t)
+                            || crate::hotkeys::hotkeys_conflict(hotkey, local_p)
+                        {
+                            format!("原地贴图 ({local_label})").into()
+                        } else {
+                            format!(
+                                "原地贴图 ({} / {local_label})",
+                                suntools_core::AppConfig::display_hotkey(hotkey)
+                            )
+                            .into()
+                        }
+                    });
                 let divider = || div().flex_shrink_0().w(px(1.)).h(px(22.))
                     .mx(px(gap.min(3.))).bg(dark_p.border);
                 let above = selection.is_some_and(|r| pos.y < px(r.y));
@@ -901,7 +952,7 @@ impl Render for ScreenshotOverlayView {
                             let has_palette = !matches!(tool, DrawTool::Select | DrawTool::Mosaic);
                             let show_palette = has_palette && active && self.palette_open
                                 && self.scan_popup.is_none();
-                            let tool_button = button(id, icon, tip, active)
+                            let tool_button = button(id, icon, tip.into(), active)
                                 // Bring the two glyphs together without shrinking either hit target.
                                 .when(has_palette, |b| b.pl(px(6.)))
                                 .when(active && has_palette, |b| b.rounded_r(px(0.)))
@@ -920,20 +971,20 @@ impl Render for ScreenshotOverlayView {
                                 })
                         }))
                         .child(divider())
-                        .child(button("t-undo", LucideIcon::Undo2, "撤销", false)
+                        .child(button("t-undo", LucideIcon::Undo2, "撤销".into(), false)
                             .disabled(!self.stack.can_undo())
                             .on_click(cx.listener(|t, _, _, cx| { if t.stack.undo() { cx.notify(); } })))
-                        .child(button("t-redo", LucideIcon::Redo2, "重做", false)
+                        .child(button("t-redo", LucideIcon::Redo2, "重做".into(), false)
                             .disabled(!self.stack.can_redo())
                             .on_click(cx.listener(|t, _, _, cx| { if t.stack.redo() { cx.notify(); } })))
                         .child(divider())
-                        .child(button("t-ocr", LucideIcon::ScanText, "离线 OCR 识别文字", false).on_click(cx.listener(|t, _, w, cx| t.run_scan(false,w, cx))))
-                        .child(button("t-qr", LucideIcon::ScanQrCode, "识别二维码", false).on_click(cx.listener(|t, _, w, cx| t.run_scan(true,w, cx))))
+                        .child(button("t-ocr", LucideIcon::ScanText, "离线 OCR 识别文字".into(), false).on_click(cx.listener(|t, _, w, cx| t.run_scan(false,w, cx))))
+                        .child(button("t-qr", LucideIcon::ScanQrCode, "识别二维码".into(), false).on_click(cx.listener(|t, _, w, cx| t.run_scan(true,w, cx))))
                         .child(divider())
-                        .child(button("t-pin", LucideIcon::Pin, "原地贴图 (Ctrl+T / P)", false).on_click(cx.listener(|t, _, w, cx| t.finish_pin(w, cx))))
-                        .child(button("t-save", LucideIcon::Download, "保存图片 (Ctrl+S)", false).on_click(cx.listener(|t, _, w, cx| t.finish_save(w, cx))))
-                        .child(button("t-ok", LucideIcon::Check, "复制并关闭（双击选区或 Enter）", true).on_click(cx.listener(|t, _, w, cx| t.finish_copy(w, cx))))
-                        .child(button("t-no", LucideIcon::X, "取消 (Esc)", false).on_click(cx.listener(|t, _, w, cx| {
+                        .child(button("t-pin", LucideIcon::Pin, pin_tip, false).on_click(cx.listener(|t, _, w, cx| t.finish_pin(w, cx))))
+                        .child(button("t-save", LucideIcon::Download, "保存图片 (Ctrl+S)".into(), false).on_click(cx.listener(|t, _, w, cx| t.finish_save(w, cx))))
+                        .child(button("t-ok", LucideIcon::Check, "复制并关闭（双击选区或 Enter）".into(), true).on_click(cx.listener(|t, _, w, cx| t.finish_copy(w, cx))))
+                        .child(button("t-no", LucideIcon::X, "取消 (Esc)".into(), false).on_click(cx.listener(|t, _, w, cx| {
                             if !t.closing {
                                 t.closing = true;
                                 window_manager::close_screenshots_from(w, cx);

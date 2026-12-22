@@ -397,7 +397,14 @@ pub fn close_all_screenshots(cx: &mut App) {
 /// Keep the current crop and annotations alive while the native dialog runs.
 /// Show the active monitor last so keyboard focus returns to the selection.
 pub fn show_screenshot_overlays(current: &Window, visible: bool, cx: &mut App) {
-    let handles = cx.global::<AppState>().windows.lock().screenshots.clone();
+    let handles: Vec<AnyWindowHandle> = cx
+        .global::<AppState>()
+        .windows
+        .lock()
+        .screenshots
+        .iter()
+        .map(|(h, _)| *h)
+        .collect();
     let current_handle = current.window_handle();
     for handle in handles {
         if handle != current_handle {
@@ -453,12 +460,12 @@ fn begin_capture(
 ) -> Result<(), &'static str> {
     const BUSY: &str = "已有截图进行中，请先结束当前截图";
     let state = cx.global::<AppState>().clone();
-    let existing = {
+    let existing: Vec<AnyWindowHandle> = {
         let reg = state.windows.lock();
         if reg.pending_screenshots > 0 && reg.screenshots.is_empty() {
             return Err(BUSY);
         }
-        reg.screenshots.clone()
+        reg.screenshots.iter().map(|(h, _)| *h).collect()
     };
     if !existing.is_empty() {
         let any_live = existing
@@ -694,8 +701,8 @@ fn begin_capture(
                         let mut reg = st.windows.lock();
                         if reg.screenshot_epoch == epoch {
                             reg.pending_screenshots = reg.pending_screenshots.saturating_sub(1);
-                            if let Ok((handle, _)) = opened {
-                                reg.screenshots.push(handle);
+                            if let Ok((handle, view)) = opened {
+                                reg.screenshots.push((handle, view.downgrade()));
                             } else if reg.pending_screenshots == 0 && reg.screenshots.is_empty() {
                                 reg.finish_qr_capture(Err("无法打开截图窗口，请重试"));
                             }
@@ -785,8 +792,84 @@ pub fn open_pin_window_at(
     .detach();
 }
 
-/// Pins the current clipboard image or plain text directly onto the screen (V03-06).
+/// If a screenshot overlay session is active, pins the current screenshot selection
+/// (or active monitor) instead of pinning clipboard content.
+/// Returns `true` when an active screenshot session handled or suppressed the request.
+pub(crate) fn pin_active_screenshot(cx: &mut App) -> bool {
+    let state = cx.global::<AppState>().clone();
+    let (overlays, pending, is_qr) = {
+        let reg = state.windows.lock();
+        (
+            reg.screenshots.clone(),
+            reg.pending_screenshots,
+            reg.qr_capture.is_some(),
+        )
+    };
+    if overlays.is_empty() {
+        return pending > 0;
+    }
+
+    let mut live = Vec::with_capacity(overlays.len());
+    let mut dead = Vec::new();
+    let mut suppress = is_qr;
+
+    for (handle, weak) in overlays {
+        let status = cx
+            .update_window(handle, |_, window, cx| {
+                let view = weak.upgrade()?;
+                let v = view.read(cx);
+                Some((
+                    view,
+                    window.is_window_active(),
+                    v.is_qr_mode(),
+                    v.is_closing(),
+                    v.has_valid_selection(),
+                ))
+            })
+            .ok()
+            .flatten();
+        match status {
+            Some((view, is_active, qr_mode, closing, has_selection)) => {
+                if qr_mode || closing {
+                    suppress = true;
+                }
+                live.push((handle, view, is_active, has_selection));
+            }
+            None => dead.push(handle),
+        }
+    }
+
+    if !dead.is_empty() {
+        let mut reg = state.windows.lock();
+        reg.screenshots.retain(|(h, _)| !dead.contains(h));
+    }
+
+    if live.is_empty() {
+        return pending > 0;
+    }
+    if suppress {
+        return true;
+    }
+
+    let target = live
+        .iter()
+        .find(|(_, _, is_active, has_selection)| *has_selection && *is_active)
+        .or_else(|| live.iter().find(|(_, _, _, has_selection)| *has_selection))
+        .or_else(|| live.iter().find(|(_, _, is_active, _)| *is_active))
+        .unwrap_or(&live[0]);
+    let (handle, view) = (target.0, target.1.clone());
+    let _ = cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.finish_pin(window, cx));
+    });
+    true
+}
+
+/// Pins the active screenshot selection if a screenshot overlay is open;
+/// otherwise pins the current clipboard image or plain text directly onto the screen (V03-06).
 pub fn pin_clipboard_content(cx: &mut App) {
+    if pin_active_screenshot(cx) {
+        return;
+    }
     let is_dark = cx.theme().is_dark();
     if let Ok(img) = read_image_from_clipboard() {
         let (w, h) = (img.width() as f32, img.height() as f32);

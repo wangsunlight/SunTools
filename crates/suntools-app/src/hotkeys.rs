@@ -284,6 +284,15 @@ pub fn hotkeys_conflict(a: &str, b: &str) -> bool {
     }
 }
 
+/// Returns `true` when `ks` represents the same key combination as `spec`.
+pub fn keystroke_matches_hotkey(ks: &Keystroke, spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    keystroke_to_spec(ks).is_some_and(|recorded| hotkeys_conflict(&recorded, spec))
+}
+
 pub fn parse_hotkey(spec: &str) -> Result<HotKey> {
     let mut mods = Modifiers::empty();
     let mut code: Option<Code> = None;
@@ -421,5 +430,29 @@ mod tests {
         assert!(!hotkeys_conflict("Alt+A", "Alt+P"));
         assert!(!hotkeys_conflict("", ""));
         assert!(!hotkeys_conflict("Alt+A", ""));
+    }
+
+    #[test]
+    fn keystroke_matches_configured_hotkey_semantically() {
+        let alt_p = Keystroke::parse("alt-p").unwrap();
+        assert!(keystroke_matches_hotkey(&alt_p, "Alt+KeyP"));
+        assert!(keystroke_matches_hotkey(&alt_p, "Option+P"));
+        assert!(!keystroke_matches_hotkey(&alt_p, "Alt+KeyA"));
+        assert!(!keystroke_matches_hotkey(&alt_p, ""));
+
+        let f3 = Keystroke::parse("f3").unwrap();
+        assert!(keystroke_matches_hotkey(&f3, "F3"));
+        assert!(keystroke_matches_hotkey(&f3, "f3"));
+        assert!(!keystroke_matches_hotkey(&f3, "F2"));
+
+        let ctrl_shift_p = Keystroke::parse("ctrl-shift-p").unwrap();
+        assert!(keystroke_matches_hotkey(
+            &ctrl_shift_p,
+            "Control+Shift+KeyP"
+        ));
+        assert!(keystroke_matches_hotkey(&ctrl_shift_p, "Shift+Ctrl+P"));
+
+        let bare_p = Keystroke::parse("p").unwrap();
+        assert!(!keystroke_matches_hotkey(&bare_p, "Alt+KeyP"));
     }
 }

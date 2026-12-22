@@ -605,3 +605,223 @@ fn plain_c_does_not_pick_color_while_secondary_c_copies_selection() {
     assert_eq!(COPIES.take().len(), 1);
     assert!(cx.windows().is_empty());
 }
+
+#[test]
+fn global_pin_hotkey_pins_selected_screenshot_and_closes_all_overlays() {
+    use crate::state::AppState;
+    use crate::window_manager;
+
+    let mut app = app();
+    let (v1, cx1) = render(&mut app, |w, cx| {
+        let view = super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx);
+        cx.global::<AppState>()
+            .windows
+            .lock()
+            .screenshots
+            .push((w.window_handle(), cx.weak_entity()));
+        view
+    });
+    cx1.simulate_resize(size(px(640.), px(480.)));
+
+    let (v2, cx2) = render(&mut app, |w, cx| {
+        let mut view =
+            super::ScreenshotOverlayView::new(monitor().into(), None, (640., 0.), None, w, cx);
+        view.selection = Some(Rect2D {
+            x: 40.,
+            y: 50.,
+            w: 200.,
+            h: 120.,
+        });
+        cx.global::<AppState>()
+            .windows
+            .lock()
+            .screenshots
+            .push((w.window_handle(), cx.weak_entity()));
+        view
+    });
+    cx2.simulate_resize(size(px(640.), px(480.)));
+    let _ = (v1, v2);
+
+    app.update(window_manager::pin_clipboard_content);
+    app.run_until_parked();
+
+    app.update(|cx| {
+        let reg = cx.global::<AppState>().windows.lock();
+        assert!(reg.screenshots.is_empty());
+        assert_eq!(reg.pins.len(), 1);
+        let pin = reg.pins[0].1.upgrade().unwrap();
+        assert_eq!(pin.read(cx).base_size(), (200., 120.));
+    });
+    assert_eq!(app.windows().len(), 1);
+    assert!(COPIES.take().is_empty());
+}
+
+#[test]
+fn global_pin_hotkey_pins_full_monitor_when_no_selection_exists() {
+    use crate::state::AppState;
+    use crate::window_manager;
+
+    let mut app = app();
+    let (_, cx) = render(&mut app, |w, cx| {
+        let view = super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx);
+        cx.global::<AppState>()
+            .windows
+            .lock()
+            .screenshots
+            .push((w.window_handle(), cx.weak_entity()));
+        view
+    });
+    cx.simulate_resize(size(px(640.), px(480.)));
+
+    let handled = app.update(window_manager::pin_active_screenshot);
+    assert!(handled);
+    app.run_until_parked();
+
+    app.update(|cx| {
+        let reg = cx.global::<AppState>().windows.lock();
+        assert!(reg.screenshots.is_empty());
+        assert_eq!(reg.pins.len(), 1);
+        let pin = reg.pins[0].1.upgrade().unwrap();
+        assert_eq!(pin.read(cx).base_size(), (640., 480.));
+    });
+}
+
+#[test]
+fn global_pin_hotkey_suppresses_qr_closing_pending_and_cleans_stale_screenshots() {
+    use crate::state::AppState;
+    use crate::window_manager;
+
+    // QR capture mode: suppress without closing or pinning.
+    {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            let view =
+                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), Some(0), w, cx);
+            cx.global::<AppState>()
+                .windows
+                .lock()
+                .screenshots
+                .push((w.window_handle(), cx.weak_entity()));
+            view
+        });
+        cx.simulate_resize(size(px(640.), px(480.)));
+        assert!(app.update(window_manager::pin_active_screenshot));
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(!view.read(cx).closing);
+            assert!(cx.global::<AppState>().windows.lock().pins.is_empty());
+        });
+    }
+
+    // Already closing overlay: suppress without opening a second pin.
+    {
+        let mut app = app();
+        let (_, cx) = render(&mut app, |w, cx| {
+            let mut view =
+                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx);
+            view.closing = true;
+            cx.global::<AppState>()
+                .windows
+                .lock()
+                .screenshots
+                .push((w.window_handle(), cx.weak_entity()));
+            view
+        });
+        cx.simulate_resize(size(px(640.), px(480.)));
+        assert!(app.update(window_manager::pin_active_screenshot));
+        app.run_until_parked();
+        app.update(|cx| assert!(cx.global::<AppState>().windows.lock().pins.is_empty()));
+    }
+
+    // Pending screenshot capture: suppress clipboard fallback.
+    {
+        let app = app();
+        app.update(|cx| {
+            cx.global::<AppState>().windows.lock().pending_screenshots = 1;
+            assert!(window_manager::pin_active_screenshot(cx));
+        });
+    }
+
+    // Stale closed screenshot handle: clean up and fall back to clipboard pinning.
+    {
+        let mut app = app();
+        let (_, cx) = render(&mut app, |w, cx| {
+            let view =
+                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx);
+            cx.global::<AppState>()
+                .windows
+                .lock()
+                .screenshots
+                .push((w.window_handle(), cx.weak_entity()));
+            view
+        });
+        cx.update(|w, _| w.remove_window());
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(!window_manager::pin_active_screenshot(cx));
+            assert!(
+                cx.global::<AppState>()
+                    .windows
+                    .lock()
+                    .screenshots
+                    .is_empty()
+            );
+        });
+    }
+}
+
+#[test]
+fn configured_pin_hotkey_keystroke_pins_screenshot_and_skips_qr_mode() {
+    use crate::state::AppState;
+
+    for (spec, stroke) in [("Alt+KeyP", "alt-p"), ("F3", "f3")] {
+        let mut app = app();
+        app.update(|cx| {
+            let state = cx.global::<AppState>().clone();
+            let mut cfg = state.config();
+            cfg.pin_clipboard_hotkey = spec.into();
+            state.save_config(cfg, cx).unwrap();
+        });
+
+        let (_, cx) = render(&mut app, |w, cx| {
+            let mut view =
+                super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx);
+            view.selection = Some(Rect2D {
+                x: 24.,
+                y: 32.,
+                w: 180.,
+                h: 96.,
+            });
+            view
+        });
+        cx.simulate_resize(size(px(640.), px(480.)));
+        cx.simulate_keystrokes(stroke);
+        cx.run_until_parked();
+
+        app.update(|cx| {
+            let reg = cx.global::<AppState>().windows.lock();
+            assert_eq!(reg.pins.len(), 1, "spec {spec}");
+            let pin = reg.pins[0].1.upgrade().unwrap();
+            assert_eq!(pin.read(cx).base_size(), (180., 96.), "spec {spec}");
+        });
+    }
+
+    // QR mode ignores the configured pin hotkey keystroke too.
+    let mut app = app();
+    app.update(|cx| {
+        let state = cx.global::<AppState>().clone();
+        let mut cfg = state.config();
+        cfg.pin_clipboard_hotkey = "F3".into();
+        state.save_config(cfg, cx).unwrap();
+    });
+    let (view, cx) = render(&mut app, |w, cx| {
+        super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), Some(0), w, cx)
+    });
+    cx.simulate_resize(size(px(640.), px(480.)));
+    cx.simulate_keystrokes("f3");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!view.read(cx).closing);
+        assert!(cx.global::<AppState>().windows.lock().pins.is_empty());
+    });
+}

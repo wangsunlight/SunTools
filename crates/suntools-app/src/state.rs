@@ -137,7 +137,10 @@ pub struct WindowRegistry {
     pub settings: Option<AnyWindowHandle>,
     pub settings_opening: bool,
     pub detached: Vec<AnyWindowHandle>,
-    pub screenshots: Vec<AnyWindowHandle>,
+    pub screenshots: Vec<(
+        AnyWindowHandle,
+        WeakEntity<crate::views::ScreenshotOverlayView>,
+    )>,
     pub screenshot_epoch: u64,
     pub pending_screenshots: usize,
     /// A single return channel shared by every monitor in the current QR selection.
@@ -159,6 +162,9 @@ impl WindowRegistry {
         // Dropping an unanswered sender signals cancellation to the originating window.
         self.qr_capture = None;
         std::mem::take(&mut self.screenshots)
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect()
     }
 }
 
