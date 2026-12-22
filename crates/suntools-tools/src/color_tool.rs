@@ -94,6 +94,9 @@ pub fn parse_hex_color(input: &str) -> Option<ParsedColor> {
 
 pub fn parse_color(input: &str) -> Option<ParsedColor> {
     let s = input.trim();
+    if s.len() > 64 {
+        return None;
+    }
     if s.starts_with('#') {
         return parse_hex_color(s);
     }
@@ -165,14 +168,10 @@ fn parse_alpha(s: &str) -> Option<u8> {
         Some(((v / 100.0) * 255.0).round() as u8)
     } else {
         let v: f32 = s.trim().parse().ok()?;
-        if !v.is_finite() || v < 0.0 || v > 255.0 {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
             return None;
         }
-        if v <= 1.0 {
-            Some((v * 255.0).round() as u8)
-        } else {
-            Some(v.round() as u8)
-        }
+        Some((v * 255.0).round() as u8)
     }
 }
 
@@ -459,12 +458,20 @@ mod tests {
             "rgba(255, 0, 0, NaN)",
             "rgba(255, 0, 0, inf)",
             "rgba(255, 0, 0, -0.5)",
+            "rgba(255, 0, 0, 1.01)",
+            "rgba(255, 0, 0, 2)",
+            "rgba(255, 0, 0, 128)",
+            "rgba(255, 0, 0, 255)",
             "rgb(255 0 0 / -10%)",
+            "rgb(255 0 0 / 101%)",
             "rgb(255 0 0 / NaN%)",
             "rgb(255 0 0 / 50% / 10%)",
         ] {
             assert!(parse_color(bad).is_none(), "{bad} should be rejected");
         }
+        // Oversized input is rejected immediately before scanning.
+        let huge = format!("rgb(255, 0, 0{})", " ".repeat(100));
+        assert!(parse_color(&huge).is_none());
     }
 
     #[test]

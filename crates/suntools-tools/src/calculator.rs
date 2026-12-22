@@ -1,4 +1,4 @@
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
 use suntools_plugin::SearchQuery;
@@ -33,34 +33,40 @@ pub fn evaluate_inline(raw: &str) -> Option<CalcResult> {
             has_op = true;
         }
     }
-    if !has_digit && !has_op {
+    if !explicit && !has_digit && !has_op {
         return None;
     }
 
     // 1. Check `<lhs> to/in <unit>` conversion and direct radix literals (all require a digit).
     let lower = s.to_ascii_lowercase();
     if has_digit {
-        if let Some((lhs, rhs)) = split_conversion(&lower) {
-            if let Some(res) = eval_radix_conversion(lhs, rhs) {
-                return Some(res);
-            }
-            if let Some(res) = eval_unit_conversion(lhs, rhs) {
-                return Some(res);
-            }
+        if let Some(res) = try_conversion(&lower) {
+            return Some(res);
         }
 
         // Direct literals and explicit conversions share the same sign and radix rules.
         if let Some((label, _)) = radix_prefix(lower.trim_start_matches(['+', '-'])) {
-            return Some(CalcResult {
-                value: parse_int_literal(&lower)?.to_string(),
-                subtitle: format!("{label} {s} → 十进制"),
-                exact: true,
-            });
+            if let Some(val) = parse_int_literal(&lower) {
+                return Some(CalcResult {
+                    value: val.to_string(),
+                    subtitle: format!("{label} {s} → 十进制"),
+                    exact: true,
+                });
+            }
+            // Reject malformed bare radix literals like `--0x1` or `0x_1` when no operator follows.
+            let unsigned = lower.trim_start_matches(['+', '-']);
+            let after_prefix = &unsigned[2..];
+            let has_after_prefix_op = after_prefix
+                .bytes()
+                .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'^'));
+            if !explicit && !has_after_prefix_op {
+                return None;
+            }
         }
     }
 
-    // 3. Arithmetic expression (must contain at least one binary operator; skip bare dates/signed literals).
-    if !has_op || (!explicit && looks_like_date(s)) || looks_like_bare_signed_number(s) {
+    // 3. Arithmetic expression (implicit queries require an operator and skip bare dates/signed literals).
+    if !explicit && (!has_op || looks_like_date(s) || looks_like_bare_signed_number(s)) {
         return None;
     }
     let mut parser = Parser::new(&lower);
@@ -114,13 +120,22 @@ fn looks_like_bare_signed_number(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b == b'.' || b == b'_')
 }
 
-fn split_conversion(lower: &str) -> Option<(&str, &str)> {
+fn try_conversion(lower: &str) -> Option<CalcResult> {
     for sep in [" to ", " in ", " -> ", " => "] {
-        if let Some((a, b)) = lower.split_once(sep) {
+        for pair in [lower.split_once(sep), lower.rsplit_once(sep)] {
+            let Some((a, b)) = pair else {
+                continue;
+            };
             let a = a.trim();
             let b = b.trim();
-            if !a.is_empty() && !b.is_empty() {
-                return Some((a, b));
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            if let Some(res) = eval_radix_conversion(a, b) {
+                return Some(res);
+            }
+            if let Some(res) = eval_unit_conversion(a, b) {
+                return Some(res);
             }
         }
     }
@@ -178,14 +193,34 @@ fn eval_radix_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
 
 fn split_number_and_unit(s: &str) -> Option<(&str, &str)> {
     let trimmed = s.trim();
-    let idx = trimmed
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')
-        .unwrap_or(trimmed.len());
-    if idx == 0 {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == digits_start {
         return None;
     }
-    let num = &trimmed[..idx];
-    let unit = trimmed[idx..].trim();
+    // Consume optional scientific exponent (e.g. `1e3ms`) only when followed by digits.
+    if bytes.get(i) == Some(&b'e') {
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    let num = &trimmed[..i];
+    let unit = trimmed[i..].trim();
     if unit.is_empty() {
         None
     } else {
@@ -251,6 +286,8 @@ fn convert_temp(v: &BigRational, from: &str, to: &str) -> Option<BigRational> {
     })
 }
 
+// IEC binary 1024-based units are kept across KB/KiB..TB/TiB for developer expectations and
+// compatibility with existing storage conversion behavior.
 fn storage_bytes(u: &str) -> Option<i128> {
     Some(match u {
         "b" | "byte" | "bytes" => 1,
@@ -258,6 +295,7 @@ fn storage_bytes(u: &str) -> Option<i128> {
         "mb" | "mib" => 1 << 20,
         "gb" | "gib" => 1 << 30,
         "tb" | "tib" => 1 << 40,
+        "pb" | "pib" => 1 << 50,
         _ => return None,
     })
 }
@@ -308,17 +346,46 @@ fn format_number(v: f64) -> String {
 // Bound intermediate values before exponentiation. Even a short pasted expression
 // can describe an arbitrarily large power tower.
 const MAX_BITS: u64 = 4096;
+const MAX_DEPTH: usize = 64;
+
+fn valid_underscore_digits(s: &str, radix: u32) -> bool {
+    !s.is_empty()
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
+        && s.chars().all(|c| c == '_' || c.is_digit(radix))
+}
 
 fn parse_decimal(text: &str) -> Option<BigRational> {
     let (base, exponent) = match text.split_once('e') {
         Some((base, e)) => (base, e.parse::<i32>().ok()?),
         None => (text, 0),
     };
-    let (whole, fraction) = base.split_once('.').unwrap_or((base, ""));
-    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mantissa = format!("{whole}{fraction}").parse::<BigInt>().ok()?;
+    let (sign, unsigned) = match base.as_bytes().first() {
+        Some(b'-') => ("-", &base[1..]),
+        Some(b'+') => ("", &base[1..]),
+        _ => ("", base),
+    };
+    let (whole, fraction) = match unsigned.split_once('.') {
+        Some((w, f)) => {
+            if w.is_empty() && f.is_empty() {
+                return None;
+            }
+            if (!w.is_empty() && !valid_underscore_digits(w, 10))
+                || (!f.is_empty() && !valid_underscore_digits(f, 10))
+            {
+                return None;
+            }
+            (w.replace('_', ""), f.replace('_', ""))
+        }
+        None => {
+            if !valid_underscore_digits(unsigned, 10) {
+                return None;
+            }
+            (unsigned.replace('_', ""), String::new())
+        }
+    };
+    let mantissa = format!("{sign}{whole}{fraction}").parse::<BigInt>().ok()?;
     let scale = exponent.checked_sub(fraction.len() as i32)?;
     if scale.unsigned_abs() > 1024 {
         return None;
@@ -331,16 +398,142 @@ fn parse_decimal(text: &str) -> Option<BigRational> {
     })
 }
 
+fn pow10(exp: u32) -> BigUint {
+    BigUint::from(10u8).pow(exp)
+}
+
+/// Scales `num / den` into `(exp10, s_num, s_den)` such that `1 <= s_num / s_den < 10`
+/// and `num / den == (s_num / s_den) * 10^exp10`, without relying on `f64` exponent range.
+fn normalize_sci_ratio(num: &BigUint, den: &BigUint) -> Option<(i64, BigUint, BigUint)> {
+    let diff_bits = (num.bits() as i64) - (den.bits() as i64);
+    let mut exp10 = (diff_bits as f64 * std::f64::consts::LOG10_2).floor() as i64;
+    if exp10.unsigned_abs() > 2048 {
+        return None;
+    }
+    let (mut s_num, mut s_den) = if exp10 >= 0 {
+        (num.clone(), den * pow10(exp10 as u32))
+    } else {
+        (num * pow10(exp10.unsigned_abs() as u32), den.clone())
+    };
+    let ten = BigUint::from(10u8);
+    while s_num >= &s_den * &ten {
+        s_den *= &ten;
+        exp10 += 1;
+    }
+    while s_num < s_den {
+        s_num *= &ten;
+        exp10 -= 1;
+    }
+    Some((exp10, s_num, s_den))
+}
+
+fn round_scaled_digits(s_num: &BigUint, s_den: &BigUint, sig_digits: usize) -> (String, i64, bool) {
+    let k = sig_digits.saturating_sub(1) as u32;
+    let scaled = s_num * pow10(k);
+    let mut q = &scaled / s_den;
+    let r = &scaled % s_den;
+    let exact = r.is_zero();
+    if !exact {
+        let two_r = &r << 1;
+        if two_r > *s_den || (two_r == *s_den && q.bit(0)) {
+            q += 1u8;
+        }
+    }
+    let mut carry = 0i64;
+    if q >= pow10(sig_digits as u32) {
+        q /= 10u8;
+        carry = 1;
+    }
+    (q.to_string(), carry, exact)
+}
+
+fn format_sci_from_normalized(
+    sign: &str,
+    exp10: i64,
+    s_num: &BigUint,
+    s_den: &BigUint,
+    sig_digits: usize,
+) -> (String, bool) {
+    let (raw, carry, exact) = round_scaled_digits(s_num, s_den, sig_digits);
+    let exp10 = exp10 + carry;
+    let (first, rest) = raw.split_at(1);
+    let frac = rest.trim_end_matches('0');
+    let formatted = if frac.is_empty() {
+        format!("{sign}{first}e{exp10}")
+    } else {
+        format!("{sign}{first}.{frac}e{exp10}")
+    };
+    (formatted, exact)
+}
+
+fn format_fixed_rounded(
+    sign: &str,
+    exp10: i64,
+    s_num: &BigUint,
+    s_den: &BigUint,
+    sig_digits: usize,
+) -> String {
+    let (raw, carry, _) = round_scaled_digits(s_num, s_den, sig_digits);
+    let exp10 = exp10 + carry;
+    if exp10 >= 0 {
+        let int_len = (exp10 + 1) as usize;
+        if int_len >= raw.len() {
+            let mut out = format!("{sign}{raw}");
+            for _ in 0..(int_len - raw.len()) {
+                out.push('0');
+            }
+            out
+        } else {
+            let (int_part, frac_raw) = raw.split_at(int_len);
+            let frac = frac_raw.trim_end_matches('0');
+            if frac.is_empty() {
+                format!("{sign}{int_part}")
+            } else {
+                format!("{sign}{int_part}.{frac}")
+            }
+        }
+    } else {
+        let zeros = (-exp10 - 1) as usize;
+        let trimmed = raw.trim_end_matches('0');
+        let mut out = String::with_capacity(sign.len() + 2 + zeros + trimmed.len());
+        out.push_str(sign);
+        out.push_str("0.");
+        for _ in 0..zeros {
+            out.push('0');
+        }
+        out.push_str(trimmed);
+        out
+    }
+}
+
 fn decimal_text(value: &BigRational, compact: bool) -> Option<(String, bool)> {
+    if value.is_zero() {
+        return Some(("0".into(), true));
+    }
     let numerator = value.numer().magnitude();
     let denominator = value.denom().magnitude();
-    let digits = numerator / denominator;
-    let mut remainder = numerator % denominator;
     let sign = if value.numer().sign() == num_bigint::Sign::Minus {
         "-"
     } else {
         ""
     };
+    let (exp10, s_num, s_den) = normalize_sci_ratio(numerator, denominator)?;
+
+    // Format very large or very small rationals directly in BigUint scientific notation so
+    // values outside f64 range (`10^310 / 3`, `10^-325`, `2^2048`) never fail or dump 1000 digits.
+    if compact {
+        if exp10 >= 20 {
+            return Some(format_sci_from_normalized(sign, exp10, &s_num, &s_den, 15));
+        }
+        if exp10 <= -10 {
+            return Some(format_sci_from_normalized(sign, exp10, &s_num, &s_den, 17));
+        }
+    } else if exp10.abs() > 32 {
+        return Some(format_sci_from_normalized(sign, exp10, &s_num, &s_den, 16));
+    }
+
+    let digits = numerator / denominator;
+    let mut remainder = numerator % denominator;
     let mut text = format!("{sign}{digits}");
     if !remainder.is_zero() {
         text.push('.');
@@ -354,20 +547,19 @@ fn decimal_text(value: &BigRational, compact: bool) -> Option<(String, bool)> {
             }
         }
     }
-    if compact && (text.len() > 15 || text.trim_start_matches('-').starts_with("0.000000000")) {
-        let v = value.to_f64()?;
-        if v.is_finite() {
-            let short = format_number(v);
-            if short.len() < text.len() && parse_decimal(&short).as_ref() == Some(value) {
-                return Some((short, true));
+    if remainder.is_zero() {
+        if compact && exp10 >= 15 {
+            let (sci, sci_exact) = format_sci_from_normalized(sign, exp10, &s_num, &s_den, 16);
+            if sci_exact && sci.len() < text.len() {
+                return Some((sci, true));
             }
         }
-    }
-    if remainder.is_zero() {
         return Some((text, true));
     }
-    let v = value.to_f64()?;
-    (v.is_finite() && v != 0.).then(|| (format_number(v), false))
+    if compact && exp10 >= 15 {
+        return Some(format_sci_from_normalized(sign, exp10, &s_num, &s_den, 15));
+    }
+    Some((format_fixed_rounded(sign, exp10, &s_num, &s_den, 15), false))
 }
 
 enum Number {
@@ -403,13 +595,32 @@ impl Number {
                 b'/' if !b.is_zero() => a / b,
                 b'%' if !b.is_zero() => a % b,
                 b'^' => {
-                    let exp = b.numer().to_i32()?;
-                    if (a.is_zero() && exp < 0)
-                        || bits(a) * u64::from(exp.unsigned_abs()) > MAX_BITS
-                    {
-                        return None;
+                    let one = BigRational::from_integer(BigInt::from(1));
+                    let neg_one = BigRational::from_integer(BigInt::from(-1));
+                    if a.is_zero() {
+                        if b.numer().sign() == num_bigint::Sign::Minus {
+                            return None;
+                        }
+                        if b.numer().is_zero() {
+                            one
+                        } else {
+                            BigRational::zero()
+                        }
+                    } else if *a == one {
+                        one
+                    } else if *a == neg_one {
+                        if b.numer().magnitude().bit(0) {
+                            neg_one
+                        } else {
+                            one
+                        }
+                    } else {
+                        let exp = b.numer().to_i32()?;
+                        if bits(a).saturating_mul(u64::from(exp.unsigned_abs())) > MAX_BITS {
+                            return None;
+                        }
+                        a.pow(exp)
                     }
-                    a.pow(exp)
                 }
                 _ => return None,
             };
@@ -433,6 +644,7 @@ impl Number {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -440,7 +652,18 @@ impl<'a> Parser<'a> {
         Self {
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn is_eof(&self) -> bool {
@@ -492,7 +715,8 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if let Some(op @ (b'-' | b'+')) = self.peek() {
             self.pos += 1;
-            return Number::Exact(BigRational::zero()).apply(op, self.parse_unary()?);
+            let rhs = self.nested(Self::parse_unary)?;
+            return Number::Exact(BigRational::zero()).apply(op, rhs);
         }
         self.parse_power()
     }
@@ -503,7 +727,8 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'^') {
             self.pos += 1;
-            base.apply(b'^', self.parse_unary()?)
+            let exp = self.nested(Self::parse_unary)?;
+            base.apply(b'^', exp)
         } else {
             Some(base)
         }
@@ -513,7 +738,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'(') {
             self.pos += 1;
-            let val = self.parse_expr()?;
+            let val = self.nested(Self::parse_expr)?;
             self.skip_ws();
             if self.peek() == Some(b')') {
                 self.pos += 1;
@@ -543,6 +768,43 @@ impl<'a> Parser<'a> {
             return Some(Number::Approx(std::f64::consts::E));
         }
 
+        // Radix integer literals (`0x...`, `0b...`, `0o...`) inside arithmetic expressions.
+        if let Some(prefix) = self.bytes.get(start..start + 2)
+            && let Some(radix) = match prefix {
+                b"0x" => Some(16u32),
+                b"0b" => Some(2u32),
+                b"0o" => Some(8u32),
+                _ => None,
+            }
+        {
+            self.pos += 2;
+            let digits_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b'_' || (b as char).is_digit(radix) {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self
+                .peek()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.')
+            {
+                return None;
+            }
+            let raw_digits = std::str::from_utf8(&self.bytes[digits_start..self.pos]).ok()?;
+            if !valid_underscore_digits(raw_digits, radix) {
+                return None;
+            }
+            let clean = raw_digits.replace('_', "");
+            let int = BigInt::parse_bytes(clean.as_bytes(), radix)?;
+            return Some(Number::Exact(BigRational::from_integer(int)));
+        }
+
+        // Decimal / scientific literals (must start with a digit or `.`, never `_`).
+        if !self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() || b == b'.' || b == b'_' {
                 self.pos += 1;
@@ -550,22 +812,21 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        if self.pos == start {
-            return None;
-        }
         if self.peek() == Some(b'e') {
             self.pos += 1;
             if matches!(self.peek(), Some(b'-' | b'+')) {
                 self.pos += 1;
             }
+            let exp_start = self.pos;
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
             }
+            if self.pos == exp_start {
+                return None;
+            }
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .ok()?
-            .replace('_', "");
-        parse_decimal(&slice).map(Number::Exact)
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        parse_decimal(slice).map(Number::Exact)
     }
 }
 
@@ -783,5 +1044,72 @@ mod tests {
         );
         assert!(p.query(&SearchQuery::new("2026-12-18")).is_empty());
         assert!(p.query(&SearchQuery::new("calc")).is_empty());
+        // Explicit `calc ` prefix evaluates constants, scientific literals, and parenthesized values.
+        assert!(
+            evaluate_inline("calc pi")
+                .unwrap()
+                .value
+                .starts_with("3.14159")
+        );
+        assert_eq!(evaluate_inline("calc 1e5").unwrap().value, "100000");
+        assert_eq!(evaluate_inline("calc (42)").unwrap().value, "42");
+    }
+
+    #[test]
+    fn enforces_recursion_depth_limit_without_stack_overflow() {
+        let deep = format!("{}+1", "(".repeat(254));
+        assert!(evaluate_inline(&deep).is_none());
+        let deep_unary = format!("{}1", "-".repeat(120));
+        assert!(evaluate_inline(&deep_unary).is_none());
+    }
+
+    #[test]
+    fn handles_unit_base_powers_radix_arithmetic_underscores_and_beyond_f64_rationals() {
+        // Short-circuit powers for 0 / 1 / -1
+        assert_eq!(evaluate_inline("1^5000").unwrap().value, "1");
+        assert_eq!(evaluate_inline("0^5000").unwrap().value, "0");
+        assert_eq!(evaluate_inline("(-1)^5000").unwrap().value, "1");
+        assert_eq!(evaluate_inline("(-1)^5001").unwrap().value, "-1");
+        assert_eq!(evaluate_inline("0^0").unwrap().value, "1");
+
+        // Radix literals in arithmetic expressions
+        assert_eq!(evaluate_inline("0xff + 1").unwrap().value, "256");
+        assert_eq!(evaluate_inline("0x10 * 2").unwrap().value, "32");
+        assert_eq!(evaluate_inline("0b1010 + 0o10").unwrap().value, "18");
+        assert_eq!(evaluate_inline("0xff").unwrap().value, "255");
+        assert_eq!(
+            evaluate_inline("0xff").unwrap().subtitle,
+            "十六进制 0xff → 十进制"
+        );
+
+        // Beyond-f64 BigRational scientific notation
+        let over_third = evaluate_inline("10^310 / 3").unwrap();
+        assert!(!over_third.exact);
+        assert!(over_third.value.ends_with("e309"), "{}", over_third.value);
+        assert!(
+            over_third.value.starts_with("3.33333333333333"),
+            "{}",
+            over_third.value
+        );
+
+        let subnormal = evaluate_inline("10^-325").unwrap();
+        assert!(subnormal.exact);
+        assert_eq!(subnormal.value, "1e-325");
+
+        let pow_2048 = evaluate_inline("2^2048").unwrap();
+        assert!(!pow_2048.exact);
+        assert!(pow_2048.value.ends_with("e616"), "{}", pow_2048.value);
+        assert!(pow_2048.value.len() < 32, "{}", pow_2048.value);
+
+        let tiny_pow2 = evaluate_inline("2^-1075").unwrap();
+        assert!(tiny_pow2.value.ends_with("e-324"), "{}", tiny_pow2.value);
+
+        // Reject illegal underscores, accept valid grouping and unit-conversion boundaries
+        for bad in ["_1 + 1", "1_ + 1", "1__0 + 1", "1_.5 + 1", "1._5 + 1"] {
+            assert!(evaluate_inline(bad).is_none(), "{bad}");
+        }
+        assert_eq!(evaluate_inline("1_000 + 2_000").unwrap().value, "3000");
+        assert_eq!(evaluate_inline("1e3ms to s").unwrap().value, "1");
+        assert_eq!(evaluate_inline("10 in in cm").unwrap().value, "25.4");
     }
 }

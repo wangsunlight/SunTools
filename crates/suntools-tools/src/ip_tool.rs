@@ -49,6 +49,34 @@ impl Default for IpProvider {
     }
 }
 
+fn parse_ip_input(raw: &str) -> Option<(IpAddr, &str)> {
+    let raw = raw.trim();
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return Some((ip, raw));
+    }
+    // Support bracketed IPv6 (`[2606:4700:4700::1111]`) and IPv6 zone IDs (`fe80::1%eth0`).
+    let inner = match (raw.starts_with('['), raw.ends_with(']')) {
+        (true, true) => &raw[1..raw.len() - 1],
+        (false, false) => raw,
+        _ => return None,
+    };
+    let addr_part = match inner.split_once('%') {
+        Some((addr, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return None;
+            }
+            addr
+        }
+        None => inner,
+    };
+    let v6 = addr_part.parse::<std::net::Ipv6Addr>().ok()?;
+    Some((IpAddr::V6(v6), addr_part))
+}
+
 impl ToolProvider for IpProvider {
     fn manifest(&self) -> &PluginManifest {
         &self.0
@@ -56,11 +84,11 @@ impl ToolProvider for IpProvider {
 
     fn query(&self, query: &SearchQuery<'_>) -> Vec<SearchItem> {
         let input = query.text;
-        if input.len() > 64 || !input.bytes().any(|b| b == b'.' || b == b':') {
+        if input.len() > 80 || !input.bytes().any(|b| b == b'.' || b == b':') {
             return Vec::new();
         }
         let raw = crate::command_argument(input, &["ip"]).unwrap_or(input);
-        let Ok(ip) = raw.parse::<IpAddr>() else {
+        let Some((ip, canonical_input)) = parse_ip_input(raw) else {
             return Vec::new();
         };
         let (title, subtitle) = match special_use(ip) {
@@ -78,7 +106,7 @@ impl ToolProvider for IpProvider {
             icon: Some(self.0.icon.clone()),
             icon_path: None,
             score: 2550.0,
-            payload: serde_json::json!({ "input": raw }),
+            payload: serde_json::json!({ "input": canonical_input }),
         }]
     }
 }
@@ -162,16 +190,39 @@ const INVALID_RESPONSE: &str = "查询服务返回的数据异常，请稍后重
 const RATE_LIMIT: &str = "已达到查询限额，请稍后再试";
 const NETWORK_ERROR: &str = "无法连接查询服务，请检查网络后重试";
 
-fn decode_cip(ip: IpAddr, body: &[u8]) -> Result<IpDetails, &'static str> {
-    let text = std::str::from_utf8(body).map_err(|_| INVALID_RESPONSE)?;
-    // cip.cc serves either a plain-text report or the same report in an HTML <pre>.
-    let report = if let Some((_, pre)) = text.split_once("<pre") {
-        let (_, content) = pre.split_once('>').ok_or(INVALID_RESPONSE)?;
-        let (content, _) = content.split_once("</pre>").ok_or(INVALID_RESPONSE)?;
-        html_escape::decode_html_entities(content)
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
+fn extract_pre_blocks(html: &str) -> (bool, Vec<&str>) {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut found_tag = false;
+    let mut blocks = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<pre") {
+        let tag_start = pos + rel;
+        let after_pre = tag_start + 4;
+        // Require tag boundary so tags such as `<prefix>` are ignored.
+        let valid_boundary = bytes
+            .get(after_pre)
+            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace());
+        if !valid_boundary {
+            pos = after_pre;
+            continue;
+        }
+        found_tag = true;
+        let Some(gt_rel) = lower[after_pre..].find('>') else {
+            break;
+        };
+        let content_start = after_pre + gt_rel + 1;
+        let Some(close_rel) = lower[content_start..].find("</pre>") else {
+            break;
+        };
+        let content_end = content_start + close_rel;
+        blocks.push(&html[content_start..content_end]);
+        pos = content_end + 6;
+    }
+    (found_tag, blocks)
+}
+
+fn parse_cip_report(ip: IpAddr, report: &str) -> Result<IpDetails, &'static str> {
     let mut address = None;
     let mut location = "";
     let mut isp = "";
@@ -182,13 +233,17 @@ fn decode_cip(ip: IpAddr, body: &[u8]) -> Result<IpDetails, &'static str> {
             continue;
         };
         let value = value.trim();
-        match key.trim().trim_start_matches('\u{feff}') {
-            "IP" => address = value.parse::<IpAddr>().ok(),
-            "地址" => location = value,
-            "运营商" => isp = value,
-            "数据二" => data_two = value,
-            "数据三" => data_three = value,
-            _ => {}
+        let key = key.trim().trim_start_matches('\u{feff}');
+        if key.eq_ignore_ascii_case("IP") {
+            address = value.parse::<IpAddr>().ok();
+        } else {
+            match key {
+                "地址" => location = value,
+                "运营商" => isp = value,
+                "数据二" => data_two = value,
+                "数据三" => data_three = value,
+                _ => {}
+            }
         }
     }
     if address != Some(ip) || (location.is_empty() && isp.is_empty()) {
@@ -200,6 +255,22 @@ fn decode_cip(ip: IpAddr, body: &[u8]) -> Result<IpDetails, &'static str> {
         data_two: data_two.to_owned(),
         data_three: data_three.to_owned(),
     })
+}
+
+fn decode_cip(ip: IpAddr, body: &[u8]) -> Result<IpDetails, &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| INVALID_RESPONSE)?;
+    // cip.cc serves either a plain-text report (curl UA) or the same report in an HTML <pre>.
+    let (has_pre_tag, blocks) = extract_pre_blocks(text);
+    if has_pre_tag {
+        for block in blocks {
+            let decoded = html_escape::decode_html_entities(block);
+            if let Ok(details) = parse_cip_report(ip, &decoded) {
+                return Ok(details);
+            }
+        }
+        return Err(INVALID_RESPONSE);
+    }
+    parse_cip_report(ip, text)
 }
 
 fn decode_ipwho(ip: IpAddr, body: &[u8]) -> Result<IpDetails, &'static str> {
@@ -266,7 +337,12 @@ pub fn lookup(ip: IpAddr, source: IpSource) -> Result<IpDetails, &'static str> {
         ),
     };
     let client = lookup_client()?;
-    let response = client.get(url).send().map_err(|err| {
+    let mut request = client.get(url);
+    if source == IpSource::Cip {
+        // cip.cc returns a concise plain-text report for curl User-Agent instead of a full HTML page.
+        request = request.header(reqwest::header::USER_AGENT, "curl/8.0");
+    }
+    let response = request.send().map_err(|err| {
         if err.is_timeout() {
             "查询超时，请重试"
         } else {
@@ -323,9 +399,27 @@ mod tests {
             "https://8.8.8.8",
             "ip 8.8.8.8?x=1",
             "ip 8.8.8.8 1.1.1.1",
+            "[8.8.8.8]",
+            "8.8.8.8%eth0",
+            "fe80::1%",
+            "[2606:4700:4700::1111]:443",
         ] {
             assert!(query(s).is_empty(), "{s}");
         }
+
+        // Bracketed IPv6 and zone-scoped IPv6 are recognized and normalized for IpView.
+        let bracketed = query("[2606:4700:4700::1111]");
+        assert_eq!(bracketed.len(), 1);
+        assert_eq!(bracketed[0].payload["input"], "2606:4700:4700::1111");
+
+        let zoned = query("fe80::1%eth0");
+        assert_eq!(zoned.len(), 1);
+        assert_eq!(zoned[0].title, "链路本地地址");
+        assert_eq!(zoned[0].payload["input"], "fe80::1");
+
+        let bracketed_zoned = query("ip [fe80::1%12]");
+        assert_eq!(bracketed_zoned.len(), 1);
+        assert_eq!(bracketed_zoned[0].payload["input"], "fe80::1");
     }
 
     #[test]
@@ -405,6 +499,18 @@ mod tests {
             Ok(IpDetails::Cip {
                 location: "美国".into(),
                 isp: "A & B".into(),
+                data_two: String::new(),
+                data_three: String::new(),
+            })
+        );
+        // Case-insensitive <PRE>, skips unrelated leading <pre>, and ignores <prefix>.
+        let multi_pre = "<html><prefix>ignore</prefix><pre>banner</pre>\
+                         <PRE class=\"ip\">ip: 38.47.118.44\n地址: 美国\n运营商: ISP</PRE></html>";
+        assert_eq!(
+            decode_cip(ip, multi_pre.as_bytes()),
+            Ok(IpDetails::Cip {
+                location: "美国".into(),
+                isp: "ISP".into(),
                 data_two: String::new(),
                 data_three: String::new(),
             })

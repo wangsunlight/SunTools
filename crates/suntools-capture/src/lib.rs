@@ -96,8 +96,8 @@ fn build_snap_rects(
     for &(wx, wy, ww, wh) in all_windows {
         // Convert virtual-desktop window rect to monitor-normalized [0..1] fraction coords
         // so it stays accurate regardless of logical vs physical xcap scaling.
-        let lx = (wx - cap_x) as f32;
-        let ly = (wy - cap_y) as f32;
+        let lx = (i64::from(wx) - i64::from(cap_x)) as f32;
+        let ly = (i64::from(wy) - i64::from(cap_y)) as f32;
         let rx = (lx + ww as f32).min(mw);
         let by = (ly + wh as f32).min(mh);
         let cx = lx.max(0.0);
@@ -167,6 +167,36 @@ pub fn capture_all_monitors_bgra() -> Result<Vec<CapturedMonitorBgra>> {
         bgra: RgbaImage,
     }
 
+    fn capture_one(m: xcap::Monitor) -> Result<RawBgraCapture> {
+        let rgba = m.capture_image().map_err(|err| {
+            anyhow::Error::new(err)
+                .context(format!("failed to capture display {:?}", m.name().ok()))
+        })?;
+        let scale_factor = m
+            .scale_factor()
+            .ok()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let fallback_scale = scale_factor.max(1.0);
+        let width =
+            m.width().ok().filter(|&w| w > 0).unwrap_or_else(|| {
+                ((rgba.width() as f32) / fallback_scale).round().max(1.0) as u32
+            });
+        let height =
+            m.height().ok().filter(|&h| h > 0).unwrap_or_else(|| {
+                ((rgba.height() as f32) / fallback_scale).round().max(1.0) as u32
+            });
+        Ok(RawBgraCapture {
+            x: m.x().unwrap_or(0),
+            y: m.y().unwrap_or(0),
+            width,
+            height,
+            scale_factor,
+            is_primary: m.is_primary().unwrap_or(false),
+            bgra: rgba_to_bgra_in_place(rgba),
+        })
+    }
+
     let (all_windows, raw_captures, last_err) = std::thread::scope(|scope| {
         let win_handle = scope.spawn(collect_visible_window_rects);
         let monitors = xcap::Monitor::all().context("failed to enumerate displays");
@@ -174,27 +204,25 @@ pub fn capture_all_monitors_bgra() -> Result<Vec<CapturedMonitorBgra>> {
             Ok(monitors) => {
                 let mut raws = Vec::with_capacity(monitors.len());
                 let mut last_err = None;
-                for m in monitors {
-                    match m.capture_image() {
-                        Ok(rgba) => {
-                            let width = m.width().unwrap_or(rgba.width());
-                            let height = m.height().unwrap_or(rgba.height());
-                            raws.push(RawBgraCapture {
-                                x: m.x().unwrap_or(0),
-                                y: m.y().unwrap_or(0),
-                                width,
-                                height,
-                                scale_factor: m.scale_factor().unwrap_or(1.0),
-                                is_primary: m.is_primary().unwrap_or(false),
-                                bgra: rgba_to_bgra_in_place(rgba),
-                            });
+                if monitors.len() <= 1 {
+                    for m in monitors {
+                        match capture_one(m) {
+                            Ok(cap) => raws.push(cap),
+                            Err(err) => last_err = Some(err),
                         }
-                        Err(err) => {
-                            last_err =
-                                Some(anyhow::Error::new(err).context(format!(
-                                    "failed to capture display {:?}",
-                                    m.name().ok()
-                                )));
+                    }
+                } else {
+                    let handles: Vec<_> = monitors
+                        .into_iter()
+                        .map(|m| scope.spawn(move || capture_one(m)))
+                        .collect();
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(Ok(cap)) => raws.push(cap),
+                            Ok(Err(err)) => last_err = Some(err),
+                            Err(_) => {
+                                last_err = Some(anyhow::anyhow!("display capture thread panicked"));
+                            }
                         }
                     }
                 }
@@ -283,20 +311,14 @@ pub fn decode_qr_codes(img: &RgbaImage) -> Vec<String> {
     find_qr_codes(img, false)
 }
 
-fn find_qr_codes(img: &RgbaImage, first_only: bool) -> Vec<String> {
+fn decode_qr_from_gray_fn(
+    w: usize,
+    h: usize,
+    first_only: bool,
+    f: impl FnMut(usize, usize) -> u8,
+) -> Vec<String> {
     let mut codes = Vec::new();
-    if img.width() < 16 || img.height() < 16 {
-        return codes;
-    }
-    let w = img.width() as usize;
-    let h = img.height() as usize;
-    let pixels = img.as_raw().as_chunks::<4>().0;
-    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
-        let [r, g, b, a] = pixels[y * w + x].map(u32::from);
-        let gray = (r * 299 + g * 587 + b * 114) / 1000;
-        // QR exports often have transparent backgrounds. Composite over white.
-        (255 - (255 - gray) * a / 255) as u8
-    });
+    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(w, h, f);
     for grid in prepared.detect_grids() {
         if let Ok((_, content)) = grid.decode()
             && !content.trim().is_empty()
@@ -310,66 +332,185 @@ fn find_qr_codes(img: &RgbaImage, first_only: bool) -> Vec<String> {
     codes
 }
 
+fn decode_qr_with_quiet_zone(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    pad: usize,
+    first_only: bool,
+) -> Vec<String> {
+    let (Some(pw), Some(ph)) = (
+        pad.checked_mul(2).and_then(|p| w.checked_add(p)),
+        pad.checked_mul(2).and_then(|p| h.checked_add(p)),
+    ) else {
+        return Vec::new();
+    };
+    decode_qr_from_gray_fn(pw, ph, first_only, |x, y| {
+        if x < pad || y < pad || x >= pad + w || y >= pad + h {
+            255
+        } else {
+            gray[(y - pad) * w + (x - pad)]
+        }
+    })
+}
+
+fn find_qr_codes(img: &RgbaImage, first_only: bool) -> Vec<String> {
+    if img.width() < 16 || img.height() < 16 {
+        return Vec::new();
+    }
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let Some(pixel_count) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    let pixels = img.as_raw().as_chunks::<4>().0;
+    if pixels.len() < pixel_count {
+        return Vec::new();
+    }
+
+    // Pass 0: default white-background composite (fast zero-buffer path for standard QR codes).
+    let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| {
+        let [r, g, b, a] = pixels[y * w + x].map(u32::from);
+        let gray = (r * 299 + g * 587 + b * 114) / 1000;
+        (255 - (255 - gray) * a / 255) as u8
+    });
+    if !codes.is_empty() {
+        return codes;
+    }
+
+    // Build white-composite grayscale once and track transparency for fallback passes.
+    let mut gray_white = Vec::with_capacity(pixel_count);
+    let mut has_transparency = false;
+    for px in &pixels[..pixel_count] {
+        let [r, g, b, a] = px.map(u32::from);
+        if a < 255 {
+            has_transparency = true;
+        }
+        let gray = (r * 299 + g * 587 + b * 114) / 1000;
+        gray_white.push((255 - (255 - gray) * a / 255) as u8);
+    }
+
+    let pad = (w.min(h) / 10).clamp(16, 64);
+
+    // Fallback 1: add white quiet-zone border for tightly cropped QR codes.
+    let codes = decode_qr_with_quiet_zone(&gray_white, w, h, pad, first_only);
+    if !codes.is_empty() {
+        return codes;
+    }
+
+    // Fallback 2: inverted grayscale for dark-mode light-on-dark QR codes (direct + quiet-zone).
+    let mut inverted: Vec<u8> = gray_white.into_iter().map(|v| 255 - v).collect();
+    let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| inverted[y * w + x]);
+    if !codes.is_empty() {
+        return codes;
+    }
+    let codes = decode_qr_with_quiet_zone(&inverted, w, h, pad, first_only);
+    if !codes.is_empty() {
+        return codes;
+    }
+
+    // Fallback 3: for images with transparency (e.g. white QR modules on transparent PNG),
+    // composite over black and invert so white modules become dark on white.
+    if has_transparency {
+        inverted.clear();
+        for px in &pixels[..pixel_count] {
+            let [r, g, b, a] = px.map(u32::from);
+            let gray = (r * 299 + g * 587 + b * 114) / 1000;
+            let on_black = (gray * a / 255) as u8;
+            inverted.push(255 - on_black);
+        }
+        let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| inverted[y * w + x]);
+        if !codes.is_empty() {
+            return codes;
+        }
+        let codes = decode_qr_with_quiet_zone(&inverted, w, h, pad, first_only);
+        if !codes.is_empty() {
+            return codes;
+        }
+    }
+
+    Vec::new()
+}
+
 /// A text pin must have a usable font. Never open a blank card on font failure.
 pub fn render_text_card_rgba(text: &str, dark: bool) -> Result<RgbaImage> {
-    let font = annotate::system_font()?;
+    let fonts = annotate::system_fonts()?;
     let font_size = 18.0_f32;
     let line_height = 28.0_f32;
     let pad_x = 24.0_f32;
     let pad_y = 20.0_f32;
-    let max_chars_per_line = 58usize;
+    let max_card_width = 680.0_f32;
+    let max_text_width = max_card_width - pad_x * 2.0 - 4.0;
     let max_lines = 28usize;
 
     let mut lines: Vec<String> = Vec::new();
-    for raw_line in text.lines() {
+    let mut truncated = false;
+    let mut raw_iter = text.lines().peekable();
+    while let Some(raw_line) = raw_iter.next() {
+        if lines.len() >= max_lines {
+            truncated = true;
+            break;
+        }
         if raw_line.is_empty() {
             lines.push(String::new());
-            if lines.len() >= max_lines {
-                break;
-            }
             continue;
         }
         let mut cur = String::new();
-        let mut col = 0usize;
         for ch in raw_line.chars() {
-            let cw = if ch.is_ascii() { 1 } else { 2 };
-            if col + cw > max_chars_per_line && !cur.is_empty() {
+            if ch == '\r' {
+                continue;
+            }
+            let prev_len = cur.len();
+            cur.push(ch);
+            if prev_len > 0 && annotate::measure_text_width(fonts, &cur, font_size) > max_text_width
+            {
+                cur.truncate(prev_len);
                 lines.push(std::mem::take(&mut cur));
-                col = 0;
                 if lines.len() >= max_lines {
+                    truncated = true;
                     break;
                 }
+                cur.push(ch);
             }
-            cur.push(ch);
-            col += cw;
         }
-        if !cur.is_empty() && lines.len() < max_lines {
+        if truncated {
+            break;
+        }
+        if !cur.is_empty() {
             lines.push(cur);
         }
-        if lines.len() >= max_lines {
+        if lines.len() >= max_lines && raw_iter.peek().is_some() {
+            truncated = true;
             break;
         }
     }
     if lines.is_empty() {
         lines.push(" ".into());
+    } else if truncated && let Some(last) = lines.last_mut() {
+        loop {
+            let mut candidate = last.clone();
+            candidate.push('…');
+            if last.is_empty()
+                || annotate::measure_text_width(fonts, &candidate, font_size) <= max_text_width
+            {
+                *last = candidate;
+                break;
+            }
+            last.pop();
+        }
     }
 
-    let max_cols = lines
+    let max_line_width = lines
         .iter()
-        .map(|l| {
-            l.chars()
-                .map(|c| if c.is_ascii() { 1 } else { 2 })
-                .sum::<usize>()
-        })
-        .max()
-        .unwrap_or(1)
-        .clamp(12, max_chars_per_line);
+        .map(|l| annotate::measure_text_width(fonts, l, font_size))
+        .fold(0.0_f32, f32::max);
 
-    let width = ((max_cols as f32) * 10.2 + pad_x * 2.0)
-        .clamp(240.0, 680.0)
+    let width = (max_line_width + pad_x * 2.0 + 2.0)
+        .clamp(240.0, max_card_width)
         .ceil() as u32;
+    let max_card_height = (max_lines as f32) * line_height + pad_y * 2.0;
     let height = ((lines.len() as f32) * line_height + pad_y * 2.0)
-        .clamp(80.0, 820.0)
+        .clamp(80.0, max_card_height)
         .ceil() as u32;
 
     let bg = if dark {
@@ -397,7 +538,7 @@ pub fn render_text_card_rgba(text: &str, dark: bool) -> Result<RgbaImage> {
         if !line.is_empty() {
             annotate::draw_text(
                 &mut img,
-                font,
+                fonts,
                 line,
                 pad_x,
                 pad_y + (idx as f32) * line_height,
@@ -413,9 +554,9 @@ pub fn render_text_card_rgba(text: &str, dark: bool) -> Result<RgbaImage> {
 fn swap_rb_slice(raw: &mut [u8]) {
     // Word-level bit-twiddling enables LLVM SIMD auto-vectorization (SSE/AVX2/NEON).
     for px in raw.as_chunks_mut::<4>().0 {
-        let v = u32::from_ne_bytes(*px);
+        let v = u32::from_le_bytes(*px);
         let swapped = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
-        *px = swapped.to_ne_bytes();
+        *px = swapped.to_le_bytes();
     }
 }
 
@@ -471,18 +612,16 @@ fn clamp_crop_bounds(src_w: u32, src_h: u32, rect: Rect2D) -> Result<(u32, u32, 
     }
     let x = x_f.floor() as u32;
     let y = y_f.floor() as u32;
-    let max_w = src_w.saturating_sub(x);
-    let max_h = src_h.saturating_sub(y);
-    let w = if w_f >= max_w as f32 {
-        max_w
-    } else {
-        (w_f.ceil() as u32).min(max_w)
-    };
-    let h = if h_f >= max_h as f32 {
-        max_h
-    } else {
-        (h_f.ceil() as u32).min(max_h)
-    };
+    let x2 = ((f64::from(x_f) + f64::from(w_f))
+        .ceil()
+        .min(f64::from(src_w)) as u32)
+        .min(src_w);
+    let y2 = ((f64::from(y_f) + f64::from(h_f))
+        .ceil()
+        .min(f64::from(src_h)) as u32)
+        .min(src_h);
+    let w = x2.saturating_sub(x);
+    let h = y2.saturating_sub(y);
     if w == 0 || h == 0 {
         anyhow::bail!("selection area is empty");
     }
@@ -493,13 +632,29 @@ fn clamp_crop_bounds(src_w: u32, src_h: u32, rect: Rect2D) -> Result<(u32, u32, 
 /// image bounds) and returns `(cropped_image, actual_origin_x, actual_origin_y)`.
 pub fn crop_rgba_with_origin(src: &RgbaImage, rect: Rect2D) -> Result<(RgbaImage, u32, u32)> {
     let (x, y, w, h) = clamp_crop_bounds(src.width(), src.height(), rect)?;
+    let src_stride = (src.width() as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("image stride overflow"))?;
+    let row_bytes = (w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("crop stride overflow"))?;
+    let x_bytes = (x as usize)
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("crop offset overflow"))?;
     let mut out = RgbaImage::new(w, h);
+    let out_raw = out.as_mut();
+    let src_raw = src.as_raw();
     for row in 0..h {
-        let src_start = (((y + row) * src.width() + x) * 4) as usize;
-        let dst_start = ((row * w) * 4) as usize;
-        let bytes = (w * 4) as usize;
-        out.as_mut()[dst_start..dst_start + bytes]
-            .copy_from_slice(&src.as_raw()[src_start..src_start + bytes]);
+        let src_start = (y as usize)
+            .checked_add(row as usize)
+            .and_then(|r| r.checked_mul(src_stride))
+            .and_then(|o| o.checked_add(x_bytes))
+            .ok_or_else(|| anyhow::anyhow!("source crop offset overflow"))?;
+        let dst_start = (row as usize)
+            .checked_mul(row_bytes)
+            .ok_or_else(|| anyhow::anyhow!("destination crop offset overflow"))?;
+        out_raw[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src_raw[src_start..src_start + row_bytes]);
     }
     Ok((out, x, y))
 }
@@ -519,10 +674,11 @@ pub fn crop_bgra_to_rgba_with_origin(
     let (x, y, w, h) = clamp_crop_bounds(src_w, src_h, rect)?;
     let mut out = RgbaImage::new(w, h);
     let out_raw = out.as_mut();
-    let row_bytes = (w * 4) as usize;
-    let src_stride = (src_w * 4) as usize;
+    let row_bytes = (w as usize) * 4;
+    let src_stride = (src_w as usize) * 4;
+    let x_bytes = (x as usize) * 4;
     for row in 0..h {
-        let src_start = ((y + row) as usize) * src_stride + (x as usize) * 4;
+        let src_start = ((y as usize) + (row as usize)) * src_stride + x_bytes;
         let dst_start = (row as usize) * row_bytes;
         let dst_slice = &mut out_raw[dst_start..dst_start + row_bytes];
         dst_slice.copy_from_slice(&bgra[src_start..src_start + row_bytes]);
@@ -531,43 +687,156 @@ pub fn crop_bgra_to_rgba_with_origin(
     Ok((out, x, y))
 }
 
-/// Saves an `RgbaImage` to disk, inferring format from extension (PNG, JPG, WebP; default PNG).
-/// Uses buffered fast-compression PNG encoding for sub-100ms 4K screenshot saves.
-pub fn save_rgba(img: &RgbaImage, path: &Path) -> Result<()> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_else(|| "png".into());
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            use image::buffer::ConvertBuffer as _;
-            let rgb: image::RgbImage = img.convert();
-            rgb.save_with_format(path, ImageFormat::Jpeg)
-                .with_context(|| format!("failed to save JPEG to {}", path.display()))?;
-        }
-        "webp" => {
-            img.save_with_format(path, ImageFormat::WebP)
-                .with_context(|| format!("failed to save WebP to {}", path.display()))?;
-        }
-        _ => {
-            use image::ImageEncoder as _;
-            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-            let file = std::fs::File::create(path)
-                .with_context(|| format!("failed to create PNG at {}", path.display()))?;
-            let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            let encoder =
-                PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
-            encoder
-                .write_image(
-                    img.as_raw(),
-                    img.width(),
-                    img.height(),
-                    image::ExtendedColorType::Rgba8,
-                )
-                .with_context(|| format!("failed to save PNG to {}", path.display()))?;
+enum SaveFormat {
+    Png,
+    Jpeg,
+    WebP,
+    Bmp,
+    Tiff,
+}
+
+fn composite_rgba_over_white(img: &RgbaImage) -> image::RgbImage {
+    let mut rgb = image::RgbImage::new(img.width(), img.height());
+    for (src_px, dst_px) in img
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_mut().as_chunks_mut::<3>().0.iter_mut())
+    {
+        let a = src_px[3] as u32;
+        if a == 255 {
+            dst_px[0] = src_px[0];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[2];
+        } else if a == 0 {
+            *dst_px = [255, 255, 255];
+        } else {
+            let inv = 255 - a;
+            dst_px[0] = ((src_px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+            dst_px[1] = ((src_px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+            dst_px[2] = ((src_px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
         }
     }
+    rgb
+}
+
+struct TempFileGuard(Option<std::path::PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn create_sibling_temp_file(target: &Path) -> Result<(std::fs::File, std::path::PathBuf)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image");
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create temp file near {}", target.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!(
+        "failed to allocate unique temp file near {}",
+        target.display()
+    )
+}
+
+/// Saves an `RgbaImage` to disk atomically via a sibling temporary file, inferring format from
+/// extension (PNG, JPG/JPEG, WebP, BMP, TIFF; default PNG when no extension is present).
+/// Uses buffered fast-compression PNG encoding for sub-100ms 4K screenshot saves.
+pub fn save_rgba(img: &RgbaImage, path: &Path) -> Result<()> {
+    use std::io::Write as _;
+
+    let format = match path.extension() {
+        None => SaveFormat::Png,
+        Some(os_ext) => {
+            let ext = os_ext
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("unsupported non-UTF-8 image extension"))?;
+            match ext.to_ascii_lowercase().as_str() {
+                "png" => SaveFormat::Png,
+                "jpg" | "jpeg" => SaveFormat::Jpeg,
+                "webp" => SaveFormat::WebP,
+                "bmp" => SaveFormat::Bmp,
+                "tif" | "tiff" => SaveFormat::Tiff,
+                other => anyhow::bail!("unsupported image format extension: .{other}"),
+            }
+        }
+    };
+
+    let (file, tmp_path) = create_sibling_temp_file(path)?;
+    let mut guard = TempFileGuard(Some(tmp_path.clone()));
+    {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        match format {
+            SaveFormat::Jpeg => {
+                let rgb = composite_rgba_over_white(img);
+                rgb.write_to(&mut writer, ImageFormat::Jpeg)
+                    .with_context(|| format!("failed to save JPEG to {}", path.display()))?;
+            }
+            SaveFormat::WebP => {
+                img.write_to(&mut writer, ImageFormat::WebP)
+                    .with_context(|| format!("failed to save WebP to {}", path.display()))?;
+            }
+            SaveFormat::Bmp => {
+                img.write_to(&mut writer, ImageFormat::Bmp)
+                    .with_context(|| format!("failed to save BMP to {}", path.display()))?;
+            }
+            SaveFormat::Tiff => {
+                img.write_to(&mut writer, ImageFormat::Tiff)
+                    .with_context(|| format!("failed to save TIFF to {}", path.display()))?;
+            }
+            SaveFormat::Png => {
+                use image::ImageEncoder as _;
+                use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                let encoder = PngEncoder::new_with_quality(
+                    &mut writer,
+                    CompressionType::Fast,
+                    FilterType::Sub,
+                );
+                encoder
+                    .write_image(
+                        img.as_raw(),
+                        img.width(),
+                        img.height(),
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .with_context(|| format!("failed to save PNG to {}", path.display()))?;
+            }
+        }
+        writer
+            .flush()
+            .with_context(|| format!("failed to flush image data for {}", path.display()))?;
+    }
+
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to commit saved image to {}", path.display()))?;
+    guard.0 = None;
     Ok(())
 }
 
@@ -703,6 +972,165 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn crop_fractional_dpi_retains_right_and_bottom_pixel() {
+        let src = RgbaImage::from_fn(30, 30, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let (cropped, ox, oy) = crop_rgba_with_origin(
+            &src,
+            Rect2D {
+                x: 10.7,
+                y: 10.7,
+                w: 10.7,
+                h: 10.7,
+            },
+        )
+        .unwrap();
+        assert_eq!((ox, oy), (10, 10));
+        // Right/bottom edge is 21.4 -> ceil 22 -> width/height must be 12 (pixels 10..=21).
+        assert_eq!(cropped.dimensions(), (12, 12));
+        assert_eq!(cropped.get_pixel(11, 11).0, [21, 21, 0, 255]);
+    }
+
+    #[test]
+    fn build_snap_rects_handles_extreme_i32_coordinates_without_overflow() {
+        let rects = build_snap_rects(
+            i32::MAX,
+            i32::MAX,
+            1920,
+            1080,
+            &[(i32::MIN, i32::MIN, 500, 500)],
+        );
+        assert!(rects.is_empty());
+    }
+
+    #[test]
+    fn save_rgba_supports_formats_composites_jpeg_white_and_rejects_unknown_ext() {
+        let dir = std::env::temp_dir().join(format!("suntools_save_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut img = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+
+        // JPEG composites transparent pixels over white instead of turning them black.
+        let jpg_path = dir.join("out.jpg");
+        save_rgba(&img, &jpg_path).unwrap();
+        let reloaded = image::open(&jpg_path).unwrap().to_rgb8();
+        let bg_px = reloaded.get_pixel(3, 3).0;
+        assert!(
+            bg_px[0] > 240 && bg_px[1] > 240 && bg_px[2] > 240,
+            "expected white background in JPEG, got {bg_px:?}"
+        );
+
+        // Explicit BMP, TIFF, WebP, PNG, and overwrite succeed.
+        for name in ["out.bmp", "out.tiff", "out.webp", "out.png"] {
+            let p = dir.join(name);
+            save_rgba(&img, &p).unwrap();
+            save_rgba(&img, &p).unwrap();
+            assert!(image::open(&p).is_ok(), "failed to re-open {name}");
+        }
+
+        // Unknown extension returns an error instead of silently writing PNG bytes.
+        let bad = dir.join("out.unknown_fmt");
+        assert!(save_rgba(&img, &bad).is_err());
+        assert!(!bad.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_text_card_measures_wide_ascii_and_preserves_28_line_padding() {
+        let Ok(_) = annotate::system_fonts() else {
+            return;
+        };
+        let wide = "W".repeat(80);
+        let card_wide = render_text_card_rgba(&wide, false).unwrap();
+        assert!(card_wide.width() <= 680);
+        // Must have wrapped into >= 2 lines so height > single-line minimum (80px).
+        assert!(card_wide.height() >= 80);
+
+        let lines_28 = (1..=28)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let card_28 = render_text_card_rgba(&lines_28, true).unwrap();
+        // 28 * 28 + 20 * 2 = 824px (no clipping at 820px).
+        assert_eq!(card_28.height(), 824);
+
+        let lines_35 = (1..=35)
+            .map(|i| format!("Line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let card_35 = render_text_card_rgba(&lines_35, true).unwrap();
+        assert_eq!(card_35.height(), 824);
+    }
+
+    #[test]
+    fn qr_fallbacks_decode_tight_crop_inverted_and_white_on_transparent() {
+        // ISO/IEC 18004 Annex I Version 1-M QR matrix encoding "01234567" (21x21).
+        const QR_ANNEX_I: [&str; 21] = [
+            "#######..#.##.#######",
+            "#.....#..####.#.....#",
+            "#.###.#.#.....#.###.#",
+            "#.###.#.##....#.###.#",
+            "#.###.#.#.###.#.###.#",
+            "#.....#.#...#.#.....#",
+            "#######.#.#.#.#######",
+            "........#..##........",
+            "#.#####..#..#.#####..",
+            "...#.#.##.#.#..#.##..",
+            "..#...##.#.#.#..#####",
+            "....#....#.....####..",
+            "...######..#.#..#....",
+            "........#.#####..##..",
+            "#######..##.#.##.....",
+            "#.....#.#.#####...#.#",
+            "#.###.#.#...#..#.##..",
+            "#.###.#.##..#..#.....",
+            "#.###.#.#.##.#..#.#..",
+            "#.....#........##.##.",
+            "#######.####.#..#.#..",
+        ];
+        let scale = 4u32;
+        let render = |dark_px: [u8; 4], light_px: [u8; 4], margin_modules: u32| {
+            let dim = (21 + margin_modules * 2) * scale;
+            RgbaImage::from_fn(dim, dim, |x, y| {
+                let mx = x / scale;
+                let my = y / scale;
+                if mx < margin_modules
+                    || my < margin_modules
+                    || mx >= margin_modules + 21
+                    || my >= margin_modules + 21
+                {
+                    return image::Rgba(light_px);
+                }
+                let row = QR_ANNEX_I[(my - margin_modules) as usize].as_bytes();
+                if row[(mx - margin_modules) as usize] == b'#' {
+                    image::Rgba(dark_px)
+                } else {
+                    image::Rgba(light_px)
+                }
+            })
+        };
+
+        // 1. Tightly cropped black-on-white (0px quiet zone) -> quiet-zone fallback.
+        let tight = render([0, 0, 0, 255], [255, 255, 255, 255], 0);
+        assert_eq!(decode_qr(&tight).as_deref(), Some("01234567"));
+
+        // 2. Inverted dark-mode QR (light modules on dark background, with & without quiet zone).
+        let inverted = render([245, 245, 245, 255], [20, 20, 24, 255], 4);
+        assert_eq!(decode_qr(&inverted).as_deref(), Some("01234567"));
+        let inverted_tight = render([245, 245, 245, 255], [20, 20, 24, 255], 0);
+        assert_eq!(decode_qr(&inverted_tight).as_deref(), Some("01234567"));
+
+        // 3. White modules on fully transparent background PNG (with & without quiet zone).
+        let white_transparent = render([255, 255, 255, 255], [0, 0, 0, 0], 4);
+        assert_eq!(decode_qr(&white_transparent).as_deref(), Some("01234567"));
+        let white_transparent_tight = render([255, 255, 255, 255], [0, 0, 0, 0], 0);
+        assert_eq!(
+            decode_qr(&white_transparent_tight).as_deref(),
+            Some("01234567")
         );
     }
 }

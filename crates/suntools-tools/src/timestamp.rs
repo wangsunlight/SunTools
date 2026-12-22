@@ -28,23 +28,28 @@ impl TimestampSnapshot {
 
     /// Use the coarsest unit that still describes the exact instant.
     pub fn unix_value(&self) -> (String, &'static str) {
-        let unit = if self.subsec_nanos == 0 {
+        let extra_secs = i64::from(self.subsec_nanos / 1_000_000_000);
+        let subsec_nanos = self.subsec_nanos % 1_000_000_000;
+        let seconds = self.seconds.saturating_add(extra_secs);
+        let unit = if subsec_nanos == 0 {
             SECONDS
-        } else if !self.has_submillis() {
+        } else if subsec_nanos.is_multiple_of(1_000_000) {
             MILLIS
-        } else if self.subsec_nanos.is_multiple_of(1_000) {
+        } else if subsec_nanos.is_multiple_of(1_000) {
             MICROS
         } else {
             NANOS
         };
-        let ticks = i128::from(self.seconds) * unit.per_second
-            + i128::from(self.subsec_nanos) / (NANOS.per_second / unit.per_second);
+        let ticks = i128::from(seconds) * unit.per_second
+            + i128::from(subsec_nanos) / (NANOS.per_second / unit.per_second);
         (unit.format(ticks), unit.label)
     }
 
     pub fn shifted_seconds(&self, offset: i64) -> Option<Self> {
-        let secs = self.seconds.checked_add(offset)?;
-        DateTime::from_timestamp(secs, self.subsec_nanos).map(snapshot_from_utc)
+        let extra_secs = i64::from(self.subsec_nanos / 1_000_000_000);
+        let subsec_nanos = self.subsec_nanos % 1_000_000_000;
+        let secs = self.seconds.checked_add(extra_secs)?.checked_add(offset)?;
+        DateTime::from_timestamp(secs, subsec_nanos).map(snapshot_from_utc)
     }
 }
 
@@ -150,7 +155,7 @@ pub fn parse_unix_timestamp(raw: &str) -> Option<std::result::Result<TimestampSn
     )
 }
 
-/// Keep short bare numbers out of automatic suggestions.
+/// Keep short bare numbers and zero-padded IDs out of automatic suggestions.
 pub fn inline_timestamp(s: &str) -> Option<(TimestampSnapshot, &'static str)> {
     let s = s.trim();
     if s.len() > 32 {
@@ -158,8 +163,13 @@ pub fn inline_timestamp(s: &str) -> Option<(TimestampSnapshot, &'static str)> {
     }
     let (number, unit) = unix_parts(s)?;
     let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
-    if number == s && !matches!(digits.len(), 10 | 13 | 16 | 19) {
-        return None;
+    if number == s {
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        if !matches!(digits.len(), 10 | 13 | 16 | 19) {
+            return None;
+        }
     }
     Some((unit.parse(number)?, unit.label))
 }
@@ -185,9 +195,23 @@ pub fn relative_time_zh(target_secs: i64, now_secs: i64) -> String {
     } else if abs < 86_400 * 30 {
         format!("{} 天{suffix}", abs / 86_400)
     } else if abs < 86_400 * 365 {
-        format!("{} 个月{suffix}", abs / (86_400 * 30))
+        let months = ((u128::from(abs) * 12) / (86_400 * 365)).clamp(1, 11);
+        format!("{months} 个月{suffix}")
     } else {
         format!("{} 年{suffix}", abs / (86_400 * 365))
+    }
+}
+
+fn strip_ascii_utc_suffix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let split = bytes.len() - 3;
+    if bytes[split..].eq_ignore_ascii_case(b"utc") && bytes[split - 1].is_ascii_whitespace() {
+        Some(s[..split - 1].trim_end())
+    } else {
+        None
     }
 }
 
@@ -196,41 +220,64 @@ pub fn parse_date_string(input: &str) -> Result<TimestampSnapshot> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(snapshot_from_utc(dt.with_timezone(&Utc)));
     }
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %:z") {
-        return Ok(snapshot_from_utc(dt.with_timezone(&Utc)));
+    for tz_fmt in [
+        "%Y-%m-%d %H:%M:%S%.f %:z",
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M %:z",
+        "%Y-%m-%d %H:%M %z",
+        "%Y/%m/%d %H:%M:%S%.f %:z",
+        "%Y/%m/%d %H:%M:%S%.f %z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, tz_fmt) {
+            return Ok(snapshot_from_utc(dt.with_timezone(&Utc)));
+        }
     }
-    if let Some(text) = s.strip_suffix(" UTC")
-        && let Ok(dt) = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
-    {
-        return Ok(snapshot_from_utc(dt.and_utc()));
+    if let Some(text) = strip_ascii_utc_suffix(s) {
+        for utc_fmt in [
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%d %H:%M",
+            "%Y/%m/%d %H:%M:%S%.f",
+            "%Y/%m/%d %H:%M",
+        ] {
+            if let Ok(dt) = NaiveDateTime::parse_from_str(text, utc_fmt) {
+                return Ok(snapshot_from_utc(dt.and_utc()));
+            }
+        }
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
         return Ok(snapshot_from_utc(dt.with_timezone(&Utc)));
     }
-    for fmt in [
+
+    const DATETIME_FORMATS: &[&str] = &[
         "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
-        "%Y/%m/%d %H:%M:%S",
-        "%Y-%m-%d",
-        "%Y/%m/%d",
-    ] {
+        "%Y/%m/%d %H:%M:%S%.f",
+        "%Y/%m/%d %H:%M",
+    ];
+    for fmt in DATETIME_FORMATS {
         if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
             let local = Local
                 .from_local_datetime(&naive)
                 .single()
                 .or_else(|| Local.from_local_datetime(&naive).earliest())
+                .or_else(|| Local.from_local_datetime(&naive).latest())
                 .context("无法解析本地时区时间")?;
             return Ok(snapshot_from_utc(local.with_timezone(&Utc)));
         }
+    }
+
+    const DATE_FORMATS: &[&str] = &["%Y-%m-%d", "%Y/%m/%d"];
+    for fmt in DATE_FORMATS {
         if let Ok(date) = chrono::NaiveDate::parse_from_str(s, fmt) {
             let naive = date.and_hms_opt(0, 0, 0).unwrap();
             let local = Local
                 .from_local_datetime(&naive)
                 .single()
                 .or_else(|| Local.from_local_datetime(&naive).earliest())
+                .or_else(|| Local.from_local_datetime(&naive).latest())
                 .or_else(|| {
                     let shifted = date.and_hms_opt(1, 0, 0)?;
                     Local.from_local_datetime(&shifted).earliest()
@@ -242,7 +289,22 @@ pub fn parse_date_string(input: &str) -> Result<TimestampSnapshot> {
     anyhow::bail!("无法识别的日期格式（支持 YYYY-MM-DD HH:MM:SS 或 RFC3339）")
 }
 
+fn normalize_leap_second(utc: DateTime<Utc>) -> DateTime<Utc> {
+    let nanos = utc.timestamp_subsec_nanos();
+    if nanos >= 1_000_000_000 {
+        let carry_secs = i64::from(nanos / 1_000_000_000);
+        let rem_nanos = nanos % 1_000_000_000;
+        if let Some(secs) = utc.timestamp().checked_add(carry_secs)
+            && let Some(normalized) = DateTime::from_timestamp(secs, rem_nanos)
+        {
+            return normalized;
+        }
+    }
+    utc
+}
+
 fn snapshot_from_utc(utc: DateTime<Utc>) -> TimestampSnapshot {
+    let utc = normalize_leap_second(utc);
     let local = utc.with_timezone(&Local);
     TimestampSnapshot {
         seconds: utc.timestamp(),
@@ -252,6 +314,20 @@ fn snapshot_from_utc(utc: DateTime<Utc>) -> TimestampSnapshot {
         utc_str: utc.format("%Y-%m-%d %H:%M:%S%.f UTC").to_string(),
         rfc3339: (0..=9999).contains(&utc.year()).then(|| utc.to_rfc3339()),
     }
+}
+
+fn looks_like_date_candidate(s: &str) -> bool {
+    if !(8..=48).contains(&s.len()) {
+        return false;
+    }
+    let first = s.as_bytes()[0];
+    if first.is_ascii_digit() || matches!(first, b'+' | b'-') {
+        return s.contains('-')
+            || s.contains('/')
+            || (first.is_ascii_digit() && s.contains(':') && s.contains(' '));
+    }
+    // RFC 2822 strings such as "Tue, 14 Nov 2023 22:13:20 +0000".
+    first.is_ascii_alphabetic() && s.contains(',') && s.contains(':')
 }
 
 pub struct TimestampProvider {
@@ -328,10 +404,8 @@ impl ToolProvider for TimestampProvider {
             }];
         }
 
-        // Date string like `2026-12-18` or `2026-12-18 09:30:00` or RFC 3339.
-        if (8..=40).contains(&s.len())
-            && s.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            && (s.contains('-') || s.contains('/'))
+        // Date string like `2026-12-18`, `2026-12-18 09:30:00`, RFC 3339, RFC 2822, or extended years.
+        if looks_like_date_candidate(s)
             && let Ok(snap) = parse_date_string(s)
         {
             let (value, unit) = snap.unix_value();
@@ -488,5 +562,61 @@ mod tests {
         assert!(parse_date_string("2026-12-18T10:30:00").is_ok());
         assert!(parse_date_string("2026-12-18T10:30:00.500").is_ok());
         assert!(parse_date_string("2026-12-18").is_ok());
+    }
+
+    #[test]
+    fn normalizes_leap_second_and_rejects_zero_padded_bare_numbers() {
+        let leap = parse_date_string("2016-12-31T23:59:60Z").unwrap();
+        assert_eq!(leap.seconds, 1_483_228_800);
+        assert_eq!(leap.unix_value(), ("1483228800".into(), "秒"));
+        let shifted = leap.shifted_seconds(3600).unwrap();
+        assert_eq!(shifted.utc_str, "2017-01-01 01:00:00 UTC");
+
+        // Bare zero-padded numbers must not hijack launcher suggestions.
+        for padded in ["0000000001", "0000000000001", "+0000000001", "-0000000001"] {
+            assert!(inline_timestamp(padded).is_none(), "{padded}");
+        }
+        // Explicit unit suffix still works for 0s.
+        assert_eq!(inline_timestamp("0s").unwrap().0.seconds, 0);
+    }
+
+    #[test]
+    fn parses_extended_formats_rfc2822_in_query_and_smooth_relative_months() {
+        let p = TimestampProvider::new();
+        // RFC 2822 query
+        let rfc2822 = p.query(&SearchQuery::new("Tue, 14 Nov 2023 22:13:20 +0000"));
+        assert_eq!(rfc2822.len(), 1);
+        assert_eq!(rfc2822[0].title, "1700000000");
+
+        // Negative & 5-digit years in query
+        let neg_year = p.query(&SearchQuery::new("-0001-12-31 23:59:59 UTC"));
+        assert_eq!(neg_year.len(), 1);
+        assert_eq!(neg_year[0].title, "-62167219201");
+        let five_digit = p.query(&SearchQuery::new("+10000-01-01 00:00:00 UTC"));
+        assert_eq!(five_digit.len(), 1);
+        assert_eq!(five_digit[0].title, "253402300800s");
+
+        // Lowercase utc, %z offset without colon, T-HH:MM, and slash HH:MM
+        assert_eq!(
+            parse_date_string("2023-11-14 22:13:20 utc")
+                .unwrap()
+                .seconds,
+            1_700_000_000
+        );
+        assert_eq!(
+            parse_date_string("2023-11-14 22:13:20 +0000")
+                .unwrap()
+                .seconds,
+            1_700_000_000
+        );
+        assert!(parse_date_string("2026-12-18T10:30").is_ok());
+        assert!(parse_date_string("2026/12/18 10:30").is_ok());
+
+        // Relative time smoothly avoids "12 个月前/后" in 360-364 day range.
+        for days in 360..=364 {
+            assert_eq!(relative_time_zh(0, 86_400 * days), "11 个月前");
+            assert_eq!(relative_time_zh(86_400 * days, 0), "11 个月后");
+        }
+        assert_eq!(relative_time_zh(0, 86_400 * 365), "1 年前");
     }
 }

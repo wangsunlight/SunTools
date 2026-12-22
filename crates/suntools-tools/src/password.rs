@@ -44,13 +44,16 @@ impl PasswordOptions {
         for (index, (enabled, chars)) in groups.into_iter().enumerate() {
             if enabled {
                 let flag = 1u8 << index;
-                required |= flag;
+                let before = alphabet.len();
                 alphabet.extend(
                     chars
                         .chars()
                         .filter(|&ch| !self.exclude_similar || !SIMILAR.contains(ch))
                         .map(|ch| (ch, flag)),
                 );
+                if alphabet.len() > before {
+                    required |= flag;
+                }
             }
         }
         if alphabet.is_empty() {
@@ -61,7 +64,6 @@ impl PasswordOptions {
         let mut value = String::with_capacity(length);
         loop {
             let mut present = 0;
-            value.clear();
             for _ in 0..length {
                 let (ch, flag) = alphabet[rng.random_range(0..alphabet.len())];
                 value.push(ch);
@@ -70,6 +72,7 @@ impl PasswordOptions {
             if present == required {
                 return Some(value);
             }
+            crate::crypto_tool::wipe_string(&mut value);
         }
     }
 }

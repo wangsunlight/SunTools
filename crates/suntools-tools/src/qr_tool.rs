@@ -61,6 +61,26 @@ impl QrToolProvider {
     }
 }
 
+fn preview_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars * 4));
+    let mut truncated = false;
+    for (count, ch) in s.chars().enumerate() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
 impl ToolProvider for QrToolProvider {
     fn manifest(&self) -> &PluginManifest {
         &self.manifest
@@ -75,7 +95,7 @@ impl ToolProvider for QrToolProvider {
         } else if trimmed.len() <= 1024 && query.is_url() {
             // Also offer QR preview as secondary item for URLs.
             return vec![SearchItem {
-                id: format!("qr:url:{trimmed}"),
+                id: "qr:url".into(),
                 plugin_id: "builtin.qr".into(),
                 feature_code: "qr.generate".into(),
                 kind: ItemKind::Inline,
@@ -94,12 +114,12 @@ impl ToolProvider for QrToolProvider {
             return Vec::new();
         }
         vec![SearchItem {
-            id: format!("qr:text:{rest}"),
+            id: "qr:text".into(),
             plugin_id: "builtin.qr".into(),
             feature_code: "qr.generate".into(),
             kind: ItemKind::Inline,
             title: "生成二维码".into(),
-            subtitle: Some(format!("{rest} · 回车复制二维码图片")),
+            subtitle: Some(format!("{} · 回车复制二维码图片", preview_text(rest, 60))),
             icon: Some("qr-code".into()),
             icon_path: None,
             score: 2520.0,
@@ -158,5 +178,22 @@ mod tests {
         assert!(p.query(&SearchQuery::new("qrhello")).is_empty());
         assert!(p.query(&SearchQuery::new("qr")).is_empty());
         assert!(p.query(&SearchQuery::new("query something")).is_empty());
+    }
+
+    #[test]
+    fn uses_fixed_ids_and_truncates_long_subtitle_preview() {
+        let p = QrToolProvider::new();
+        let url_rows = p.query(&SearchQuery::new("https://example.org/secret?token=123"));
+        assert_eq!(url_rows[0].id, "qr:url");
+
+        let long_text = "中".repeat(200);
+        let q = format!("qr {long_text}");
+        let rows = p.query(&SearchQuery::new(&q));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "qr:text");
+        assert_eq!(rows[0].payload["qr_text"], long_text);
+        let sub = rows[0].subtitle.as_deref().unwrap();
+        assert!(sub.contains('…'));
+        assert!(sub.chars().count() < 100);
     }
 }
