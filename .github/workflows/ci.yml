@@ -59,8 +59,10 @@ jobs:
           '@ | python -
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          # Keep in sync with rust-toolchain.toml
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Rust cache
@@ -71,7 +73,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Check default features build (without ui-tests)
-        run: cargo check --workspace --locked --bins
+        run: cargo check --workspace --locked --all-targets
 
       - name: Clippy
         run: cargo clippy --workspace --locked --all-targets --features suntools-app/ui-tests -- -D warnings

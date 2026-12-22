@@ -12,7 +12,7 @@
   <key>LSUIElement</key>
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>SunTools 需要「屏幕录制」权限以进行截屏、屏幕取色和 OCR。</string>
+  <string>SunTools 需要「屏幕录制」权限以进行截屏、二维码识别和 OCR。</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>SunTools 需要「自动化」权限以执行锁屏、切换深浅色模式、清空废纸篓、重启与关机等系统快捷命令。</string>
   <key>NSHighResolutionCapable</key>

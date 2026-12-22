@@ -204,7 +204,7 @@
 | 参数 | 说明 |
 | :--- | :--- |
 | `--silent` | 静默启动到系统托盘（开机自启默认附加） |
-| `--open=<tool>` | 直接打开指定工具，支持 `json`、`qr`、`password`、`ip`、`crypto`、`hash`、`cipher`、`jwt`、`timestamp`、`settings` |
+| `--open=<tool>` | 直接打开指定工具，支持 `json`、`qr`（`qrcode`）、`password`（`pwd`）、`ip`、`crypto`、`hash`、`cipher`、`jwt`、`timestamp`（`ts`）、`settings`（`prefs`） |
 | `--theme=<mode>` | 临时指定外观主题：`light`、`dark`、`system` |
 | `--screenshot` | 启动并直接进入截图模式 |
 | `--settings` | 启动并打开独立设置窗口 |
@@ -214,7 +214,7 @@
 
 ### 环境要求
 
-- **Rust**：最新 `stable` 工具链（edition 2024，含 `rustfmt` 与 `clippy`）
+- **Rust**：`1.91+`（edition 2024，仓库根目录已通过 `rust-toolchain.toml` 锁定工具链版本并包含 `rustfmt` 与 `clippy`）
 - **Windows**：Visual Studio C++ Build Tools（含 Windows SDK）
 - **macOS**：Xcode Command Line Tools（macOS 12.0+）
 

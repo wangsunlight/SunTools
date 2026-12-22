@@ -132,7 +132,7 @@ Type directly in the launcher for instant results:
 - **Generators**: `uuid`, `uuid7`, `nanoid [length]`, or `pwd [length]` — press Enter to copy.
 - **Color Converter**: `#HEX`, `rgb()`, or `hsl()` with instant conversion and nearest Tailwind color token.
 - **[QR generator](./docs/images/qr-workspace.png)** Enter text or a URL to preview a QR code, copy the image or save a PNG. For quick previews, enter `qr <text>` in the launcher.
-- **[QR image reader](./docs/images/qr-scan.png)** Search for `qrscan` or open the QR tool’s image tab. Click “截图识别”, drag around a QR code on screen and release to see the result. Press `Esc` or right-click to cancel and keep the previous result. You can also choose a file, drop an image or paste a screenshot with `Ctrl/Cmd + V`. Decoding runs locally. Use the arrows to switch between codes, then select text or copy the full result.
+- **[QR image reader](./docs/images/qr-scan.png)** Search for `qrscan` or open the QR tool’s image tab. Click **Capture & Scan**, drag around a QR code on screen and release to see the result. Press `Esc` or right-click to cancel and keep the previous result. You can also choose a file, drop an image or paste a screenshot with `Ctrl/Cmd + V`. Decoding runs locally. Use the arrows to switch between codes, then select text or copy the full result.
 - **[Password generator](./docs/images/password.png)** Search for `password` or open the tool from the sidebar. Choose 6 to 128 characters (16 by default), include uppercase letters, lowercase letters, digits or symbols, and optionally exclude similar characters. Changing an option generates a new password. Copy it before leaving the page. The tool keeps no password history.
 - **Quick conversions and system commands** Calculate expressions, convert units and number bases, or run actions like lock, sleep, empty trash and toggle dark mode. For an expression that looks like a date, use the `calc` prefix. For example, `calc 1000/10/2` returns `50`. The calculator keeps fractions exact during arithmetic and labels rounded results as approximate. Enter `0b1010`, `0o12` or `0xA` to get decimal `10`.
 - Restart, shutdown and emptying the trash require confirmation. Release `Enter` and press it again within five seconds. Pressing `Esc`, switching results or losing window focus cancels confirmation.
@@ -204,7 +204,7 @@ If SunTools is running, it receives `--settings`, `--screenshot` and `--open` re
 | Flag | Description |
 | :--- | :--- |
 | `--silent` | Start minimized to the system tray (used by auto-start) |
-| `--open=<tool>` | Launch directly into `json`, `qr`, `password`, `ip`, `crypto`, `hash`, `cipher`, `jwt`, `timestamp`, or `settings` |
+| `--open=<tool>` | Launch directly into `json`, `qr` (`qrcode`), `password` (`pwd`), `ip`, `crypto`, `hash`, `cipher`, `jwt`, `timestamp` (`ts`), or `settings` (`prefs`) |
 | `--theme=<mode>` | Override theme (`light`, `dark`, `system`) |
 | `--screenshot` | Launch straight into screenshot mode |
 | `--settings` | Open the standalone Settings window |
@@ -214,7 +214,7 @@ If SunTools is running, it receives `--settings`, `--screenshot` and `--open` re
 
 ### Prerequisites
 
-- **Rust**: Latest `stable` toolchain (edition 2024, with `rustfmt` and `clippy`)
+- **Rust**: `1.91+` (edition 2024; exact toolchain and `rustfmt`/`clippy` components are pinned in `rust-toolchain.toml`)
 - **Windows**: Visual Studio C++ Build Tools (with Windows SDK)
 - **macOS**: Xcode Command Line Tools (macOS 12.0+)
 
