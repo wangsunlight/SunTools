@@ -22,7 +22,11 @@ const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Per-chunk idle read timeout applied to blocking download reads (no hard total duration cap so
+/// slow connections keep making progress, while stalled sockets fail within 30s).
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const STALE_INSTALLER_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const STALE_PART_AGE: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +67,7 @@ pub enum UpdateStatus {
     ReadyToInstall {
         info: ReleaseInfo,
         path: PathBuf,
+        expected_sha256: String,
     },
     Error(String),
 }
@@ -87,10 +92,17 @@ impl UpdateStatus {
 }
 
 #[derive(Default)]
+struct ReleaseEtagCache {
+    etag: Option<String>,
+    cached: Option<Option<ReleaseInfo>>,
+}
+
+#[derive(Default)]
 struct UpdateInner {
     status: UpdateStatus,
     generation: u64,
     last_events_tx: Option<Sender<AppEvent>>,
+    etag_cache: ReleaseEtagCache,
 }
 
 /// Coordinates background update checks and verified installer downloads.
@@ -156,7 +168,7 @@ impl UpdateManager {
     /// Starts a background check against GitHub Releases. When `silent` is true (e.g. on startup),
     /// it only runs while status is `Idle` and leaves status unchanged on transient network errors.
     pub fn check(&self, events_tx: Sender<AppEvent>, silent: bool) {
-        let (token, prev_status) = {
+        let (token, prev_status, cached_etag, cached_release) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if silent {
                 if !matches!(guard.status, UpdateStatus::Idle) {
@@ -171,7 +183,12 @@ impl UpdateManager {
             if !silent {
                 guard.status = UpdateStatus::Checking;
             }
-            (guard.generation, prev)
+            (
+                guard.generation,
+                prev,
+                guard.etag_cache.etag.clone(),
+                guard.etag_cache.cached.clone(),
+            )
         };
         if !silent {
             let _ = events_tx.try_send(AppEvent::UpdateStatusChanged);
@@ -180,24 +197,64 @@ impl UpdateManager {
         let tx_for_err = events_tx.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("suntools-update-check".into())
-            .spawn(move || match fetch_latest_release() {
-                Ok(Some(info)) => {
-                    tracing::info!("update available: v{} ({})", info.version, info.tag);
-                    mgr.set_if_current(token, UpdateStatus::Available(info), &events_tx);
-                }
-                Ok(None) => {
-                    let checked_at = Local::now().format("%H:%M").to_string();
-                    mgr.set_if_current(token, UpdateStatus::UpToDate { checked_at }, &events_tx);
-                }
-                Err(err) => {
-                    if silent {
-                        tracing::debug!("silent update check failed: {err:#}");
-                    } else {
-                        tracing::warn!("update check failed: {err:#}");
-                        mgr.set_if_current(token, UpdateStatus::Error(err.to_string()), &events_tx);
+            .spawn(
+                move || match fetch_latest_release(cached_etag.as_deref(), cached_release) {
+                    Ok(FetchLatestResult::Updated { release, etag }) => {
+                        {
+                            let mut guard = mgr.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.etag_cache.etag = etag;
+                            guard.etag_cache.cached = Some(release.clone());
+                        }
+                        match release {
+                            Some(info) => {
+                                tracing::info!(
+                                    "update available: v{} ({})",
+                                    info.version,
+                                    info.tag
+                                );
+                                mgr.set_if_current(
+                                    token,
+                                    UpdateStatus::Available(info),
+                                    &events_tx,
+                                );
+                            }
+                            None => {
+                                let checked_at = Local::now().format("%H:%M").to_string();
+                                mgr.set_if_current(
+                                    token,
+                                    UpdateStatus::UpToDate { checked_at },
+                                    &events_tx,
+                                );
+                            }
+                        }
                     }
-                }
-            })
+                    Ok(FetchLatestResult::NotModified(release)) => match release {
+                        Some(info) => {
+                            mgr.set_if_current(token, UpdateStatus::Available(info), &events_tx);
+                        }
+                        None => {
+                            let checked_at = Local::now().format("%H:%M").to_string();
+                            mgr.set_if_current(
+                                token,
+                                UpdateStatus::UpToDate { checked_at },
+                                &events_tx,
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        if silent {
+                            tracing::debug!("silent update check failed: {err:#}");
+                        } else {
+                            tracing::warn!("update check failed: {err:#}");
+                            mgr.set_if_current(
+                                token,
+                                UpdateStatus::Error(err.to_string()),
+                                &events_tx,
+                            );
+                        }
+                    }
+                },
+            )
         {
             tracing::warn!("failed to spawn update check thread: {err}");
             let fallback = if silent {
@@ -264,10 +321,17 @@ impl UpdateManager {
             .name("suntools-update-download".into())
             .spawn(
                 move || match mgr.run_download(token, &info, &asset, &updates_dir, &events_tx) {
-                    Ok(DownloadOutcome::Ready(path)) => {
+                    Ok(DownloadOutcome::Ready {
+                        path,
+                        expected_sha256,
+                    }) => {
                         mgr.set_if_current(
                             token,
-                            UpdateStatus::ReadyToInstall { info, path },
+                            UpdateStatus::ReadyToInstall {
+                                info,
+                                path,
+                                expected_sha256,
+                            },
                             &events_tx,
                         );
                     }
@@ -320,6 +384,7 @@ impl UpdateManager {
         fs::create_dir_all(updates_dir).context("无法创建更新缓存目录")?;
         let final_path = updates_dir.join(&filename);
         let part_path = updates_dir.join(format!("{filename}.{token}.part"));
+        cleanup_updates_dir_inner(updates_dir, Some(&filename), false);
 
         let sums_url = info
             .checksums_url
@@ -337,7 +402,10 @@ impl UpdateManager {
         if final_path.is_file()
             && sha256_file(&final_path).is_ok_and(|actual| actual == expected_sha)
         {
-            return Ok(DownloadOutcome::Ready(final_path));
+            return Ok(DownloadOutcome::Ready {
+                path: final_path,
+                expected_sha256: expected_sha,
+            });
         }
 
         if self.is_cancelled(token) {
@@ -345,9 +413,11 @@ impl UpdateManager {
         }
 
         let client = shared_client()?;
+        // Do NOT set a hard total request `.timeout(...)` on the download request: `shared_client`
+        // configures a 30s per-read timeout so slow connections keep streaming while stalled sockets
+        // fail promptly.
         let mut resp = client
             .get(&asset.download_url)
-            .timeout(DOWNLOAD_TIMEOUT)
             .send()
             .map_err(friendly_request_error)?;
         if !resp.status().is_success() {
@@ -449,12 +519,136 @@ fn finish_download(
         fs::remove_file(&destination).context("无法替换旧安装包")?;
     }
     fs::rename(part, &destination).context("保存安装包失败")?;
-    Ok(DownloadOutcome::Ready(destination))
+    Ok(DownloadOutcome::Ready {
+        path: destination,
+        expected_sha256: expected.to_string(),
+    })
 }
 
 enum DownloadOutcome {
-    Ready(PathBuf),
+    Ready {
+        path: PathBuf,
+        expected_sha256: String,
+    },
     Cancelled,
+}
+
+/// Removes leftover `.part` files and outdated installer packages from `updates_dir`.
+/// Safe to invoke once on startup before any download begins.
+pub fn cleanup_stale_files(updates_dir: &Path) {
+    cleanup_updates_dir_inner(updates_dir, None, true);
+}
+
+fn cleanup_updates_dir_inner(updates_dir: &Path, keep_filename: Option<&str>, startup: bool) {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if keep_filename.is_some_and(|keep| name_str == keep) {
+            continue;
+        }
+        let path = entry.path();
+        let age = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| now.duration_since(mtime).ok());
+        let is_part = name_str.ends_with(".part");
+        let should_remove = if is_part {
+            startup || age.is_some_and(|d| d >= STALE_PART_AGE)
+        } else if keep_filename.is_some() {
+            // Before starting a new download, prune older cached packages of previous versions.
+            true
+        } else {
+            age.is_some_and(|d| d >= STALE_INSTALLER_AGE)
+        };
+        if should_remove {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Re-verifies an installer's canonical location (must reside inside `updates_dir`) and SHA-256
+/// digest right before execution to guard against TOCTOU replacement.
+pub fn verify_installer_before_launch(
+    path: &Path,
+    expected_sha256: &str,
+    updates_dir: &Path,
+) -> Result<PathBuf> {
+    let expected = expected_sha256.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("缺少有效的 SHA-256 校验值，已拒绝执行");
+    }
+    let meta = fs::symlink_metadata(path).context("找不到已下载的安装包")?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("安装包路径无效或为符号链接，已拒绝执行");
+    }
+    let canon_dir = fs::canonicalize(updates_dir).context("更新缓存目录无效")?;
+    let canon_path = fs::canonicalize(path).context("无法解析安装包真实路径")?;
+    if !canon_path.starts_with(&canon_dir) {
+        bail!("安装包不在更新缓存目录内，已拒绝执行");
+    }
+    let actual = sha256_file(&canon_path).context("安装前重新校验 SHA-256 失败")?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("安装前二次校验失败：文件 SHA-256 不匹配，已拒绝执行");
+    }
+    Ok(canon_path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallPreparation {
+    /// Windows executable installer verified; caller should release tray/hotkeys/single-instance
+    /// locks and then call `launch_installer` before quitting.
+    QuitAndLaunch(PathBuf),
+    /// Portable zip or macOS DMG already opened/revealed in the OS; keep SunTools running.
+    OpenedExternally,
+}
+
+/// Verifies the installer in a background thread and either opens non-quitting packages (`.zip`/DMG)
+/// immediately or returns `InstallPreparation::QuitAndLaunch` for Windows in-place installers so
+/// the main loop can release file locks before launching NSIS.
+pub fn prepare_installer_launch(
+    path: &Path,
+    expected_sha256: &str,
+    updates_dir: &Path,
+) -> Result<InstallPreparation> {
+    let verified = verify_installer_before_launch(path, expected_sha256, updates_dir)?;
+    let ext = verified
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "zip" {
+        suntools_platform::reveal_in_file_manager(&verified)?;
+        return Ok(InstallPreparation::OpenedExternally);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Ok(InstallPreparation::QuitAndLaunch(verified))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let target = verified.to_string_lossy();
+        suntools_platform::open_target(&target).context("无法打开 DMG 安装包")?;
+        Ok(InstallPreparation::OpenedExternally)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        suntools_platform::reveal_in_file_manager(&verified)?;
+        Ok(InstallPreparation::OpenedExternally)
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -474,26 +668,24 @@ fn windows_installer_args(path: &Path) -> &'static [&'static str] {
     }
 }
 
-/// Opens or executes a verified update package. Returns `Ok(true)` when SunTools should quit
+/// Verifies and opens or executes an update package. Returns `Ok(true)` when SunTools should quit
 /// immediately so the launched installer can replace the running executable cleanly.
-pub fn launch_installer(path: &Path) -> Result<bool> {
-    if !path.is_file() {
-        bail!("找不到已下载的安装包");
-    }
-    let ext = path
+pub fn launch_installer(path: &Path, expected_sha256: &str, updates_dir: &Path) -> Result<bool> {
+    let verified = verify_installer_before_launch(path, expected_sha256, updates_dir)?;
+    let ext = verified
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if ext == "zip" {
-        suntools_platform::reveal_in_file_manager(path)?;
+        suntools_platform::reveal_in_file_manager(&verified)?;
         return Ok(false);
     }
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new(path)
-            .args(windows_installer_args(path))
+        std::process::Command::new(&verified)
+            .args(windows_installer_args(&verified))
             .spawn()
             .context("无法启动安装程序")?;
         Ok(true)
@@ -501,14 +693,14 @@ pub fn launch_installer(path: &Path) -> Result<bool> {
 
     #[cfg(target_os = "macos")]
     {
-        let target = path.to_string_lossy();
+        let target = verified.to_string_lossy();
         suntools_platform::open_target(&target).context("无法打开 DMG 安装包")?;
         Ok(false)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        suntools_platform::reveal_in_file_manager(path)?;
+        suntools_platform::reveal_in_file_manager(&verified)?;
         Ok(false)
     }
 }
@@ -538,7 +730,8 @@ fn is_allowed_release_url(url: &str) -> bool {
 }
 
 // Lazily initialize and reuse a single TLS/HTTP connection pool for update checks and downloads.
-// Individual requests specify explicit timeouts (15s for metadata, 300s for installer downloads).
+// ClientBuilder::timeout applies per blocking operation (30s idle chunk read timeout with no hard
+// total duration cap for downloads), while metadata requests pass explicit 15s total timeouts.
 fn shared_client() -> Result<&'static Client> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -560,6 +753,7 @@ fn shared_client() -> Result<&'static Client> {
     let client = Client::builder()
         .user_agent(format!("SunTools/{CURRENT_VERSION}"))
         .connect_timeout(Duration::from_secs(12))
+        .timeout(DOWNLOAD_READ_TIMEOUT)
         .redirect(redirect_policy)
         .build()
         .context("无法初始化网络客户端")?;
@@ -576,17 +770,38 @@ fn friendly_request_error(err: reqwest::Error) -> anyhow::Error {
     }
 }
 
-fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
+enum FetchLatestResult {
+    Updated {
+        release: Option<ReleaseInfo>,
+        etag: Option<String>,
+    },
+    NotModified(Option<ReleaseInfo>),
+}
+
+fn fetch_latest_release(
+    etag: Option<&str>,
+    cached: Option<Option<ReleaseInfo>>,
+) -> Result<FetchLatestResult> {
     let client = shared_client()?;
-    let resp = client
+    let mut req = client
         .get(LATEST_RELEASE_API)
         .timeout(Duration::from_secs(15))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .map_err(friendly_request_error)?;
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req.send().map_err(friendly_request_error)?;
     let status = resp.status();
+    if status.as_u16() == 304
+        && let Some(prev) = cached
+    {
+        return Ok(FetchLatestResult::NotModified(prev));
+    }
     if status.as_u16() == 404 {
-        return Ok(None);
+        return Ok(FetchLatestResult::Updated {
+            release: None,
+            etag: None,
+        });
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         bail!("GitHub API 请求受限，请稍后重试或前往发布页");
@@ -594,6 +809,11 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
     if !status.is_success() {
         bail!("检查更新失败（HTTP {}）", status.as_u16());
     }
+    let next_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let mut raw = Vec::new();
     resp.take((MAX_API_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut raw)
@@ -602,12 +822,17 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>> {
         bail!("GitHub API 响应体积超出安全限制");
     }
     let body = String::from_utf8(raw).context("版本信息编码无效")?;
-    parse_latest_release(
+    let release = parse_latest_release_with_portable(
         &body,
         CURRENT_VERSION,
         std::env::consts::OS,
         std::env::consts::ARCH,
-    )
+        is_windows_portable_install(),
+    )?;
+    Ok(FetchLatestResult::Updated {
+        release,
+        etag: next_etag,
+    })
 }
 
 fn fetch_text_bounded(url: &str, max_bytes: usize) -> Result<String> {
@@ -730,10 +955,66 @@ pub fn safe_asset_filename(name: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Detects whether a Windows executable directory belongs to a portable installation rather than
+/// an NSIS setup installation (conservative fallback: treats directories without an NSIS
+/// `unins*.exe` uninstaller or with an explicit portable marker as portable).
+#[cfg(any(target_os = "windows", test))]
+fn detect_windows_portable_dir(exe_dir: &Path) -> bool {
+    if exe_dir.join(".portable").exists() || exe_dir.join("portable").exists() {
+        return true;
+    }
+    let has_uninstaller = fs::read_dir(exe_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if !ft.is_file() {
+                return false;
+            }
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            lower.starts_with("unins") && lower.ends_with(".exe")
+        });
+    !has_uninstaller
+}
+
+fn is_windows_portable_install() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(detect_windows_portable_dir))
+            .unwrap_or(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn is_x86_32_name(lower: &str) -> bool {
+    lower.contains("i686")
+        || lower.contains("i386")
+        || (lower.contains("x86") && !lower.contains("x86_64"))
+}
+
+#[cfg(test)]
 pub fn select_platform_asset(
     assets: &[ReleaseAsset],
     os: &str,
     arch: &str,
+) -> Option<ReleaseAsset> {
+    select_platform_asset_with_portable(assets, os, arch, false)
+}
+
+pub fn select_platform_asset_with_portable(
+    assets: &[ReleaseAsset],
+    os: &str,
+    arch: &str,
+    prefer_portable: bool,
 ) -> Option<ReleaseAsset> {
     let https_assets: Vec<&ReleaseAsset> = assets
         .iter()
@@ -749,6 +1030,17 @@ pub fn select_platform_asset(
     };
 
     match (os, arch) {
+        ("windows", "x86_64") if prefer_portable => {
+            find(&|n| n.ends_with("-portable.zip") && (n.contains("x64") || n.contains("x86_64")))
+                .or_else(|| {
+                    find(&|n| {
+                        n.ends_with("-portable.zip")
+                            && !n.contains("arm64")
+                            && !n.contains("aarch64")
+                            && !is_x86_32_name(n)
+                    })
+                })
+        }
         ("windows", "x86_64") => {
             find(&|n| n.ends_with("-setup.exe") && (n.contains("x64") || n.contains("x86_64")))
                 .or_else(|| {
@@ -756,7 +1048,7 @@ pub fn select_platform_asset(
                         n.ends_with("-setup.exe")
                             && !n.contains("arm64")
                             && !n.contains("aarch64")
-                            && !n.contains("i686")
+                            && !is_x86_32_name(n)
                     })
                 })
                 .or_else(|| {
@@ -765,11 +1057,31 @@ pub fn select_platform_asset(
                     })
                 })
         }
+        ("windows", "aarch64") if prefer_portable => find(&|n| {
+            n.ends_with("-portable.zip") && (n.contains("arm64") || n.contains("aarch64"))
+        })
+        .or_else(|| {
+            find(&|n| {
+                n.ends_with("-portable.zip")
+                    && !n.contains("x64")
+                    && !n.contains("x86_64")
+                    && !is_x86_32_name(n)
+            })
+        }),
         ("windows", "aarch64") => {
             find(&|n| n.ends_with("-setup.exe") && (n.contains("arm64") || n.contains("aarch64")))
                 .or_else(|| {
                     find(&|n| {
-                        n.ends_with("-setup.exe") && !n.contains("x64") && !n.contains("x86_64")
+                        n.ends_with("-setup.exe")
+                            && !n.contains("x64")
+                            && !n.contains("x86_64")
+                            && !is_x86_32_name(n)
+                    })
+                })
+                .or_else(|| {
+                    find(&|n| {
+                        n.ends_with("-portable.zip")
+                            && (n.contains("arm64") || n.contains("aarch64"))
                     })
                 })
         }
@@ -791,8 +1103,16 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
             continue;
         }
         let mut parts = line.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim().trim_start_matches('*');
+        let Some(hash) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(rest) = parts
+            .next()
+            .map(|s| s.trim().trim_start_matches('*'))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         let file = rest.strip_prefix("./").unwrap_or(rest);
         if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && file == target {
             return Some(hash.to_ascii_lowercase());
@@ -871,11 +1191,22 @@ pub fn summarize_release_notes(body: &str, max_lines: usize, max_chars: usize) -
     lines.join("\n")
 }
 
+#[cfg(test)]
 pub fn parse_latest_release(
     raw_json: &str,
     current_version: &str,
     os: &str,
     arch: &str,
+) -> Result<Option<ReleaseInfo>> {
+    parse_latest_release_with_portable(raw_json, current_version, os, arch, false)
+}
+
+pub fn parse_latest_release_with_portable(
+    raw_json: &str,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+    prefer_portable: bool,
 ) -> Result<Option<ReleaseInfo>> {
     let rel: GithubRelease = serde_json::from_str(raw_json).context("解析版本 JSON 失败")?;
     if rel.draft || rel.prerelease {
@@ -904,7 +1235,7 @@ pub fn parse_latest_release(
         .map(|a| a.download_url.clone());
     let asset = checksums_url
         .as_ref()
-        .and_then(|_| select_platform_asset(&assets, os, arch));
+        .and_then(|_| select_platform_asset_with_portable(&assets, os, arch, prefer_portable));
     let html_url = if is_allowed_release_url(&rel.html_url) {
         rel.html_url
     } else {
@@ -1045,7 +1376,7 @@ mod tests {
         let expected =
             parse_sha256_for_asset(&format!("{digest}  fixture.bin"), "fixture.bin").unwrap();
         assert!(
-            matches!(finish_download(&part,final_file.clone(),&expected,&digest).unwrap(), DownloadOutcome::Ready(path) if path==final_file)
+            matches!(finish_download(&part, final_file.clone(), &expected, &digest).unwrap(), DownloadOutcome::Ready { path, expected_sha256 } if path == final_file && expected_sha256 == expected)
         );
         assert_eq!(fs::read(&final_file).unwrap(), b"new");
         fs::remove_file(final_file).unwrap();
@@ -1100,6 +1431,7 @@ xattr -dr com.apple.quarantine /Applications/SunTools.app
         mgr.set_status_for_test(UpdateStatus::ReadyToInstall {
             info,
             path: PathBuf::from("installer.exe"),
+            expected_sha256: "0".repeat(64),
         });
         mgr.check(tx, true);
         assert!(matches!(mgr.status(), UpdateStatus::ReadyToInstall { .. }));
@@ -1181,5 +1513,97 @@ xattr -dr com.apple.quarantine /Applications/SunTools.app
         );
         assert!(windows_installer_args(Path::new("suntools_0.1.4_x64-portable.zip")).is_empty());
         assert!(windows_installer_args(Path::new("custom.exe")).is_empty());
+    }
+
+    #[test]
+    fn parses_sha256sums_skipping_non_kv_separator_lines() {
+        let sums = "---\nSIGNATURE_HEADER\n\
+            9CB05159DFEF578B90BBE3CD5D60E6E36AA0E81BC17BB14596F2F4BAD97E42F1  suntools_0.2.0_x64-setup.exe\n";
+        assert_eq!(
+            parse_sha256_for_asset(sums, "suntools_0.2.0_x64-setup.exe").as_deref(),
+            Some("9cb05159dfef578b90bbe3cd5d60e6e36aa0e81bc17bb14596f2f4bad97e42f1")
+        );
+    }
+
+    #[test]
+    fn windows_portable_and_aarch64_asset_selection_behave_safely() {
+        let assets = sample_assets();
+        // Portable x64 must prefer portable zip and not silently choose -setup.exe.
+        assert_eq!(
+            select_platform_asset_with_portable(&assets, "windows", "x86_64", true)
+                .unwrap()
+                .name,
+            "suntools_0.2.0_x64-portable.zip"
+        );
+        // When only -setup.exe exists, portable mode refuses to run NSIS setup.
+        let setup_only = vec![assets[3].clone()];
+        assert!(
+            select_platform_asset_with_portable(&setup_only, "windows", "x86_64", true).is_none()
+        );
+
+        // Windows aarch64 must reject i686/x86 installers and fall back to arm64 portable zip.
+        let x86_and_arm_zip = vec![
+            ReleaseAsset {
+                name: "suntools_0.2.0_i686-setup.exe".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_i686-setup.exe".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "suntools_0.2.0_x86-setup.exe".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_x86-setup.exe".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "suntools_0.2.0_arm64-portable.zip".into(),
+                download_url: "https://github.com/wangsunlight/SunTools/releases/download/v0.2.0/suntools_0.2.0_arm64-portable.zip".into(),
+                size: 100,
+            },
+        ];
+        assert_eq!(
+            select_platform_asset(&x86_and_arm_zip, "windows", "aarch64")
+                .unwrap()
+                .name,
+            "suntools_0.2.0_arm64-portable.zip"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(detect_windows_portable_dir(dir.path()));
+        fs::write(dir.path().join("uninstall.exe"), b"nsis").unwrap();
+        assert!(!detect_windows_portable_dir(dir.path()));
+        fs::write(dir.path().join(".portable"), b"").unwrap();
+        assert!(detect_windows_portable_dir(dir.path()));
+    }
+
+    #[test]
+    fn verify_installer_before_launch_blocks_tampering_and_outside_paths() {
+        let updates = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let valid_file = updates.path().join("suntools_0.2.0_x64-setup.exe");
+        let outside_file = outside.path().join("suntools_0.2.0_x64-setup.exe");
+        fs::write(&valid_file, b"legit-installer").unwrap();
+        fs::write(&outside_file, b"legit-installer").unwrap();
+        let digest = sha256_file(&valid_file).unwrap();
+
+        // Matching file inside updates_dir succeeds.
+        assert!(verify_installer_before_launch(&valid_file, &digest, updates.path()).is_ok());
+
+        // Matching file outside updates_dir is rejected.
+        assert!(verify_installer_before_launch(&outside_file, &digest, updates.path()).is_err());
+
+        // Tampered file inside updates_dir is rejected (TOCTOU protection).
+        fs::write(&valid_file, b"tampered-installer").unwrap();
+        assert!(verify_installer_before_launch(&valid_file, &digest, updates.path()).is_err());
+    }
+
+    #[test]
+    fn cleanup_stale_files_removes_leftover_parts_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("suntools.1.part");
+        let pkg = dir.path().join("suntools_0.2.0_x64-setup.exe");
+        fs::write(&part, b"partial").unwrap();
+        fs::write(&pkg, b"fresh").unwrap();
+        cleanup_stale_files(dir.path());
+        assert!(!part.exists());
+        assert!(pkg.exists());
     }
 }

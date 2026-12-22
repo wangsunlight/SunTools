@@ -18,10 +18,12 @@ use suntools_tools::timestamp::{
 
 pub struct TimestampView {
     embedded: bool,
+    active: bool,
     now: TimestampSnapshot,
     paused: bool,
     live_input: bool,
     render_pending: bool,
+    tick_task: Option<Task<()>>,
     input: Entity<InputState>,
     converted: Result<TimestampSnapshot, String>,
     toast: ToastState,
@@ -56,21 +58,71 @@ impl TimestampView {
             }
         });
 
-        cx.spawn(async move |this, cx| {
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let mut view = Self {
+            embedded,
+            active: true,
+            converted,
+            now,
+            paused: false,
+            live_input,
+            render_pending: false,
+            tick_task: None,
+            input,
+            toast: ToastState::default(),
+            _sub: sub,
+        };
+        view.sync_ticker(cx);
+        view
+    }
+
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active && !self.paused {
+            self.now = now_snapshot();
+            if self.live_input {
+                self.converted = Ok(self.now.clone());
+            }
+            self.render_pending = false;
+        }
+        self.sync_ticker(cx);
+        if active {
+            cx.notify();
+        }
+    }
+
+    fn sync_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.paused || !self.active {
+            self.tick_task = None;
+            return;
+        }
+        if self.tick_task.is_some() {
+            return;
+        }
+        self.tick_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 smol::Timer::after(Duration::from_secs(1)).await;
-                if this
+                let keep_going = this
                     .update(cx, |this, cx| {
-                        if this.paused {
-                            return;
+                        if this.paused || !this.active {
+                            this.tick_task = None;
+                            return false;
                         }
                         if this.embedded {
                             let visible = cx
                                 .try_global::<crate::state::AppState>()
                                 .is_none_or(|s| s.windows.lock().launcher_visible);
-                            if !visible || this.render_pending {
-                                return;
+                            if !visible {
+                                this.active = false;
+                                this.tick_task = None;
+                                return false;
                             }
+                        }
+                        if this.render_pending {
+                            return true;
                         }
                         this.now = now_snapshot();
                         if this.live_input {
@@ -78,27 +130,14 @@ impl TimestampView {
                         }
                         this.render_pending = true;
                         cx.notify();
+                        true
                     })
-                    .is_err()
-                {
+                    .unwrap_or(false);
+                if !keep_going {
                     break;
                 }
             }
-        })
-        .detach();
-
-        input.update(cx, |s, cx| s.focus(window, cx));
-        Self {
-            embedded,
-            converted,
-            now,
-            paused: false,
-            live_input,
-            render_pending: false,
-            input,
-            toast: ToastState::default(),
-            _sub: sub,
-        }
+        }));
     }
 
     fn copy_value(&mut self, val: &str, cx: &mut Context<Self>) {
@@ -122,6 +161,7 @@ impl TimestampView {
                 if let Some(now) = paused {
                     view.now = now;
                     view.paused = true;
+                    view.sync_ticker(cx);
                     if view.live_input {
                         view.converted = Ok(view.now.clone());
                     }
@@ -331,6 +371,7 @@ impl Render for TimestampView {
                                             t.converted = Ok(t.now.clone());
                                         }
                                     }
+                                    t.sync_ticker(cx);
                                     cx.notify();
                                 })),
                             ),
@@ -450,9 +491,25 @@ impl Render for TimestampView {
                                                             .date_naive()
                                                             .and_hms_opt(0, 0, 0)
                                                             .unwrap();
-                                                        if let Some(dt) =
-                                                            Local.from_local_datetime(&today).earliest()
-                                                        {
+                                                        let local_res =
+                                                            Local.from_local_datetime(&today);
+                                                        let dt = local_res
+                                                            .earliest()
+                                                            .or_else(|| local_res.latest())
+                                                            .or_else(|| {
+                                                                today
+                                                                    .checked_add_signed(
+                                                                        chrono::TimeDelta::hours(1),
+                                                                    )
+                                                                    .and_then(|next| {
+                                                                        Local
+                                                                            .from_local_datetime(
+                                                                                &next,
+                                                                            )
+                                                                            .earliest()
+                                                                    })
+                                                            });
+                                                        if let Some(dt) = dt {
                                                             t.fill_seconds(dt.timestamp(), w, cx);
                                                         }
                                                     })),
@@ -605,5 +662,29 @@ mod tests {
             w.find("ts-output-r-sec").bounds()
         });
         check_readonly_result(cx, bounds, "1700086401");
+    }
+
+    #[test]
+    fn ticker_stops_when_paused_or_inactive_and_resumes_when_active() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| TimestampView::new(None, true, w, cx));
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                assert!(v.tick_task.is_some());
+                v.paused = true;
+                v.sync_ticker(cx);
+                assert!(v.tick_task.is_none());
+
+                v.paused = false;
+                v.sync_ticker(cx);
+                assert!(v.tick_task.is_some());
+
+                v.set_active(false, cx);
+                assert!(v.tick_task.is_none());
+
+                v.set_active(true, cx);
+                assert!(v.tick_task.is_some());
+            });
+        });
     }
 }

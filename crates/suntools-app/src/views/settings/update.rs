@@ -2,13 +2,15 @@ use super::*;
 use crate::state::format_bytes;
 use crate::ui::{apple_primary_btn, preview_text};
 use crate::updater::{
-    CURRENT_VERSION, RELEASES_PAGE_URL, UpdateStatus, launch_installer, open_https_url,
+    CURRENT_VERSION, InstallPreparation, RELEASES_PAGE_URL, UpdateStatus, open_https_url,
+    prepare_installer_launch,
 };
 use gpui_kit::component::spinner::Spinner;
 use std::time::Duration;
 
 impl SettingsView {
     pub(super) fn update_section(
+        &self,
         cfg: &AppConfig,
         p: &Palette,
         window: &mut Window,
@@ -250,12 +252,19 @@ impl SettingsView {
                     .child(Spinner::new().xsmall()),
                 None,
             ),
-            UpdateStatus::ReadyToInstall { info, path } => {
+            UpdateStatus::ReadyToInstall {
+                info,
+                path,
+                expected_sha256,
+            } => {
                 let is_zip = path
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                let primary_label = if is_zip {
+                let launching = self.launching_installer;
+                let primary_label = if launching {
+                    "正在启动…"
+                } else if is_zip {
                     "打开压缩包"
                 } else if cfg!(target_os = "windows") {
                     "更新并重启"
@@ -284,9 +293,21 @@ impl SettingsView {
                     )
                     .child(
                         apple_primary_btn("btn-install-update", primary_label, p)
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.install_update(install_path.clone(), is_zip, cx);
-                            }))
+                            .when(launching, |el| {
+                                el.opacity(0.6)
+                                    .cursor_default()
+                                    .child(Spinner::new().xsmall())
+                            })
+                            .when(!launching, |el| {
+                                el.on_click(cx.listener(move |t, _, _, cx| {
+                                    t.install_update(
+                                        install_path.clone(),
+                                        expected_sha256.clone(),
+                                        is_zip,
+                                        cx,
+                                    );
+                                }))
+                            })
                             .test_support(),
                     );
                 (
@@ -410,6 +431,7 @@ impl SettingsView {
     fn install_update(
         &mut self,
         install_path: std::path::PathBuf,
+        expected_sha256: String,
         is_zip: bool,
         cx: &mut Context<Self>,
     ) {
@@ -417,30 +439,43 @@ impl SettingsView {
             return;
         }
         self.launching_installer = true;
-        let engine = cx.global::<AppState>().engine.clone();
+        cx.notify();
+        let state = cx.global::<AppState>().clone();
+        let engine = state.engine.clone();
+        let updates_dir = state.paths.cache_dir.join("updates");
+        let sha_bg = expected_sha256.clone();
         let pending = spawn_shell_action(move || {
-            // Flush usage/frecency before spawning the passive NSIS installer so an immediate
-            // process termination during in-place overwrite never loses recent updates.
+            // Flush usage/frecency before launching the installer so an immediate process
+            // termination during in-place overwrite never loses recent updates.
             if let Err(err) = engine.flush_usage() {
                 tracing::warn!("failed to flush usage before launching installer: {err:#}");
             }
-            launch_installer(&install_path)
+            prepare_installer_launch(&install_path, &sha_bg, &updates_dir)
         });
         cx.spawn(async move |this, cx| {
             let result = pending.await;
-            let _ = this.update(cx, |t, cx| {
-                t.launching_installer = false;
-                match result {
-                    Ok(true) => cx.global::<AppState>().emit(AppEvent::Quit),
-                    Ok(false) => {
-                        let msg = if is_zip {
-                            "已定位便携版压缩包，请解压覆盖替换"
-                        } else {
-                            "已打开安装包，请将 SunTools 拖入「应用程序」"
-                        };
-                        t.show_toast(ToastKind::Success, msg, cx);
-                    }
-                    Err(err) => t.show_toast(ToastKind::Error, format!("启动失败：{err}"), cx),
+            let _ = this.update(cx, |t, cx| match result {
+                Ok(InstallPreparation::QuitAndLaunch(verified_path)) => {
+                    // Hand off to the main event loop so hotkeys, tray icon, and single-instance
+                    // guard are explicitly released before spawning the Windows NSIS installer.
+                    cx.global::<AppState>()
+                        .emit(AppEvent::LaunchInstallerAndQuit {
+                            path: verified_path,
+                            expected_sha256,
+                        });
+                }
+                Ok(InstallPreparation::OpenedExternally) => {
+                    t.launching_installer = false;
+                    let msg = if is_zip {
+                        "已定位便携版压缩包，请解压覆盖替换"
+                    } else {
+                        "已打开安装包，请将 SunTools 拖入「应用程序」"
+                    };
+                    t.show_toast(ToastKind::Success, msg, cx);
+                }
+                Err(err) => {
+                    t.launching_installer = false;
+                    t.show_toast(ToastKind::Error, format!("启动失败：{err}"), cx);
                 }
             });
         })

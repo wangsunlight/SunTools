@@ -141,30 +141,64 @@ fn resolve_endpoint() -> Option<IpcEndpoint> {
 }
 
 #[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: POSIX `geteuid` has no preconditions and is thread-safe.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn ensure_private_ipc_dir(dir: &std::path::Path) -> Option<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let euid = current_euid();
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            tracing::warn!("failed to create IPC dir {}: {err}", dir.display());
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+        tracing::warn!(
+            "refusing unsafe IPC directory {} (symlink={}, is_dir={}, uid={}, euid={euid})",
+            dir.display(),
+            meta.file_type().is_symlink(),
+            meta.is_dir(),
+            meta.uid()
+        );
+        return None;
+    }
+    if let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(
+            "failed to tighten IPC dir permissions {}: {err}",
+            dir.display()
+        );
+        return None;
+    }
+    Some(())
+}
+
+#[cfg(unix)]
 fn resolve_endpoint() -> Option<IpcEndpoint> {
     use interprocess::local_socket::GenericFilePath;
-    use std::os::unix::fs::PermissionsExt;
 
     // Unix domain socket paths have a 104-byte limit on macOS (`sun_path`). Prefer the user's
-    // cache directory when short enough, falling back to the per-user `$TMPDIR`.
+    // cache directory when short enough, falling back to a per-uid directory in `$TMPDIR`.
     let candidate_dir = suntools_platform::AppPaths::resolve()
         .ok()
         .map(|p| p.cache_dir.join("run"))
         .filter(|dir| dir.join("ipc.sock").as_os_str().len() <= 96)
-        .unwrap_or_else(|| {
-            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-            let clean: String = user
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .take(16)
-                .collect();
-            let suffix = if clean.is_empty() { "user" } else { &clean };
-            std::env::temp_dir().join(format!("suntools-ipc-{suffix}"))
-        });
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("suntools-ipc-{}", current_euid())));
 
-    std::fs::create_dir_all(&candidate_dir).ok()?;
-    // Lock down the directory to 0700 before binding so no other local user can access the socket.
-    let _ = std::fs::set_permissions(&candidate_dir, std::fs::Permissions::from_mode(0o700));
+    ensure_private_ipc_dir(&candidate_dir)?;
     let sock_path = candidate_dir.join("ipc.sock");
     let name = sock_path.clone().to_fs_name::<GenericFilePath>().ok()?;
     Some(IpcEndpoint { name, sock_path })
@@ -197,8 +231,13 @@ fn receive(mut stream: LocalSocketStream, shutdown: &AtomicBool) -> Option<Launc
 }
 
 fn try_forward(name: &Name<'static>, action: LaunchAction) -> std::io::Result<()> {
-    let mut stream = LocalSocketStream::connect(name.clone())?;
-    stream.write_all(&[action as u8])
+    let mut stream = ConnectOptions::new()
+        .name(name.clone())
+        .wait_mode(ConnectWaitMode::Timeout(Duration::from_millis(750)))
+        .connect_sync()?;
+    stream.write_all(&[action as u8])?;
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn bind_listener(endpoint: &IpcEndpoint) -> std::io::Result<LocalSocketListener> {
@@ -227,8 +266,13 @@ fn bind_listener(endpoint: &IpcEndpoint) -> std::io::Result<LocalSocketListener>
         let listener = ListenerOptions::new()
             .name(endpoint.name.clone())
             .create_sync()?;
-        let _ =
-            std::fs::set_permissions(&endpoint.sock_path, std::fs::Permissions::from_mode(0o600));
+        if let Err(err) =
+            std::fs::set_permissions(&endpoint.sock_path, std::fs::Permissions::from_mode(0o600))
+        {
+            drop(listener);
+            let _ = std::fs::remove_file(&endpoint.sock_path);
+            return Err(err);
+        }
         Ok(listener)
     }
     #[cfg(not(any(windows, unix)))]
@@ -239,23 +283,63 @@ fn bind_listener(endpoint: &IpcEndpoint) -> std::io::Result<LocalSocketListener>
     }
 }
 
+const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 16;
+
 fn spawn_listener(
     listener: LocalSocketListener,
     endpoint: IpcEndpoint,
     events_tx: Sender<AppEvent>,
+) -> Option<InstanceGuard> {
+    spawn_listener_inner(
+        listener,
+        endpoint,
+        events_tx,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn spawn_listener_inner(
+    listener: LocalSocketListener,
+    endpoint: IpcEndpoint,
+    events_tx: Sender<AppEvent>,
+    #[cfg(test)] on_accept: Option<std::sync::mpsc::Sender<()>>,
 ) -> Option<InstanceGuard> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_bg = Arc::clone(&shutdown);
     let handle = std::thread::Builder::new()
         .name("suntools-single-instance".into())
         .spawn(move || {
+            let mut consecutive_errors: u32 = 0;
             for conn in listener.incoming() {
                 if shutdown_bg.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(conn) = conn else {
-                    continue;
+                let conn = match conn {
+                    Ok(conn) => {
+                        consecutive_errors = 0;
+                        conn
+                    }
+                    Err(err) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        tracing::warn!(
+                            "single-instance accept error ({consecutive_errors}/{MAX_CONSECUTIVE_ACCEPT_ERRORS}): {err}"
+                        );
+                        if consecutive_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                            tracing::error!(
+                                "stopping single-instance listener after repeated accept errors"
+                            );
+                            break;
+                        }
+                        let backoff_ms = u64::from(consecutive_errors).min(10) * 20;
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
                 };
+                #[cfg(test)]
+                if let Some(ref notify) = on_accept {
+                    let _ = notify.send(());
+                }
                 if let Some(event) = receive(conn, &shutdown_bg).and_then(LaunchAction::event)
                     && events_tx.try_send(event).is_err()
                 {
@@ -293,7 +377,17 @@ pub fn forward_or_listen(action: LaunchAction, events_tx: Sender<AppEvent>) -> I
     match bind_listener(&endpoint) {
         Ok(listener) => InstanceRole::Primary(spawn_listener(listener, endpoint, events_tx)),
         Err(_) => {
-            // Another instance may have won a startup race between connect() and bind().
+            // Another instance may have won a startup race between connect() and bind(),
+            // or may still be creating/accepting its pipe/socket. Retry with short backoff.
+            for delay_ms in [25u64, 60, 120] {
+                if try_forward(&endpoint.name, action).is_ok() {
+                    return InstanceRole::Forwarded;
+                }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if let Ok(listener) = bind_listener(&endpoint) {
+                    return InstanceRole::Primary(spawn_listener(listener, endpoint, events_tx));
+                }
+            }
             if try_forward(&endpoint.name, action).is_ok() {
                 InstanceRole::Forwarded
             } else {
@@ -369,13 +463,17 @@ mod tests {
             .name(name.clone())
             .create_sync()
             .unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
         let client_name = name.clone();
         let sender = std::thread::spawn(move || {
             let mut client = LocalSocketStream::connect(client_name).unwrap();
-            std::thread::sleep(Duration::from_millis(30));
+            accepted_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("server should accept before client sends");
             client.write_all(&[LaunchAction::Json as u8]).unwrap();
         });
         let conn = listener.accept().unwrap();
+        accepted_tx.send(()).unwrap();
         assert_eq!(
             receive(conn, &AtomicBool::new(false)),
             Some(LaunchAction::Json)
@@ -430,10 +528,13 @@ mod tests {
         let endpoint = IpcEndpoint { name: name.clone() };
         let listener = bind_listener(&endpoint).unwrap();
         let (tx, _rx) = async_channel::unbounded();
-        let guard = spawn_listener(listener, endpoint, tx).unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let guard = spawn_listener_inner(listener, endpoint, tx, Some(accepted_tx)).unwrap();
         // Leave the listener reading the first client when shutdown starts.
         let _busy = LocalSocketStream::connect(name).unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("listener should accept busy client");
         let (done, wait) = mpsc::channel();
         std::thread::spawn(move || {
             drop(guard);

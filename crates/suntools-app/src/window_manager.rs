@@ -2,10 +2,12 @@ use crate::launcher::LauncherView;
 #[cfg(not(target_os = "windows"))]
 use crate::state::apply_overlay_native_style;
 use crate::state::{
-    ActiveTool, AppEvent, AppState, QrCaptureResult, apply_launcher_native_style,
-    apply_native_chrome, read_clipboard_text_bounded, read_image_from_clipboard,
-    run_native_deferred, run_native_for_handle, with_live_raw_handle,
+    ActiveTool, AppEvent, AppState, ClipboardTextResult, QrCaptureResult,
+    apply_launcher_native_style, apply_native_chrome, read_clipboard_text_checked,
+    read_image_from_clipboard, run_native_deferred, run_native_for_handle, spawn_shell_action,
+    with_live_raw_handle,
 };
+use crate::ui::ToastKind;
 use crate::views::{self, PinView, ScreenshotOverlayView, SettingsView};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::*;
@@ -13,6 +15,30 @@ use image::RgbaImage;
 use std::time::{Duration, Instant};
 
 pub const TOOL_WIDTH: f32 = 940.0;
+
+fn observe_system_appearance(window: &Window) {
+    window
+        .observe_window_appearance(|window, cx| {
+            let Some(state) = cx.try_global::<AppState>().cloned() else {
+                return;
+            };
+            if state.config().theme == suntools_core::ThemeMode::System {
+                let appearance = window.appearance();
+                let is_dark = matches!(
+                    appearance,
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                if cx.theme().is_dark() != is_dark {
+                    crate::state::apply_theme_with_appearance(
+                        suntools_core::ThemeMode::System,
+                        Some(appearance),
+                        cx,
+                    );
+                }
+            }
+        })
+        .detach();
+}
 
 pub fn launcher_width(cx: &App) -> f32 {
     cx.global::<AppState>()
@@ -116,11 +142,12 @@ pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
 }
 
 pub fn toggle_launcher(cx: &mut App) {
-    let (handle, visible, recently_hidden) = {
+    let (handle, visible, recently_hidden_by_blur) = {
         let reg = cx.global::<AppState>().windows.lock();
-        let recent = reg
-            .last_hidden_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
+        let recent = reg.last_hidden_by_blur
+            && reg
+                .last_hidden_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
         (reg.launcher, reg.launcher_visible, recent)
     };
     if let Some(h) = handle {
@@ -144,7 +171,7 @@ pub fn toggle_launcher(cx: &mut App) {
             }
         }
     }
-    if !recently_hidden {
+    if !recently_hidden_by_blur {
         show_launcher(cx);
     }
 }
@@ -177,6 +204,7 @@ pub fn show_launcher(cx: &mut App) {
         {
             let mut reg = state.windows.lock();
             reg.last_hidden_at = None;
+            reg.last_hidden_by_blur = false;
             reg.last_shown_at = Some(Instant::now());
         }
         let st = state;
@@ -223,12 +251,18 @@ pub fn show_launcher(cx: &mut App) {
 }
 
 /// Hides the launcher directly from INSIDE `LauncherView` (avoids re-entrant `cx.update_window`).
-pub fn hide_launcher_current(window: &mut Window, restore_prev_focus: bool, cx: &mut App) {
+pub fn hide_launcher_current(
+    window: &mut Window,
+    restore_prev_focus: bool,
+    by_blur: bool,
+    cx: &mut App,
+) {
     let state = cx.global::<AppState>().clone();
     {
         let mut reg = state.windows.lock();
         reg.launcher_visible = false;
         reg.last_hidden_at = Some(Instant::now());
+        reg.last_hidden_by_blur = by_blur;
     }
     run_native_deferred(window, cx, move |raw| {
         if !state.windows.lock().launcher_visible {
@@ -245,6 +279,7 @@ pub fn hide_launcher(restore_prev_focus: bool, cx: &mut App) {
         let mut reg = state.windows.lock();
         reg.launcher_visible = false;
         reg.last_hidden_at = Some(Instant::now());
+        reg.last_hidden_by_blur = false;
         (reg.launcher, reg.launcher_view.clone())
     };
     if let Some(handle) = handle {
@@ -306,6 +341,7 @@ pub fn open_detached_with(
     let is_dark = cx.theme().is_dark();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         apply_native_chrome(window, is_dark, true);
+        observe_system_appearance(window);
         cx.new(|cx| views::DetachedToolShell::new(build, window, cx))
     });
     cx.spawn(async move |cx| {
@@ -368,6 +404,7 @@ pub fn open_settings_window(cx: &mut App) {
     let is_dark = cx.theme().is_dark();
     let task = gpui_kit::open_window(options, cx, move |window, cx| {
         apply_native_chrome(window, is_dark, true);
+        observe_system_appearance(window);
         cx.new(|cx| SettingsView::new(false, window, cx))
     });
     cx.spawn(async move |_| {
@@ -496,11 +533,18 @@ fn begin_capture(
         });
         true
     } else {
-        let was_visible = state.windows.lock().launcher_visible;
+        let (was_visible, recently_hidden) = {
+            let reg = state.windows.lock();
+            (
+                reg.launcher_visible,
+                reg.last_hidden_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250)),
+            )
+        };
         if was_visible {
             hide_launcher(false, cx);
         }
-        was_visible
+        was_visible || recently_hidden
     };
     let epoch = {
         let mut reg = state.windows.lock();
@@ -559,7 +603,15 @@ fn begin_capture(
                 return;
             }
             let displays = cx.displays();
-            let primary_display = cx.primary_display();
+            let display_entries: Vec<(DisplayId, Bounds<Pixels>)> =
+                displays.iter().map(|d| (d.id(), d.bounds())).collect();
+            let primary_display_id = cx.primary_display().map(|d| d.id());
+            let primary_scale = monitors
+                .iter()
+                .find(|f| f.monitor.is_primary)
+                .map(|f| f.monitor.scale_factor.max(1.0))
+                .unwrap_or(1.0);
+            let mut used_displays: Vec<DisplayId> = Vec::with_capacity(monitors.len());
             let cursor_pos = suntools_platform::cursor_screen_position();
             let cursor_monitor_idx = cursor_pos.and_then(|(mx, my)| {
                 monitors.iter().position(|frame| {
@@ -574,29 +626,19 @@ fn begin_capture(
             for (idx, frame) in monitors.into_iter().enumerate() {
                 let monitor = &frame.monitor;
                 let sf = monitor.scale_factor.max(1.0);
-                let matched_display = if monitor.is_primary {
-                    primary_display
-                        .as_ref()
-                        .and_then(|pd| displays.iter().find(|d| d.id() == pd.id()))
-                } else {
-                    None
+                let matched_display = match_display_for_monitor(
+                    monitor,
+                    primary_scale,
+                    &display_entries,
+                    primary_display_id,
+                    &used_displays,
+                );
+                if let Some((id, _)) = matched_display {
+                    used_displays.push(id);
                 }
-                .or_else(|| {
-                    displays.iter().find(|d| {
-                        let b = d.bounds();
-                        let bx = f32::from(b.origin.x);
-                        let by = f32::from(b.origin.y);
-                        let direct = (bx - monitor.x as f32).abs() < 6.0
-                            && (by - monitor.y as f32).abs() < 6.0;
-                        let scaled = (bx - monitor.x as f32 / sf).abs() < 6.0
-                            && (by - monitor.y as f32 / sf).abs() < 6.0;
-                        direct || scaled
-                    })
-                })
-                .or_else(|| displays.get(idx));
 
-                let (bounds, display_id) = if let Some(d) = matched_display {
-                    (d.bounds(), Some(d.id()))
+                let (bounds, display_id) = if let Some((id, b)) = matched_display {
+                    (b, Some(id))
                 } else {
                     #[cfg(target_os = "windows")]
                     let fallback = Bounds {
@@ -654,16 +696,14 @@ fn begin_capture(
 
                 let st = state.clone();
                 let task = gpui_kit::open_window(options, cx, move |window, cx| {
-                    if qr_mode {
-                        window.on_window_should_close(cx, move |window, cx| {
-                            let active =
-                                cx.global::<AppState>().windows.lock().screenshot_epoch == epoch;
-                            if active {
-                                close_screenshots_from(window, cx);
-                            }
-                            !active
-                        });
-                    }
+                    window.on_window_should_close(cx, move |window, cx| {
+                        let active =
+                            cx.global::<AppState>().windows.lock().screenshot_epoch == epoch;
+                        if active {
+                            close_screenshots_from(window, cx);
+                        }
+                        !active
+                    });
                     #[cfg(target_os = "windows")]
                     run_native_deferred(window, cx, move |raw| {
                         suntools_platform::set_overlay_physical_bounds(
@@ -725,6 +765,69 @@ fn begin_capture(
 /// Opens a borderless always-on-top pinned window centered on the active display.
 pub fn open_pin_window(image: RgbaImage, logical_w: f32, logical_h: f32, cx: &mut App) {
     open_pin_window_at(image, logical_w, logical_h, None, None, None, cx);
+}
+
+/// Opens a clipboard bitmap image pin, scaling its physical pixel dimensions by the target
+/// monitor's `scale_factor` so HiDPI screenshots open at crisp 1:1 visual size instead of 2x.
+fn open_clipboard_image_pin(image: RgbaImage, cx: &mut App) {
+    let img_w = image.width() as f32;
+    let img_h = image.height() as f32;
+    let launcher_handle = cx.global::<AppState>().windows.lock().launcher;
+    let est_sf = launcher_handle
+        .and_then(|h| cx.update_window(h, |_, w, _| w.scale_factor()).ok())
+        .unwrap_or(1.0)
+        .max(1.0);
+    let (init_w, init_h) = crate::views::pin::scaled_size(
+        (img_w / est_sf, img_h / est_sf),
+        1.,
+        (80., 60.),
+        (1200., 800.),
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(init_w), px(init_h)),
+            cx,
+        )),
+        display_id: None,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        kind: WindowKind::PopUp,
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        app_owns_titlebar_drag: true,
+        ..Default::default()
+    };
+
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        let actual_sf = window.scale_factor().max(1.0);
+        let (w, h) = crate::views::pin::scaled_size(
+            (img_w / actual_sf, img_h / actual_sf),
+            1.,
+            (80., 60.),
+            (1200., 800.),
+        );
+        if (w - init_w).abs() > 1.0 || (h - init_h).abs() > 1.0 {
+            window.resize(size(px(w), px(h)));
+        }
+        #[cfg(target_os = "windows")]
+        run_native_deferred(window, cx, |raw| {
+            suntools_platform::configure_overlay_window(raw, false);
+            suntools_platform::position_window_on_cursor_monitor(raw, 0.2);
+        });
+        #[cfg(not(target_os = "windows"))]
+        {
+            apply_overlay_native_style(window, false);
+            run_native_deferred(window, cx, |raw| {
+                suntools_platform::position_window_on_cursor_monitor(raw, 0.2);
+            });
+        }
+        cx.new(|cx| PinView::new(image, w, h, window, cx))
+    })
+    .detach();
 }
 
 /// Opens a borderless always-on-top pinned window at an optional exact logical origin (V03-06),
@@ -864,30 +967,74 @@ pub(crate) fn pin_active_screenshot(cx: &mut App) -> bool {
     true
 }
 
+enum PinClipboardOutcome {
+    Image(RgbaImage),
+    TextCard(RgbaImage),
+    Empty,
+    TooLarge,
+}
+
+fn show_launcher_toast(kind: ToastKind, msg: impl Into<String>, cx: &mut App) {
+    let target = {
+        let reg = cx.global::<AppState>().windows.lock();
+        if reg.launcher_visible {
+            reg.launcher.zip(reg.launcher_view.clone())
+        } else {
+            None
+        }
+    };
+    let msg = msg.into();
+    if let Some((handle, view)) = target {
+        let _ = cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |v, cx| v.show_toast(kind, msg, cx));
+        });
+    } else {
+        tracing::info!("pin clipboard notice: {msg}");
+    }
+}
+
 /// Pins the active screenshot selection if a screenshot overlay is open;
-/// otherwise pins the current clipboard image or plain text directly onto the screen (V03-06).
+/// otherwise reads the clipboard and renders any text card on a background thread before pinning.
 pub fn pin_clipboard_content(cx: &mut App) {
     if pin_active_screenshot(cx) {
         return;
     }
+    const MAX_PIN_TEXT_BYTES: usize = 16 * 1024;
     let is_dark = cx.theme().is_dark();
-    if let Ok(img) = read_image_from_clipboard() {
-        let (w, h) = (img.width() as f32, img.height() as f32);
-        open_pin_window(img, w, h, cx);
-        return;
-    }
-    if let Some(txt) = read_clipboard_text_bounded(16 * 1024) {
-        let card = match suntools_capture::render_text_card_rgba(&txt, is_dark) {
-            Ok(card) => card,
-            Err(err) => {
-                tracing::warn!("failed to render pinned text: {err:#}");
-                return;
+    let pending = spawn_shell_action(move || {
+        if let Ok(img) = read_image_from_clipboard() {
+            return Ok(PinClipboardOutcome::Image(img));
+        }
+        match read_clipboard_text_checked(MAX_PIN_TEXT_BYTES) {
+            ClipboardTextResult::Text(txt) => {
+                let card = suntools_capture::render_text_card_rgba(&txt, is_dark)?;
+                Ok(PinClipboardOutcome::TextCard(card))
             }
-        };
-        let w = card.width() as f32;
-        let h = card.height() as f32;
-        open_pin_window(card, w, h, cx);
-    }
+            ClipboardTextResult::TooLarge => Ok(PinClipboardOutcome::TooLarge),
+            ClipboardTextResult::Empty => Ok(PinClipboardOutcome::Empty),
+        }
+    });
+    cx.spawn(async move |cx| {
+        let result = pending.await;
+        cx.update(|cx| match result {
+            Ok(PinClipboardOutcome::Image(img)) => open_clipboard_image_pin(img, cx),
+            Ok(PinClipboardOutcome::TextCard(card)) => {
+                let (w, h) = (card.width() as f32, card.height() as f32);
+                open_pin_window(card, w, h, cx);
+            }
+            Ok(PinClipboardOutcome::Empty) => {
+                show_launcher_toast(ToastKind::Info, "剪贴板中没有可贴图的图片或文本", cx);
+            }
+            Ok(PinClipboardOutcome::TooLarge) => {
+                show_launcher_toast(ToastKind::Info, "剪贴板文本超过 16 KB，暂不支持贴图", cx);
+            }
+            Err(err) => {
+                tracing::warn!("failed to render pinned clipboard content: {err:#}");
+                show_launcher_toast(ToastKind::Error, format!("贴图失败：{err}"), cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Toggles visibility of all open pin windows (V03-08).
@@ -933,5 +1080,167 @@ pub fn run_pin_command(id: u64, command: views::pin::PinCommand, cx: &mut App) {
         let _ = cx.update_window(handle, |_, w, cx| {
             let _ = pin.update(cx, |pin, cx| pin.run_command(command, w, cx));
         });
+    }
+}
+
+/// Matches a captured monitor against GPUI's display list without blindly falling back to array
+/// index order (which breaks under mixed DPI or divergent enumeration orders).
+fn match_display_for_monitor(
+    monitor: &suntools_capture::MonitorMeta,
+    primary_scale: f32,
+    displays: &[(DisplayId, Bounds<Pixels>)],
+    primary_id: Option<DisplayId>,
+    used: &[DisplayId],
+) -> Option<(DisplayId, Bounds<Pixels>)> {
+    let available = |id: DisplayId| !used.contains(&id);
+
+    // Tier 1: Primary monitor maps directly to GPUI's primary display.
+    if monitor.is_primary
+        && let Some(pid) = primary_id
+        && available(pid)
+        && let Some(entry) = displays.iter().find(|(id, _)| *id == pid)
+    {
+        return Some(*entry);
+    }
+
+    let sf = monitor.scale_factor.max(1.0);
+    let psf = primary_scale.max(1.0);
+    let log_w = monitor.logical_width as f32;
+    let log_h = monitor.logical_height as f32;
+    let phys_w = monitor.physical_width() as f32;
+    let phys_h = monitor.physical_height() as f32;
+
+    let origin_distance = |b: Bounds<Pixels>| -> f32 {
+        let bx = f32::from(b.origin.x);
+        let by = f32::from(b.origin.y);
+        let direct = (bx - monitor.x as f32).abs() + (by - monitor.y as f32).abs();
+        let own_scaled = (bx - monitor.x as f32 / sf).abs() + (by - monitor.y as f32 / sf).abs();
+        let pri_scaled = (bx - monitor.x as f32 / psf).abs() + (by - monitor.y as f32 / psf).abs();
+        direct.min(own_scaled).min(pri_scaled)
+    };
+
+    let size_distance = |b: Bounds<Pixels>| -> f32 {
+        let bw = f32::from(b.size.width);
+        let bh = f32::from(b.size.height);
+        let log_err = (bw - log_w).abs() + (bh - log_h).abs();
+        let phys_err = (bw - phys_w).abs() + (bh - phys_h).abs();
+        log_err.min(phys_err)
+    };
+
+    // Tier 2: Origin AND size both match within tight tolerances (handles mixed-DPI coordinates).
+    let best_origin_and_size = displays
+        .iter()
+        .copied()
+        .filter(|(id, b)| available(*id) && origin_distance(*b) <= 12.0 && size_distance(*b) <= 8.0)
+        .min_by(|(_, a), (_, b)| {
+            (origin_distance(*a) + size_distance(*a))
+                .total_cmp(&(origin_distance(*b) + size_distance(*b)))
+        });
+    if best_origin_and_size.is_some() {
+        return best_origin_and_size;
+    }
+
+    // Tier 3: Origin matches closely (direct, own DPI scale, or primary DPI scale).
+    let best_origin = displays
+        .iter()
+        .copied()
+        .filter(|(id, b)| available(*id) && origin_distance(*b) <= 12.0)
+        .min_by(|(_, a), (_, b)| origin_distance(*a).total_cmp(&origin_distance(*b)));
+    if best_origin.is_some() {
+        return best_origin;
+    }
+
+    // Tier 4: Size matches closely and lies on the same side (left/right/above/below) of origin.
+    let same_side = |b: Bounds<Pixels>| -> bool {
+        let bx = f32::from(b.origin.x);
+        let by = f32::from(b.origin.y);
+        let x_ok = (monitor.x == 0 && bx.abs() <= 8.0)
+            || (monitor.x > 0 && bx > 0.0)
+            || (monitor.x < 0 && bx < 0.0);
+        let y_ok = (monitor.y == 0 && by.abs() <= 8.0)
+            || (monitor.y > 0 && by > 0.0)
+            || (monitor.y < 0 && by < 0.0);
+        x_ok || y_ok
+    };
+    let size_matches: Vec<(DisplayId, Bounds<Pixels>)> = displays
+        .iter()
+        .copied()
+        .filter(|(id, b)| available(*id) && size_distance(*b) <= 8.0 && same_side(*b))
+        .collect();
+    if size_matches.len() == 1 {
+        return Some(size_matches[0]);
+    }
+
+    // Do NOT blindly fall back to `displays.get(idx)`: returning `None` lets the caller build
+    // explicit fallback bounds (and Windows pins exact physical bounds via Win32).
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_display_for_monitor;
+    use gpui_kit::{Bounds, DisplayId, point, px, size};
+    use suntools_capture::MonitorMeta;
+
+    fn make_monitor(
+        x: i32,
+        y: i32,
+        logical_w: u32,
+        logical_h: u32,
+        scale_factor: f32,
+        is_primary: bool,
+    ) -> MonitorMeta {
+        MonitorMeta {
+            x,
+            y,
+            logical_width: logical_w,
+            logical_height: logical_h,
+            physical_width: (logical_w as f32 * scale_factor).round() as u32,
+            physical_height: (logical_h as f32 * scale_factor).round() as u32,
+            scale_factor,
+            is_primary,
+            snap_rects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_display_matching_avoids_index_fallback_and_duplicates() {
+        let d0 = DisplayId::from(10);
+        let d1 = DisplayId::from(20);
+        // Primary monitor is 3840x2160 @ 1.5x (logical 2560x1440 at 0,0).
+        // Secondary monitor is 1920x1080 @ 1.0x placed to the right at physical x=3840.
+        // GPUI lists secondary FIRST in swapped order, with origin scaled by primary DPI (2560, 0).
+        let displays = vec![
+            (
+                d1,
+                Bounds {
+                    origin: point(px(2560.0), px(0.0)),
+                    size: size(px(1920.0), px(1080.0)),
+                },
+            ),
+            (
+                d0,
+                Bounds {
+                    origin: point(px(0.0), px(0.0)),
+                    size: size(px(2560.0), px(1440.0)),
+                },
+            ),
+        ];
+
+        let primary = make_monitor(0, 0, 2560, 1440, 1.5, true);
+        let secondary = make_monitor(3840, 0, 1920, 1080, 1.0, false);
+
+        let mut used = Vec::new();
+        let m0 = match_display_for_monitor(&primary, 1.5, &displays, Some(d0), &used).unwrap();
+        assert_eq!(m0.0, d0);
+        used.push(m0.0);
+
+        let m1 = match_display_for_monitor(&secondary, 1.5, &displays, Some(d0), &used).unwrap();
+        assert_eq!(m1.0, d1);
+        used.push(m1.0);
+
+        // An unmatched third virtual monitor must return None instead of stealing an existing display.
+        let ghost = make_monitor(-9000, -9000, 800, 600, 1.0, false);
+        assert!(match_display_for_monitor(&ghost, 1.5, &displays, Some(d0), &used).is_none());
     }
 }

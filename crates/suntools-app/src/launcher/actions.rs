@@ -1,5 +1,26 @@
 use super::*;
 
+/// Authoritative confirmation policy for built-in system commands (never trusts `payload["confirm"]`).
+/// Kept strictly in sync with `suntools_tools::system_cmd`.
+fn system_action_requires_confirm(action: SystemAction) -> bool {
+    matches!(
+        action,
+        SystemAction::Shutdown
+            | SystemAction::Restart
+            | SystemAction::EmptyTrash
+            | SystemAction::Sleep
+    ) || (cfg!(target_os = "macos") && action == SystemAction::ToggleHiddenFiles)
+}
+
+/// Only built-in app entries and validated HTTP(S) URL smart items may consume `payload["open"]`.
+fn allows_direct_open(item: &SearchItem, target: &str) -> bool {
+    (item.plugin_id == "builtin.apps" && item.kind == ItemKind::App)
+        || (item.plugin_id == "builtin.inline"
+            && item.feature_code == "url.open"
+            && item.kind == ItemKind::System
+            && suntools_plugin::matcher::parse_http_url(target).is_some())
+}
+
 impl LauncherView {
     fn tool_for_item(&self, item: &SearchItem) -> Option<ActiveTool> {
         if !item.opens_tool_view() {
@@ -30,7 +51,7 @@ impl LauncherView {
             }
             return;
         }
-        if self.query.trim().is_empty() {
+        if self.is_home_mode() {
             match self.home_focus {
                 HomeFocus::Clipboard => {
                     if let Some(s) = &self.clipboard_suggestion {
@@ -61,7 +82,7 @@ impl LauncherView {
         if self.active_tool.is_some() || self.onboarding.is_some() || self.launching {
             return;
         }
-        if self.query.trim().is_empty() {
+        if self.is_home_mode() {
             if let Some(tile) = self.cached_home_tile_at(idx, cx) {
                 self.home_focus = HomeFocus::Tile(idx);
                 self.execute_item(tile, window, cx);
@@ -83,13 +104,17 @@ impl LauncherView {
         let state = cx.global::<AppState>().clone();
         self.action_menu = None;
 
-        if item.id == "tool:settings" || item.plugin_id == "builtin.settings" {
+        if (item.id == "tool:settings" && item.plugin_id.starts_with("builtin."))
+            || item.plugin_id == "builtin.settings"
+        {
             self.open_tool(ActiveTool::Settings, window, cx);
             return;
         }
 
-        if let Some(qr_text) = item.qr_text() {
-            Self::ensure_qr_preview(&mut self.qr_cache, qr_text, cx);
+        if item.plugin_id == "builtin.qr"
+            && let Some(qr_text) = item.qr_text()
+        {
+            Self::ensure_qr_preview(&mut self.qr_cache, qr_text, Some(window), cx);
             self.copy_ready_qr(&item.id, cx);
             return;
         }
@@ -121,7 +146,6 @@ impl LauncherView {
         }
         if item.plugin_id == "builtin.screenshot" {
             state.engine.record_use(&item.id);
-            self.hide_self(false, window, cx);
             state.emit(AppEvent::StartScreenshot);
             return;
         }
@@ -132,16 +156,14 @@ impl LauncherView {
             return;
         }
 
-        if let Some(action_val) = item.payload.get("system_action") {
+        if item.plugin_id == "builtin.system"
+            && item.kind == ItemKind::System
+            && let Some(action_val) = item.payload.get("system_action")
+        {
             let Ok(action) = serde_json::from_value::<SystemAction>(action_val.clone()) else {
                 return;
             };
-            if item.payload.get("confirm").and_then(|v| v.as_bool()) == Some(true)
-                || matches!(
-                    action,
-                    SystemAction::Shutdown | SystemAction::Restart | SystemAction::EmptyTrash
-                )
-            {
+            if system_action_requires_confirm(action) {
                 // Only a separate confirmation gesture can execute this action.
                 let since = std::time::Instant::now();
                 self.pending_confirm = Some(PendingConfirmation {
@@ -170,7 +192,9 @@ impl LauncherView {
             return;
         }
 
-        if let Some(target) = item.open_target().map(str::to_owned) {
+        if let Some(target) = item.open_target().map(str::to_owned)
+            && allows_direct_open(&item, &target)
+        {
             self.spawn_launch_action(
                 Some(item.id),
                 "启动失败",
@@ -202,6 +226,7 @@ impl LauncherView {
         let engine = cx.global::<AppState>().engine.clone();
         let item_id = item.id.clone();
         let plugin_id = item.plugin_id.clone();
+        let caller_plugin_id = plugin_id.clone();
         let feature_code = item.feature_code.clone();
         let payload = item.payload.clone();
         let pending = spawn_shell_action(move || {
@@ -283,10 +308,25 @@ impl LauncherView {
                                 );
                             }
                             suntools_plugin::ExecuteResult::ShowList { items } => {
+                                // Pin every returned item to the calling external plugin and strip
+                                // privileged kinds so ShowList cannot spoof builtin.system/apps.
+                                let items: Vec<SearchItem> = items
+                                    .into_iter()
+                                    .map(|mut sub| {
+                                        sub.plugin_id = caller_plugin_id.clone();
+                                        if matches!(sub.kind, ItemKind::System | ItemKind::App) {
+                                            sub.kind = ItemKind::Tool;
+                                        }
+                                        sub
+                                    })
+                                    .collect();
+                                this.plugin_list_active = true;
+                                this.clear_clipboard_suggestion();
                                 this.replace_results(
                                     suntools_core::engine::SearchResults::from_items(items),
                                 );
                                 this.selected = 0;
+                                this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
                                 this.sync_window_size(window, true, cx);
                                 cx.notify();
                             }
@@ -382,7 +422,7 @@ impl LauncherView {
                     this.finish_launch(id, result, failure, window, cx);
                 } else {
                     match result {
-                        Ok(()) => this.hide_self(false, window, cx),
+                        Ok(()) => this.hide_self(false, false, window, cx),
                         Err(err) => {
                             if resize_on_err {
                                 this.sync_window_size(window, true, cx);
@@ -413,7 +453,7 @@ impl LauncherView {
         match result {
             Ok(()) => {
                 cx.global::<AppState>().engine.record_use(id);
-                self.hide_self(false, window, cx);
+                self.hide_self(false, false, window, cx);
             }
             Err(err) => self.show_toast(ToastKind::Error, format!("{failure}：{err}"), cx),
         }
@@ -439,7 +479,10 @@ impl LauncherView {
             kind: ActionKind::Open,
         });
 
-        if item.kind == ItemKind::App && item.open_target().is_some() {
+        if item.plugin_id == "builtin.apps"
+            && item.kind == ItemKind::App
+            && item.open_target().is_some()
+        {
             if cfg!(target_os = "windows") {
                 options.push(ActionOption {
                     label: "以管理员身份打开".into(),
@@ -459,7 +502,9 @@ impl LauncherView {
                     kind: ActionKind::CopyPath,
                 });
             }
-        } else if let Some(text) = item.qr_text() {
+        } else if item.plugin_id == "builtin.qr"
+            && let Some(text) = item.qr_text()
+        {
             options.push(ActionOption {
                 label: "在独立窗口中打开".into(),
                 icon: LucideIcon::ExternalLink,
@@ -468,7 +513,9 @@ impl LauncherView {
                     scan: false,
                 }),
             });
-        } else if item.id == "tool:settings" || item.plugin_id == "builtin.settings" {
+        } else if (item.id == "tool:settings" && item.plugin_id.starts_with("builtin."))
+            || item.plugin_id == "builtin.settings"
+        {
             options.push(ActionOption {
                 label: "在独立窗口中打开".into(),
                 icon: LucideIcon::ExternalLink,
@@ -526,6 +573,9 @@ impl LauncherView {
         match kind {
             ActionKind::Open => self.execute_item(item.clone(), window, cx),
             ActionKind::RunAsAdmin => {
+                if item.plugin_id != "builtin.apps" || item.kind != ItemKind::App {
+                    return;
+                }
                 let Some(target) = item.open_target().map(str::to_owned) else {
                     return;
                 };
@@ -539,6 +589,9 @@ impl LauncherView {
                 );
             }
             ActionKind::RevealInFolder => {
+                if item.plugin_id != "builtin.apps" || item.kind != ItemKind::App {
+                    return;
+                }
                 let Some(target) = item.open_target().map(std::path::PathBuf::from) else {
                     return;
                 };
@@ -552,6 +605,9 @@ impl LauncherView {
                 );
             }
             ActionKind::CopyPath => {
+                if item.plugin_id != "builtin.apps" || item.kind != ItemKind::App {
+                    return;
+                }
                 let Some(target) = item.open_target() else {
                     return;
                 };
@@ -565,7 +621,7 @@ impl LauncherView {
             ActionKind::OpenDetached(tool) => {
                 if matches!(tool, ActiveTool::Settings) {
                     window_manager::open_settings_window(cx);
-                    self.hide_self(false, window, cx);
+                    self.hide_self(false, false, window, cx);
                 } else {
                     self.open_or_detach_tool(tool, window, cx);
                 }

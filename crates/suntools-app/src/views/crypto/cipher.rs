@@ -18,6 +18,7 @@ impl CryptoView {
         cx: &mut Context<Self>,
     ) {
         if self.cipher_kind != kind {
+            self.cancel_transform_task();
             self.cipher_kind = kind;
             self.clear_output();
             self.inline_err = self.cipher_validation_hint(cx);
@@ -27,6 +28,7 @@ impl CryptoView {
 
     fn select_key_encoding(&mut self, enc: KeyEncoding, cx: &mut Context<Self>) {
         if self.cipher_key_enc != enc {
+            self.cancel_transform_task();
             self.cipher_key_enc = enc;
             self.clear_output();
             self.inline_err = self.cipher_validation_hint(cx);
@@ -125,6 +127,7 @@ impl CryptoView {
                                     .xsmall()
                                     .selected_index(fmt_idx)
                                     .on_click(cx.listener(|t, idx: &usize, _, cx| {
+                                        t.cancel_transform_task();
                                         t.clear_output();
                                         t.inline_err = None;
                                         t.cipher_fmt = if *idx == 1 {
@@ -146,7 +149,12 @@ impl CryptoView {
                             .occlude()
                             .child(
                                 with_tip(
-                                    apple_primary_btn("do-c-enc", "加密", p),
+                                    apple_primary_btn(
+                                        "do-c-enc",
+                                        if self.transforming { "处理中…" } else { "加密" },
+                                        p,
+                                    )
+                                    .when(self.transforming, |b| b.opacity(0.6).cursor_default()),
                                     if cfg!(target_os = "macos") {
                                         "加密  ⌘Enter"
                                     } else {

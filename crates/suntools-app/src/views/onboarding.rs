@@ -22,6 +22,8 @@ pub struct OnboardingDone;
 pub struct OnboardingView {
     focus_handle: FocusHandle,
     initial_focus_done: bool,
+    initial_launcher_hotkey: String,
+    initial_screenshot_hotkey: String,
     launcher_hotkey: String,
     screenshot_hotkey: String,
     pin_hotkey: String,
@@ -45,6 +47,8 @@ impl OnboardingView {
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             initial_focus_done: false,
+            initial_launcher_hotkey: cfg.launcher_hotkey.clone(),
+            initial_screenshot_hotkey: cfg.screenshot_hotkey.clone(),
             launcher_hotkey: cfg.launcher_hotkey,
             screenshot_hotkey: cfg.screenshot_hotkey,
             pin_hotkey: cfg.pin_clipboard_hotkey,
@@ -127,6 +131,27 @@ impl OnboardingView {
             }
         }
     }
+    fn visible_hotkey_warnings(&self, cx: &App) -> Vec<String> {
+        let launcher_changed =
+            !hotkeys::hotkeys_conflict(&self.launcher_hotkey, &self.initial_launcher_hotkey)
+                && self.launcher_hotkey != self.initial_launcher_hotkey;
+        let screenshot_changed =
+            !hotkeys::hotkeys_conflict(&self.screenshot_hotkey, &self.initial_screenshot_hotkey)
+                && self.screenshot_hotkey != self.initial_screenshot_hotkey;
+        let mut hotkey_errors: Vec<String> = cx
+            .global::<AppState>()
+            .hotkey_warnings
+            .lock()
+            .iter()
+            .filter(|w| {
+                !(launcher_changed && w.starts_with("呼出热键"))
+                    && !(screenshot_changed && w.starts_with("截图热键"))
+            })
+            .cloned()
+            .collect();
+        hotkey_errors.extend(self.hotkey_conflict.clone());
+        hotkey_errors
+    }
 }
 
 impl Render for OnboardingView {
@@ -136,8 +161,7 @@ impl Render for OnboardingView {
             window.focus(&self.focus_handle, cx);
         }
         let p = Palette::of(cx);
-        let mut hotkey_errors = cx.global::<AppState>().hotkey_warnings.lock().clone();
-        hotkey_errors.extend(self.hotkey_conflict.clone());
+        let hotkey_errors = self.visible_hotkey_warnings(cx);
         let recovery_notice = cx.global::<AppState>().config().recovery_notice;
 
         let launcher_alts = if cfg!(target_os = "macos") {
@@ -560,6 +584,36 @@ mod tests {
             w.click(("ob-s", 1usize), cx);
             assert!(view.read(cx).hotkey_conflict.is_none());
             assert_eq!(view.read(cx).screenshot_hotkey, "Control+Shift+KeyA");
+        });
+    }
+
+    #[test]
+    fn picking_alternative_hotkey_clears_stale_startup_warning() {
+        let mut app = app();
+        app.update(|cx| {
+            let st = cx.global::<AppState>().clone();
+            let mut config = st.config();
+            config.onboarding_done = false;
+            st.engine.update_config(config).unwrap();
+            let mut warns = st.hotkey_warnings.lock();
+            warns.push("呼出热键 Alt+Space 已被其他程序占用".into());
+            warns.push("截图热键 Alt+A 已被其他程序占用".into());
+        });
+        let (view, cx) = render(&mut app, |_, cx| OnboardingView::new(cx));
+        cx.simulate_resize(size(px(680.), px(640.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(view.read(cx).visible_hotkey_warnings(cx).len(), 2);
+
+            // Pick an alternative launcher hotkey -> launcher startup warning clears.
+            w.click(("ob-l", 1usize), cx);
+            let after_launcher = view.read(cx).visible_hotkey_warnings(cx);
+            assert_eq!(after_launcher.len(), 1);
+            assert!(after_launcher[0].starts_with("截图热键"));
+
+            // Pick an alternative screenshot hotkey -> screenshot startup warning clears too.
+            w.click(("ob-s", 1usize), cx);
+            assert!(view.read(cx).visible_hotkey_warnings(cx).is_empty());
         });
     }
 }

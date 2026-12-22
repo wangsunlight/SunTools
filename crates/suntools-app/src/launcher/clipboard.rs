@@ -2,6 +2,16 @@ use super::*;
 use crate::ui::preview_line;
 use gpui_kit::component::Sizable as _;
 
+// Estimates display width for clipboard banner inline values using character widths
+// instead of UTF-8 byte lengths, capped so long/CJK values never overflow the banner.
+fn estimate_banner_text_width(s: &str) -> f32 {
+    let width: f32 = s
+        .chars()
+        .map(|c| if c.is_ascii() { 8.0 } else { 14.0 })
+        .sum();
+    (width + 6.0).clamp(32.0, 280.0)
+}
+
 // Only the visible launcher requests a snapshot. Never watch clipboard changes.
 fn clipboard_allowed(visible: bool, cfg: &AppConfig) -> bool {
     visible && cfg.onboarding_done && !cfg.read_only && cfg.recovery_notice.is_none()
@@ -57,7 +67,7 @@ impl LauncherView {
                 if this.clipboard_gen != clip_gen
                     || this.active_tool.is_some()
                     || this.onboarding.is_some()
-                    || !this.query.trim().is_empty()
+                    || !this.is_home_mode()
                     || !cx.global::<AppState>().windows.lock().launcher_visible
                 {
                     return;
@@ -224,7 +234,8 @@ impl LauncherView {
                         .id("clip-output")
                         .test_support()
                         .min_w_0()
-                        .w(px(main.len() as f32 * 8. + 4.))
+                        .w(px(estimate_banner_text_width(main)))
+                        .max_w_full()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             preview_line("clip-main", "剪贴板转换结果", main, window, cx)

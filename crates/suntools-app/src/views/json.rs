@@ -5,7 +5,7 @@ use crate::ui::{
     render_toast_overlay, with_tip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Paste, Rope};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Paste, Rope, RopeExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use suntools_plugin::json::{JsonErrorInfo, auto_format, format_json, minify_json, validate_json};
@@ -45,12 +45,48 @@ fn background_json(text: &str) -> bool {
             .is_some()
 }
 
+fn background_json_rope(rope: &Rope) -> bool {
+    if rope.len() > ASYNC_BYTES {
+        return true;
+    }
+    let mut openers = 0usize;
+    for chunk in rope.chunks() {
+        for &b in chunk.as_bytes() {
+            if matches!(b, b'[' | b'{') {
+                openers += 1;
+                if openers >= 64 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn compute_line_count(text: &str) -> usize {
     if text.is_empty() {
         0
     } else {
         text.lines().count().max(1)
     }
+}
+
+fn compute_rope_line_count(rope: &Rope) -> usize {
+    let len = rope.len();
+    if len == 0 {
+        return 0;
+    }
+    let raw = rope.lines_len();
+    let ends_with_newline = rope.byte(len - 1) == b'\n';
+    if ends_with_newline {
+        raw.saturating_sub(1).max(1)
+    } else {
+        raw.max(1)
+    }
+}
+
+fn rope_is_blank(rope: &Rope) -> bool {
+    rope.chunks().all(|chunk| chunk.trim().is_empty())
 }
 
 impl JsonView {
@@ -113,9 +149,9 @@ impl JsonView {
                         return;
                     }
                     this.suppress_validation_for = None;
-                    let val = text.to_string();
-                    this.update_text_stats(&val);
-                    this.refresh_validation(val, cx);
+                    let rope = text.clone();
+                    this.update_rope_stats(&rope);
+                    this.refresh_validation_rope(rope, cx);
                     cx.notify();
                 }
             },
@@ -154,6 +190,12 @@ impl JsonView {
         self.is_empty = text.trim().is_empty();
     }
 
+    fn update_rope_stats(&mut self, rope: &Rope) {
+        self.line_count = compute_rope_line_count(rope);
+        self.byte_len = rope.len() as u64;
+        self.is_empty = rope_is_blank(rope);
+    }
+
     pub fn load_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |s, cx| s.replace_all(text, window, cx));
@@ -183,6 +225,36 @@ impl JsonView {
 
     fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.toast.show_timed(kind, msg, cx, |v| &mut v.toast);
+    }
+
+    fn refresh_validation_rope(&mut self, rope: Rope, cx: &mut Context<Self>) {
+        self.transform = None;
+        self.validation = None;
+        self.checking = false;
+        self.error = None;
+        if self.is_empty {
+            return;
+        }
+        if background_json_rope(&rope) {
+            self.checking = true;
+            // Defer materializing the full String until after debounce and off the UI thread.
+            self.validation = Some(super::background(
+                cx,
+                true,
+                move || {
+                    let text = rope.to_string();
+                    validate_json(&text).err()
+                },
+                |this, error, cx| {
+                    this.checking = false;
+                    this.error = error;
+                    cx.notify();
+                },
+            ));
+        } else {
+            let text = rope.to_string();
+            self.error = validate_json(&text).err();
+        }
     }
 
     fn refresh_validation(&mut self, text: String, cx: &mut Context<Self>) {
@@ -790,5 +862,31 @@ mod interaction_tests {
             "ctrl-z"
         });
         cx.update(|_, cx| assert_eq!(view.read(cx).current_text(cx), raw));
+    }
+
+    #[test]
+    fn rope_stats_match_string_line_count_and_blank_checks() {
+        for sample in [
+            "",
+            "   ",
+            "\n\t  \r\n",
+            "{}",
+            "{}\n",
+            "{\n  \"a\": 1,\n  \"b\": \"中文\"\n}",
+            "a\r\nb\r\n",
+            "line1\n\nline3",
+        ] {
+            let rope = super::Rope::from(sample);
+            assert_eq!(
+                super::compute_rope_line_count(&rope),
+                super::compute_line_count(sample),
+                "sample={sample:?}"
+            );
+            assert_eq!(
+                super::rope_is_blank(&rope),
+                sample.trim().is_empty(),
+                "sample={sample:?}"
+            );
+        }
     }
 }

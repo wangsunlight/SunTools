@@ -6,26 +6,20 @@ impl CryptoView {
             return;
         }
         self.picking_file = true;
-        let was_embedded = self.embedded;
-        if was_embedded {
-            set_native_topmost(window, false);
-        }
-        let rx = spawn_native_dialog(|| rfd::FileDialog::new().pick_file());
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = rx.recv().await.ok().flatten();
-            if was_embedded {
-                let _ = cx.update(|window, _| {
-                    set_native_topmost(window, true);
-                });
-            }
-            let _ = this.update(cx, |this, cx| {
+        run_embedded_dialog(
+            self.embedded,
+            window,
+            cx,
+            || rfd::FileDialog::new().pick_file(),
+            |this, picked, _, cx| {
                 this.picking_file = false;
-                if let Some(path) = picked {
+                if let Ok(Some(path)) = picked {
                     this.hash_file(path, cx);
+                } else {
+                    cx.notify();
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(super) fn hash_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {

@@ -27,6 +27,10 @@ pub enum AppEvent {
     OpenSettings,
     CheckForUpdates,
     UpdateStatusChanged,
+    LaunchInstallerAndQuit {
+        path: std::path::PathBuf,
+        expected_sha256: String,
+    },
     Quit,
 }
 
@@ -130,8 +134,11 @@ pub struct WindowRegistry {
     pub launcher_view: Option<Entity<crate::launcher::LauncherView>>,
     pub launcher_opening: bool,
     pub launcher_visible: bool,
-    /// Timestamp when the launcher was last hidden, used to prevent tray-click double bounce.
+    /// Timestamp when the launcher was last hidden, used for compositor settle and tray debounce.
     pub last_hidden_at: Option<Instant>,
+    /// True only when the most recent hide came from window blur (used to debounce tray-click reopen
+    /// without swallowing a quick hotkey reopen after an explicit `Esc` dismiss).
+    pub last_hidden_by_blur: bool,
     /// Timestamp when the launcher was last shown, used to ignore transient blur and skip redundant re-centering.
     pub last_shown_at: Option<Instant>,
     pub settings: Option<AnyWindowHandle>,
@@ -232,6 +239,7 @@ impl AppState {
         if prev.launcher_hotkey != cfg.launcher_hotkey
             || prev.screenshot_hotkey != cfg.screenshot_hotkey
             || prev.pin_clipboard_hotkey != cfg.pin_clipboard_hotkey
+            || !self.hotkey_warnings.lock().is_empty()
         {
             use crate::hotkeys::HotkeyController;
             anyhow::ensure!(
@@ -310,6 +318,19 @@ impl AppState {
 
 pub fn apply_theme(mode: ThemeMode, cx: &mut App) {
     let is_dark = ui::apply_suntools_theme(mode, cx);
+    apply_theme_to_windows(is_dark, cx);
+}
+
+pub fn apply_theme_with_appearance(
+    mode: ThemeMode,
+    appearance: Option<WindowAppearance>,
+    cx: &mut App,
+) {
+    let is_dark = ui::apply_suntools_theme_with_appearance(mode, appearance, cx);
+    apply_theme_to_windows(is_dark, cx);
+}
+
+fn apply_theme_to_windows(is_dark: bool, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some(state) = cx.try_global::<AppState>().cloned() {
             // Snapshot handles and release the registry lock BEFORE calling `cx.update_window`
@@ -418,6 +439,17 @@ pub fn bgra_into_render_image(bgra: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
 }
 
+/// Clones the BGRA pixels of a single-frame `RenderImage` into a fresh `RenderImage` with its own
+/// independent `ImageId`, so releasing the original window's image never evicts a detached copy.
+pub fn clone_render_image(src: &RenderImage) -> Option<Arc<RenderImage>> {
+    let sz = src.size(0);
+    let w = u32::try_from(sz.width.0).ok()?;
+    let h = u32::try_from(sz.height.0).ok()?;
+    let bytes = src.as_bytes(0)?;
+    let buf = RgbaImage::from_raw(w, h, bytes.to_vec())?;
+    Some(bgra_into_render_image(buf))
+}
+
 static LAST_SELF_COPIED: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
 pub(crate) fn text_fingerprint(text: &str) -> [u8; 32] {
@@ -456,13 +488,34 @@ pub fn read_text_from_clipboard() -> Result<String> {
     cb.get_text().context("剪贴板中没有文本内容")
 }
 
-/// Reads UTF-8 text from the system clipboard only when non-empty and within `max_bytes`.
-pub fn read_clipboard_text_bounded(max_bytes: usize) -> Option<String> {
-    let txt = read_text_from_clipboard().ok()?;
-    if txt.trim().is_empty() || txt.len() > max_bytes {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardTextResult {
+    Text(String),
+    Empty,
+    TooLarge,
+}
+
+/// Reads UTF-8 text from the system clipboard, distinguishing empty/missing text from oversized text.
+pub fn read_clipboard_text_checked(max_bytes: usize) -> ClipboardTextResult {
+    let Ok(txt) = read_text_from_clipboard() else {
+        return ClipboardTextResult::Empty;
+    };
+    if txt.trim().is_empty() {
+        ClipboardTextResult::Empty
+    } else if txt.len() > max_bytes {
+        ClipboardTextResult::TooLarge
+    } else {
+        ClipboardTextResult::Text(txt)
     }
-    Some(txt)
+}
+
+/// Reads UTF-8 text from the system clipboard only when non-empty and within `max_bytes`.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_clipboard_text_bounded(max_bytes: usize) -> Option<String> {
+    match read_clipboard_text_checked(max_bytes) {
+        ClipboardTextResult::Text(txt) => Some(txt),
+        ClipboardTextResult::Empty | ClipboardTextResult::TooLarge => None,
+    }
 }
 
 /// Reads an RGBA image from the system clipboard if present.
@@ -577,6 +630,41 @@ where
         })
         .ok();
     rx
+}
+
+/// Runs a native file/folder dialog on a dedicated STA thread, temporarily dropping always-on-top
+/// while embedded in the launcher and restoring it afterwards only when the launcher is still visible.
+pub fn run_embedded_dialog<V, T, F, OnDone>(
+    embedded: bool,
+    window: &mut Window,
+    cx: &mut gpui_kit::Context<V>,
+    dialog: F,
+    on_done: OnDone,
+) where
+    V: 'static,
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    OnDone: FnOnce(
+            &mut V,
+            std::result::Result<T, async_channel::RecvError>,
+            &mut Window,
+            &mut gpui_kit::Context<V>,
+        ) + 'static,
+{
+    if embedded {
+        set_native_topmost(window, false);
+    }
+    let rx = spawn_native_dialog(dialog);
+    cx.spawn_in(window, async move |this, cx| {
+        let result = rx.recv().await;
+        let _ = this.update_in(cx, |view, window, cx| {
+            if embedded && cx.global::<AppState>().windows.lock().launcher_visible {
+                set_native_topmost(window, true);
+            }
+            on_done(view, result, window, cx);
+        });
+    })
+    .detach();
 }
 
 /// Runs a blocking native shell or OS action on a dedicated OS thread (away from GPUI's UI thread

@@ -60,7 +60,7 @@ impl HotkeyController {
                     if event.state != HotKeyState::Pressed {
                         continue;
                     }
-                    let snap = *ids_bg.read().unwrap();
+                    let snap = *ids_bg.read().unwrap_or_else(|e| e.into_inner());
                     if Some(event.id) == snap.launcher {
                         let _ = events_tx.try_send(AppEvent::ToggleLauncher);
                     } else if Some(event.id) == snap.screenshot {
@@ -90,7 +90,7 @@ impl HotkeyController {
         let mut added = Vec::new();
         let mut next = Vec::new();
         let mut ids = [None; 3];
-        let active = *self.ids.read().unwrap();
+        let active = *self.ids.read().unwrap_or_else(|e| e.into_inner());
         let previous_ids = [active.launcher, active.screenshot, active.pin_clipboard];
         let mut warnings = Vec::new();
         let result = (|| {
@@ -141,7 +141,7 @@ impl HotkeyController {
             return Err(err);
         }
         let [launcher, screenshot, pin_clipboard] = ids;
-        *self.ids.write().unwrap() = HotkeyIds {
+        *self.ids.write().unwrap_or_else(|e| e.into_inner()) = HotkeyIds {
             launcher,
             screenshot,
             pin_clipboard,
@@ -228,9 +228,27 @@ pub fn keystroke_to_spec(ks: &Keystroke) -> Option<String> {
         "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
             key_lower.to_ascii_uppercase()
         }
-        "`" | "backquote" => "Backquote".to_string(),
-        "/" | "slash" => "Slash".to_string(),
-        ";" | "semicolon" => "Semicolon".to_string(),
+        "`" | "~" | "backquote" => "Backquote".to_string(),
+        "-" | "_" | "minus" => "Minus".to_string(),
+        "=" | "+" | "equal" => "Equal".to_string(),
+        "[" | "{" | "bracketleft" => "BracketLeft".to_string(),
+        "]" | "}" | "bracketright" => "BracketRight".to_string(),
+        "\\" | "|" | "backslash" => "Backslash".to_string(),
+        ";" | ":" | "semicolon" => "Semicolon".to_string(),
+        "'" | "\"" | "quote" => "Quote".to_string(),
+        "," | "<" | "comma" => "Comma".to_string(),
+        "." | ">" | "period" => "Period".to_string(),
+        "/" | "?" | "slash" => "Slash".to_string(),
+        "!" => "Digit1".to_string(),
+        "@" => "Digit2".to_string(),
+        "#" => "Digit3".to_string(),
+        "$" => "Digit4".to_string(),
+        "%" => "Digit5".to_string(),
+        "^" => "Digit6".to_string(),
+        "&" => "Digit7".to_string(),
+        "*" => "Digit8".to_string(),
+        "(" => "Digit9".to_string(),
+        ")" => "Digit0".to_string(),
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_alphabetic() {
@@ -244,11 +262,13 @@ pub fn keystroke_to_spec(ks: &Keystroke) -> Option<String> {
         _ => return None,
     };
 
-    let is_fn = code_token.starts_with('F') && code_token.len() >= 2;
-    let has_mod =
-        ks.modifiers.control || ks.modifiers.alt || ks.modifiers.shift || ks.modifiers.platform;
-    // Require at least one modifier for non-function keys so normal typing cannot be hijacked.
-    if !is_fn && !has_mod {
+    let is_fn = matches!(
+        code_token.as_str(),
+        "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12"
+    );
+    // Require Ctrl, Alt, or Cmd/Win for non-function keys; reject bare keys and Shift-only combos.
+    let has_primary_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+    if !is_fn && !has_primary_mod {
         return None;
     }
 
@@ -317,8 +337,31 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey> {
     }
 
     let key_code = code.ok_or_else(|| anyhow::anyhow!("热键 '{spec}' 缺少主键"))?;
+    if !is_function_key(key_code)
+        && !mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER)
+    {
+        bail!("热键 '{spec}' 必须包含 Ctrl、Alt 或 Cmd/Win 修饰键（或单独使用 F1–F12）");
+    }
     let opt_mods = if mods.is_empty() { None } else { Some(mods) };
     Ok(HotKey::new(opt_mods, key_code))
+}
+
+fn is_function_key(code: Code) -> bool {
+    matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+    )
 }
 
 fn parse_code(s: &str) -> Result<Code> {
@@ -377,8 +420,16 @@ fn parse_code(s: &str) -> Result<Code> {
         "8" | "digit8" => Code::Digit8,
         "9" | "digit9" => Code::Digit9,
         "backquote" | "`" => Code::Backquote,
-        "slash" | "/" => Code::Slash,
+        "minus" | "-" => Code::Minus,
+        "equal" | "=" => Code::Equal,
+        "bracketleft" | "[" => Code::BracketLeft,
+        "bracketright" | "]" => Code::BracketRight,
+        "backslash" | "\\" => Code::Backslash,
         "semicolon" | ";" => Code::Semicolon,
+        "quote" | "'" => Code::Quote,
+        "comma" | "," => Code::Comma,
+        "period" | "." => Code::Period,
+        "slash" | "/" => Code::Slash,
         _ => bail!("不支持的按键: {s}"),
     })
 }
@@ -454,5 +505,86 @@ mod tests {
 
         let bare_p = Keystroke::parse("p").unwrap();
         assert!(!keystroke_matches_hotkey(&bare_p, "Alt+KeyP"));
+    }
+
+    #[test]
+    fn rejects_bare_and_shift_only_non_function_hotkeys() {
+        for bad in [
+            "Space",
+            "Enter",
+            "Escape",
+            "Backspace",
+            "A",
+            "KeyA",
+            "Digit1",
+            "Shift+KeyA",
+            "Shift+Space",
+            "Shift+Digit1",
+        ] {
+            assert!(parse_hotkey(bad).is_err(), "expected {bad} to be rejected");
+        }
+        assert!(parse_hotkey("F1").is_ok());
+        assert!(parse_hotkey("Shift+F1").is_ok());
+        assert!(parse_hotkey("Control+Shift+KeyA").is_ok());
+        assert!(parse_hotkey("Alt+Space").is_ok());
+
+        for bad_ks in ["a", "space", "shift-a", "shift-space", "shift-1"] {
+            let ks = Keystroke::parse(bad_ks).unwrap();
+            assert_eq!(
+                keystroke_to_spec(&ks),
+                None,
+                "expected keystroke {bad_ks} to be rejected"
+            );
+        }
+        assert_eq!(
+            keystroke_to_spec(&Keystroke::parse("f5").unwrap()).as_deref(),
+            Some("F5")
+        );
+        assert_eq!(
+            keystroke_to_spec(&Keystroke::parse("shift-f5").unwrap()).as_deref(),
+            Some("Shift+F5")
+        );
+    }
+
+    #[test]
+    fn keystroke_to_spec_maps_shifted_symbols_back_to_base_codes() {
+        for (sym, expected_code) in [
+            ("!", "Digit1"),
+            ("@", "Digit2"),
+            ("#", "Digit3"),
+            ("$", "Digit4"),
+            ("%", "Digit5"),
+            ("^", "Digit6"),
+            ("&", "Digit7"),
+            ("*", "Digit8"),
+            ("(", "Digit9"),
+            (")", "Digit0"),
+            ("_", "Minus"),
+            ("+", "Equal"),
+            ("{", "BracketLeft"),
+            ("}", "BracketRight"),
+            ("|", "Backslash"),
+            (":", "Semicolon"),
+            ("\"", "Quote"),
+            ("<", "Comma"),
+            (">", "Period"),
+            ("?", "Slash"),
+            ("~", "Backquote"),
+        ] {
+            let ks = Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                key: sym.to_string(),
+                key_char: Some(sym.to_string()),
+            };
+            assert_eq!(
+                keystroke_to_spec(&ks).as_deref(),
+                Some(format!("Control+Shift+{expected_code}").as_str()),
+                "failed mapping shifted symbol {sym}"
+            );
+        }
     }
 }

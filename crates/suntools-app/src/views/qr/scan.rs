@@ -157,7 +157,18 @@ impl QrView {
             }
             _ => {}
         }
-        self.scanner.state = state;
+        let next_img = match &state {
+            ScanState::Ready { image, .. } => Some(Arc::clone(image)),
+            _ => None,
+        };
+        let prev = std::mem::replace(&mut self.scanner.state, state);
+        if let ScanState::Ready { image: old_img, .. } = prev
+            && !next_img
+                .as_ref()
+                .is_some_and(|new_img| Arc::ptr_eq(&old_img, new_img))
+        {
+            cx.drop_image(old_img, Some(w));
+        }
         cx.notify();
     }
 
@@ -243,39 +254,34 @@ impl QrView {
     }
 
     fn pick_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.scanner.picking {
+        if self.scanner.picking || self.scanner.capturing {
             return;
         }
         self.scanner.picking = true;
-        if self.embedded {
-            set_native_topmost(w, false);
-        }
-        let rx = spawn_native_dialog(|| {
-            rfd::FileDialog::new()
-                .add_filter(
-                    "二维码图片",
-                    &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"],
-                )
-                .pick_file()
-        });
-        cx.spawn_in(w, async move |view, cx| {
-            let file = rx.recv().await;
-            let _ = view.update_in(cx, |v, w, cx| {
+        run_embedded_dialog(
+            self.embedded,
+            w,
+            cx,
+            || {
+                rfd::FileDialog::new()
+                    .add_filter(
+                        "二维码图片",
+                        &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"],
+                    )
+                    .pick_file()
+            },
+            |v, file, w, cx| {
                 v.scanner.picking = false;
-                if v.embedded && cx.global::<AppState>().windows.lock().launcher_visible {
-                    set_native_topmost(w, true);
-                }
                 match file {
                     Ok(Some(path)) => v.scan_image(Source::File(path), w, cx),
                     Ok(None) => cx.notify(),
                     Err(_) => v.notify_result(ToastKind::Error, "无法打开文件选择器", cx),
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
-    fn switch_code(&mut self, next: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn switch_code(&mut self, next: bool, w: &mut Window, cx: &mut Context<Self>) {
         let ScanState::Ready {
             image,
             codes,

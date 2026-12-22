@@ -1,6 +1,6 @@
 use crate::state::{
     AppState, copy_image_to_clipboard, copy_text_to_clipboard, rgba_to_render_image,
-    set_native_topmost, spawn_native_dialog,
+    set_native_topmost, spawn_native_dialog, spawn_shell_action,
 };
 use crate::ui::{
     Palette, RADIUS_ITEM, RADIUS_PANEL, TEXT_SM, TEXT_XS, floating_shadow, font_mono,
@@ -92,6 +92,8 @@ pub struct PinView {
     context_menu: Option<(f32, f32)>,
     ocr_result: Option<Entity<TextareaState>>,
     ocr_busy: bool,
+    rotating: bool,
+    copying: bool,
     saving: bool,
     status_hint: Option<String>,
     status_hint_gen: u64,
@@ -137,6 +139,8 @@ impl PinView {
             context_menu: None,
             ocr_result: None,
             ocr_busy: false,
+            rotating: false,
+            copying: false,
             saving: false,
             status_hint: None,
             status_hint_gen: 0,
@@ -185,21 +189,56 @@ impl PinView {
     }
 
     fn rotate_90(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rotated = image::imageops::rotate90(self.rgba.as_ref());
-        cx.drop_image(self.render_image.clone(), Some(window));
-        self.render_image = rgba_to_render_image(&rotated);
-        self.rgba = Arc::new(rotated);
-        self.base_size = (self.base_size.1, self.base_size.0);
-        let (nw, nh) = scaled_size(
-            self.base_size,
-            self.scale,
-            self.min_bounds(),
-            (2400., 1600.),
-        );
-        self.scale = (nw / self.base_size.0.max(1.0)).clamp(0.01, 100.0);
-        window.resize(size(px(nw), px(nh)));
+        if self.rotating {
+            return;
+        }
+        self.rotating = true;
         self.context_menu = None;
-        cx.notify();
+        let rgba = Arc::clone(&self.rgba);
+        cx.spawn_in(window, async move |this, cx| {
+            let (rotated, next_render) = cx
+                .background_executor()
+                .spawn(async move {
+                    let rotated = image::imageops::rotate90(rgba.as_ref());
+                    let render = rgba_to_render_image(&rotated);
+                    (Arc::new(rotated), render)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.rotating = false;
+                cx.drop_image(this.render_image.clone(), Some(window));
+                this.render_image = next_render;
+                this.rgba = rotated;
+                this.base_size = (this.base_size.1, this.base_size.0);
+                let (nw, nh) = scaled_size(
+                    this.base_size,
+                    this.scale,
+                    this.min_bounds(),
+                    (2400., 1600.),
+                );
+                this.scale = (nw / this.base_size.0.max(1.0)).clamp(0.01, 100.0);
+                window.resize(size(px(nw), px(nh)));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn copy_image_async(&mut self, cx: &mut Context<Self>) {
+        if self.copying {
+            return;
+        }
+        self.copying = true;
+        let img = Arc::clone(&self.rgba);
+        let pending = spawn_shell_action(move || copy_image_to_clipboard(&img));
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |this, cx| {
+                this.copying = false;
+                this.copy_status(result, "已复制图片", cx);
+            });
+        })
+        .detach();
     }
 
     fn reset_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -318,9 +357,7 @@ impl PinView {
         self.context_menu = None;
         cx.notify();
         match command {
-            PinCommand::Copy => {
-                self.copy_status(copy_image_to_clipboard(&self.rgba), "已复制图片", cx)
-            }
+            PinCommand::Copy => self.copy_image_async(cx),
             PinCommand::Save => self.save_image(window, cx),
             PinCommand::Ocr => self.run_ocr(window, cx),
             PinCommand::Rotate => self.rotate_90(window, cx),
@@ -635,10 +672,11 @@ mod size_tests {
     }
 }
 
-#[cfg(all(test, feature = "ui-tests", target_os = "windows"))]
+#[cfg(all(test, feature = "ui-tests"))]
 mod interaction_tests {
     use super::{MouseButton, MouseDownEvent, PinView, PlatformInput, RgbaImage, point, px};
     use crate::ui_tests::{app, render};
+    #[cfg(target_os = "windows")]
     use gpui_kit::VisualTestContext;
 
     #[test]
@@ -730,14 +768,21 @@ mod interaction_tests {
         let second = open();
         app.update(|cx| {
             run_pin_command(first.entity_id().as_u64(), super::PinCommand::Rotate, cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
             assert_eq!(first.read(cx).base_size, (96., 160.));
             assert_eq!(second.read(cx).base_size, (160., 96.));
             run_pin_command(first.entity_id().as_u64(), super::PinCommand::Close, cx);
             run_pin_command(first.entity_id().as_u64(), super::PinCommand::Rotate, cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
             assert_eq!(second.read(cx).base_size, (160., 96.));
         });
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn only_a_single_image_press_reaches_the_windows_move_loop() {
         let mut app = app();

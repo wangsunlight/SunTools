@@ -82,6 +82,10 @@ impl PasswordView {
         })
     }
 
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.length.read(cx).is_composing()
+    }
+
     pub fn detach(&self, cx: &App) -> super::ToolBuilder {
         let value = self.output.read(cx).value().to_string();
         let (options, concealed) = (self.options, self.concealed);
@@ -180,7 +184,7 @@ impl PasswordView {
                         apple_icon_btn("pw-minus", LucideIcon::Minus, p)
                             .when(length == MIN_LENGTH, |b| b.opacity(0.4))
                             .on_click(cx.listener(|v, _, w, cx| {
-                                v.change_length(v.options.length - 1, w, cx)
+                                v.change_length(v.options.length.saturating_sub(1), w, cx)
                             }))
                             .test_support(),
                     )

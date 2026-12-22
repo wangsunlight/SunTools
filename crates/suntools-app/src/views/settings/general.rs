@@ -179,12 +179,14 @@ impl SettingsView {
                                         .text_color(p.danger)
                                         .on_click(cx.listener(|t, _, _, cx| {
                                             t.confirm_clear_launcher = false;
-                                            t.set_hotkey(HotkeySlot::Launcher, String::new(), cx);
-                                            t.show_toast(
-                                                ToastKind::Info,
-                                                "已清除呼出主窗口快捷键，可通过系统托盘打开",
-                                                cx,
-                                            );
+                                            if t.set_hotkey(HotkeySlot::Launcher, String::new(), cx)
+                                            {
+                                                t.show_toast(
+                                                    ToastKind::Info,
+                                                    "已清除呼出主窗口快捷键，可通过系统托盘打开",
+                                                    cx,
+                                                );
+                                            }
                                         }))
                                         .test_support(),
                                 ),
@@ -237,8 +239,7 @@ impl SettingsView {
             .text_color(p.brand_text)
             .on_click(cx.listener(|t, _, w, cx| {
                 t.pins_expanded = !t.pins_expanded;
-                if t.pins_expanded {
-                } else {
+                if !t.pins_expanded {
                     w.focus(&t.focus_handle, cx);
                 }
                 cx.notify();

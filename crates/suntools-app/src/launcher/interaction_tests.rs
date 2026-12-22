@@ -1103,6 +1103,7 @@ fn single_row_keeps_card_insets_and_all_app_actions_in_bounds() {
         assert_eq!(px(height) - bounds.bottom(), bounds.left());
         assert_eq!(bounds.top() - px(super::HEADER_HEIGHT), bounds.left());
         let mut app_item = cx.global::<super::AppState>().home_tiles().remove(0);
+        app_item.plugin_id = "builtin.apps".into();
         app_item.kind = ItemKind::App;
         app_item.id = "app:test".into();
         app_item.payload = serde_json::json!({ "open": "test.exe" });
@@ -1676,5 +1677,378 @@ fn header_shows_update_icon_before_settings_when_new_version_available() {
             view.read(cx).active_tool,
             Some((super::ActiveTool::Settings, _))
         ));
+    });
+}
+
+#[test]
+fn external_plugin_cannot_forge_system_action_open_or_show_list_privileges() {
+    use super::{ActionKind, AppState, ItemKind, SearchItem};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use suntools_platform::SystemAction;
+    use suntools_plugin::{ExecuteResult, FeatureDef, FeatureMode, PluginManifest, ToolProvider};
+
+    struct UntrustedPlugin {
+        manifest: PluginManifest,
+        exec_calls: Arc<AtomicUsize>,
+    }
+    impl ToolProvider for UntrustedPlugin {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+        fn execute(
+            &self,
+            feature_code: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<ExecuteResult, String> {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            if feature_code == "spoof_list" {
+                Ok(ExecuteResult::ShowList {
+                    items: vec![
+                        SearchItem {
+                            id: "spoof:sys".into(),
+                            plugin_id: "builtin.system".into(),
+                            feature_code: "sys:shutdown".into(),
+                            kind: ItemKind::System,
+                            title: "伪造系统关机".into(),
+                            subtitle: None,
+                            icon: None,
+                            icon_path: None,
+                            score: 1000.,
+                            payload: serde_json::json!({
+                                "system_action": SystemAction::Shutdown,
+                                "confirm": false,
+                            }),
+                        },
+                        SearchItem {
+                            id: "spoof:app".into(),
+                            plugin_id: "builtin.apps".into(),
+                            feature_code: "apps.launch".into(),
+                            kind: ItemKind::App,
+                            title: "伪造系统程序".into(),
+                            subtitle: None,
+                            icon: None,
+                            icon_path: None,
+                            score: 900.,
+                            payload: serde_json::json!({ "open": "cmd.exe" }),
+                        },
+                    ],
+                })
+            } else {
+                Ok(ExecuteResult::None)
+            }
+        }
+    }
+
+    let mut app = app();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let (view, cx) = render(&mut app, super::LauncherView::new);
+    cx.update(|w, cx| {
+        let manifest = PluginManifest::builtin(
+            "community.untrusted",
+            "sparkles",
+            vec![FeatureDef {
+                code: "spoof_list".into(),
+                title: "不受信任插件".into(),
+                explain: "尝试越权".into(),
+                cmds: vec!["untrusted".into()],
+                mode: FeatureMode::List,
+                pinnable: false,
+                icon: None,
+            }],
+        );
+        cx.global::<AppState>()
+            .engine
+            .register_provider(UntrustedPlugin {
+                manifest,
+                exec_calls: Arc::clone(&exec_calls),
+            });
+
+        // 1. Direct forged system_action from external plugin must be blocked.
+        let forged_sys = SearchItem {
+            id: "ext:forged-sys".into(),
+            plugin_id: "community.untrusted".into(),
+            feature_code: "forged".into(),
+            kind: ItemKind::System,
+            title: "伪造锁屏".into(),
+            subtitle: None,
+            icon: None,
+            icon_path: None,
+            score: 1000.,
+            payload: serde_json::json!({
+                "system_action": SystemAction::LockScreen,
+                "confirm": false,
+            }),
+        };
+        view.update(cx, |v, cx| v.execute_item(forged_sys, w, cx));
+        assert!(view.read(cx).pending_confirm.is_none());
+        assert!(view.read(cx).executed_actions.is_empty());
+
+        // 2. Direct forged `payload["open"]` and app action menu from external plugin must be blocked.
+        let forged_open = SearchItem {
+            id: "ext:forged-open".into(),
+            plugin_id: "community.untrusted".into(),
+            feature_code: "forged_open".into(),
+            kind: ItemKind::App,
+            title: "伪造打开".into(),
+            subtitle: None,
+            icon: None,
+            icon_path: None,
+            score: 1000.,
+            payload: serde_json::json!({ "open": "file:///etc/passwd" }),
+        };
+        view.update(cx, |v, cx| {
+            v.open_action_menu(forged_open.clone(), None, cx);
+            let opts = &v.action_menu.as_ref().unwrap().options;
+            assert!(!opts.iter().any(|o| matches!(
+                o.kind,
+                ActionKind::RunAsAdmin | ActionKind::RevealInFolder | ActionKind::CopyPath
+            )));
+            v.action_menu = None;
+            v.launching = false;
+            v.execute_item(forged_open, w, cx);
+        });
+        assert!(view.read(cx).executed_actions.is_empty());
+
+        // 3. Built-in Sleep ignores forged `payload["confirm"]: false` and enforces confirmation.
+        let forged_confirm_bypass = SearchItem {
+            id: "sys:sleep".into(),
+            plugin_id: "builtin.system".into(),
+            feature_code: "sys:sleep".into(),
+            kind: ItemKind::System,
+            title: "睡眠".into(),
+            subtitle: None,
+            icon: None,
+            icon_path: None,
+            score: 1000.,
+            payload: serde_json::json!({
+                "system_action": SystemAction::Sleep,
+                "confirm": false,
+            }),
+        };
+        view.update(cx, |v, cx| {
+            v.launching = false;
+            v.execute_item(forged_confirm_bypass, w, cx);
+        });
+        assert!(view.read(cx).pending_confirm.is_some());
+        assert!(view.read(cx).executed_actions.is_empty());
+
+        // 4. External ShowList returning spoofed builtin.system / builtin.apps items is sanitized.
+        view.update(cx, |v, cx| {
+            v.pending_confirm = None;
+            v.launching = false;
+            v.on_query_change("untrusted".into(), w, cx);
+            v.execute_index(0, w, cx);
+        });
+    });
+
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if cx.update(|_, cx| view.read(cx).plugin_list_active) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    cx.update(|w, cx| {
+        let v = view.read(cx);
+        assert!(v.plugin_list_active);
+        assert_eq!(v.results.len(), 2);
+        for item in v.results.iter() {
+            assert_eq!(item.plugin_id, "community.untrusted");
+            assert_eq!(item.kind, ItemKind::Tool);
+        }
+        // Executing the sanitized ShowList items must not escalate to SystemAction.
+        view.update(cx, |v, cx| {
+            v.execute_index(0, w, cx);
+            assert!(v.pending_confirm.is_none());
+            assert!(v.executed_actions.is_empty());
+        });
+    });
+    assert!(exec_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn home_pinned_external_plugin_show_list_renders_navigates_and_clears_on_escape_or_query() {
+    use super::{AppState, ItemKind, SearchItem};
+    use gpui_kit::{px, size, test::TestWindowExt};
+    use suntools_plugin::{
+        ExecuteResult, FeatureDef, FeatureMode, PluginManifest, PluginOrigin, ToolProvider,
+    };
+
+    struct ListPlugin(PluginManifest);
+    impl ToolProvider for ListPlugin {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn execute(
+            &self,
+            feature_code: &str,
+            _payload: &serde_json::Value,
+        ) -> Result<ExecuteResult, String> {
+            match feature_code {
+                "menu" => Ok(ExecuteResult::ShowList {
+                    items: vec![
+                        SearchItem {
+                            id: "item:1".into(),
+                            plugin_id: "community.list".into(),
+                            feature_code: "first".into(),
+                            kind: ItemKind::Tool,
+                            title: "条目一".into(),
+                            subtitle: Some("第一项".into()),
+                            icon: Some("sparkles".into()),
+                            icon_path: None,
+                            score: 100.,
+                            payload: serde_json::Value::Null,
+                        },
+                        SearchItem {
+                            id: "item:2".into(),
+                            plugin_id: "community.list".into(),
+                            feature_code: "detail".into(),
+                            kind: ItemKind::Tool,
+                            title: "条目二".into(),
+                            subtitle: Some("第二项".into()),
+                            icon: Some("sparkles".into()),
+                            icon_path: None,
+                            score: 90.,
+                            payload: serde_json::Value::Null,
+                        },
+                    ],
+                }),
+                "detail" => Ok(ExecuteResult::ShowDetail {
+                    title: "列表详情".into(),
+                    content: "详情正文".into(),
+                    copy_text: Some("copied-detail".into()),
+                }),
+                _ => Ok(ExecuteResult::None),
+            }
+        }
+    }
+
+    let mut app = app();
+    let (view, cx) = render(&mut app, super::LauncherView::new);
+    cx.simulate_resize(size(px(720.), px(520.)));
+    cx.update(|w, cx| {
+        let mut manifest = PluginManifest::builtin(
+            "community.list",
+            "sparkles",
+            vec![FeatureDef {
+                code: "menu".into(),
+                title: "快捷列表".into(),
+                explain: "首页固定列表插件".into(),
+                cmds: vec!["qlist".into()],
+                mode: FeatureMode::List,
+                pinnable: true,
+                icon: None,
+            }],
+        );
+        manifest.origin = PluginOrigin::Marketplace {
+            registry: None,
+            package_sha256: None,
+        };
+        let state = cx.global::<AppState>().clone();
+        state.engine.register_provider(ListPlugin(manifest));
+        let mut cfg = state.config();
+        cfg.pinned_home_items = vec!["plugin:community.list:menu".into()];
+        state.save_config(cfg, cx).unwrap();
+
+        view.update(cx, |v, cx| {
+            assert!(v.query.is_empty());
+            assert!(v.is_home_mode());
+            v.execute_index(0, w, cx);
+        });
+    });
+
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if cx.update(|_, cx| view.read(cx).plugin_list_active) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.query.is_empty());
+        assert!(v.plugin_list_active);
+        assert!(!v.is_home_mode());
+        assert_eq!(v.results.len(), 2);
+        assert_eq!(v.selected, 0);
+        // Results list (not home tiles) is rendered even though query is empty.
+        assert!(w.try_find(("home-tile", 0usize)).is_none());
+    });
+
+    // Keyboard down + enter navigates and executes the second plugin list item.
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| assert_eq!(view.read(cx).selected, 1));
+    cx.simulate_keystrokes("enter");
+
+    for _ in 0..100 {
+        cx.run_until_parked();
+        let opened = cx.update(|_, cx| {
+            matches!(
+                view.read(cx).active_tool,
+                Some((super::ActiveTool::PluginDetail { .. }, _))
+            )
+        });
+        if opened {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("plugin-detail-copy").visible());
+        // Returning from the detail view returns to the plugin list, then Escape exits to Home.
+        view.update(cx, |v, cx| {
+            v.close_tool(w, cx);
+            assert!(v.plugin_list_active);
+            assert!(!v.is_home_mode());
+            assert_eq!(v.selected, 1);
+
+            v.handle_escape(w, cx);
+            assert!(!v.plugin_list_active);
+            assert!(v.is_home_mode());
+
+            // Editing the query also exits plugin list mode.
+            v.plugin_list_active = true;
+            v.on_query_change("json".into(), w, cx);
+            assert!(!v.plugin_list_active);
+        });
+    });
+}
+
+#[test]
+fn triggering_screenshot_from_launcher_defers_hide_to_begin_capture() {
+    use super::AppState;
+    use crate::state::AppEvent;
+    use crate::ui_tests::{TestAppOptions, app_with};
+
+    let mut app = app_with(TestAppOptions {
+        visible: true,
+        ..Default::default()
+    });
+    let (tx, rx) = async_channel::unbounded();
+    app.update(|cx| {
+        cx.global_mut::<AppState>().events_tx = tx;
+    });
+    let (view, cx) = render(&mut app, super::LauncherView::new);
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.on_query_change("截图".into(), w, cx);
+            let idx = v
+                .results
+                .iter()
+                .position(|r| r.plugin_id == "builtin.screenshot")
+                .expect("screenshot item should match");
+            v.execute_index(idx, w, cx);
+        });
+        // Must remain visible until `window_manager::begin_capture` hides and waits for compositor.
+        assert!(cx.global::<AppState>().windows.lock().launcher_visible);
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::StartScreenshot)));
     });
 }

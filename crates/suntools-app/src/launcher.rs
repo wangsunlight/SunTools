@@ -11,7 +11,7 @@ use crate::icons::{
 };
 use crate::state::{
     ActiveTool, AppEvent, AppState, copy_text_to_clipboard, format_bytes, raw_window_handle_of,
-    set_native_topmost, spawn_shell_action,
+    run_embedded_dialog, spawn_shell_action,
 };
 use crate::ui::{
     EmptyState, EmptyStateKind, EmptyStateSize, Palette, RADIUS_ITEM, RADIUS_SHELL, SPACE_3,
@@ -26,6 +26,7 @@ use chrono::Local;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -150,10 +151,12 @@ fn resolve_home_tile(key: &str, state: &AppState) -> Option<SearchItem> {
 }
 
 fn pin_key_for_item(item: &SearchItem) -> Option<String> {
-    if item.id == "tool:settings" || item.plugin_id == "builtin.settings" {
+    if (item.id == "tool:settings" && item.plugin_id.starts_with("builtin."))
+        || item.plugin_id == "builtin.settings"
+    {
         return Some("tool:settings".into());
     }
-    if item.kind == ItemKind::App {
+    if item.plugin_id == "builtin.apps" && item.kind == ItemKind::App {
         return Some(item.id.clone());
     }
     if !item.opens_tool_view() {
@@ -235,6 +238,7 @@ pub struct LauncherView {
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     query: String,
+    plugin_list_active: bool,
     results: suntools_core::engine::SearchResults,
     result_version: u64,
     selected: usize,
@@ -246,6 +250,7 @@ pub struct LauncherView {
     tool_cache: ToolCache,
     was_tool_mode: bool,
     last_window_size: Option<(f32, f32)>,
+    reposition_task: Option<Task<()>>,
     last_pointer_pos: Option<Point<Pixels>>,
     suppress_query_change: bool,
     clipboard_suggestion: Option<ClipboardSuggestion>,
@@ -314,7 +319,7 @@ impl LauncherView {
                     let just_shown =
                         shown_at.is_some_and(|t| t.elapsed() < Duration::from_millis(320));
                     if !just_shown {
-                        if this.query.trim().is_empty() {
+                        if this.is_home_mode() {
                             this.replace_results(Default::default());
                             this.selected = 0;
                             this.home_focus = HomeFocus::Tile(0);
@@ -335,11 +340,40 @@ impl LauncherView {
             }
         });
 
+        let sub_appearance = cx.observe_window_appearance(window, |_, window, cx| {
+            let Some(state) = cx.try_global::<AppState>().cloned() else {
+                return;
+            };
+            if state.config().theme == suntools_core::ThemeMode::System {
+                let appearance = window.appearance();
+                let is_dark = matches!(
+                    appearance,
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                );
+                if cx.theme().is_dark() != is_dark {
+                    crate::state::apply_theme_with_appearance(
+                        suntools_core::ThemeMode::System,
+                        Some(appearance),
+                        cx,
+                    );
+                }
+            }
+        });
+
+        cx.on_release(|view, cx| {
+            if let Some(prev) = view.qr_cache.take()
+                && let Some(Ok(code)) = prev.result
+            {
+                cx.drop_image(code.image, None);
+            }
+        })
+        .detach();
+
         let show_onboarding = !cx
             .global::<AppState>()
             .engine
             .with_config(|cfg| cfg.onboarding_done);
-        let mut subscriptions = vec![sub_input, sub_active];
+        let mut subscriptions = vec![sub_input, sub_active, sub_appearance];
         let onboarding = if show_onboarding {
             let ob = cx.new(views::OnboardingView::new);
             let sub_ob = cx.subscribe_in(&ob, window, |this, _, _: &OnboardingDone, w, cx| {
@@ -360,6 +394,7 @@ impl LauncherView {
             focus_handle,
             scroll_handle: UniformListScrollHandle::new(),
             query: String::new(),
+            plugin_list_active: false,
             results: Default::default(),
             result_version: 0,
             selected: 0,
@@ -371,6 +406,7 @@ impl LauncherView {
             tool_cache: ToolCache::default(),
             was_tool_mode: false,
             last_window_size: None,
+            reposition_task: None,
             last_pointer_pos: None,
             suppress_query_change: false,
             clipboard_suggestion: None,
@@ -399,8 +435,25 @@ impl LauncherView {
         view
     }
 
-    fn show_toast(&mut self, kind: ToastKind, msg: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn show_toast(
+        &mut self,
+        kind: ToastKind,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.toast.show_timed(kind, msg, cx, |v| &mut v.toast);
+    }
+
+    pub(super) fn is_home_mode(&self) -> bool {
+        self.query.trim().is_empty() && !self.plugin_list_active
+    }
+
+    pub(super) fn clear_qr_cache(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(prev) = self.qr_cache.take()
+            && let Some(Ok(code)) = prev.result
+        {
+            cx.drop_image(code.image, window);
+        }
     }
 
     fn reset_search_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -412,9 +465,10 @@ impl LauncherView {
         self.selected = 0;
         self.home_focus = HomeFocus::Tile(0);
         self.last_pointer_pos = None;
+        self.plugin_list_active = false;
         self.toast.clear();
         self.replace_results(Default::default());
-        self.qr_cache = None;
+        self.clear_qr_cache(Some(window), cx);
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         if !self.query.is_empty() || !self.search_input.read(cx).value().is_empty() {
             self.query.clear();
@@ -439,12 +493,14 @@ impl LauncherView {
     /// Hiding the workspace only clears launcher state. Drafts stay in the
     /// in-memory views until explicitly cleared, detached or the app exits.
     pub fn prepare_for_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reposition_task = None;
         self.clear_clipboard_suggestion();
         self.reset_search_state(window, cx);
         self.active_tool = None;
         self.active_settings_view = None;
         self.was_tool_mode = false;
         self.dismissed_clipboard = None;
+        self.set_cached_timestamp_active(false, cx);
         cx.notify();
     }
 
@@ -465,6 +521,8 @@ impl LauncherView {
             return;
         }
         if preserve_tool && self.active_tool.is_some() {
+            let ts_active = matches!(self.active_tool, Some((ActiveTool::Timestamp { .. }, _)));
+            self.set_cached_timestamp_active(ts_active, cx);
             self.sync_window_size(window, false, cx);
             self.focus_active_tool(window, cx);
             cx.notify();
@@ -474,14 +532,21 @@ impl LauncherView {
         self.active_tool = None;
         self.active_settings_view = None;
         self.was_tool_mode = false;
+        self.set_cached_timestamp_active(false, cx);
         self.refresh_clipboard(window, cx);
         self.sync_window_size(window, false, cx);
         cx.notify();
     }
 
-    fn hide_self(&mut self, restore_prev_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn hide_self(
+        &mut self,
+        restore_prev_focus: bool,
+        by_blur: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.prepare_for_hide(window, cx);
-        window_manager::hide_launcher_current(window, restore_prev_focus, cx);
+        window_manager::hide_launcher_current(window, restore_prev_focus, by_blur, cx);
     }
 
     fn should_hide_on_blur(&self, cx: &App) -> bool {
@@ -516,7 +581,7 @@ impl LauncherView {
         // The OS may briefly deactivate a window while showing it. If focus
         // stays outside, hide only the same presentation of the launcher.
         let Some(delay) = shown_at.and_then(|t| BLUR_GRACE.checked_sub(t.elapsed())) else {
-            self.hide_self(false, window, cx);
+            self.hide_self(false, true, window, cx);
             return;
         };
         let timer = cx.background_executor().timer(delay);
@@ -528,7 +593,7 @@ impl LauncherView {
                     reg.launcher_visible && reg.last_shown_at == shown_at
                 };
                 if still_visible && !w.is_window_active() && this.should_hide_on_blur(cx) {
-                    this.hide_self(false, w, cx);
+                    this.hide_self(false, true, w, cx);
                 }
             });
         })
@@ -567,7 +632,7 @@ impl LauncherView {
             (lw.max(660.0), ONBOARDING_HEIGHT)
         } else if is_tool {
             (TOOL_WIDTH, tool_height)
-        } else if self.query.trim().is_empty() {
+        } else if self.is_home_mode() {
             let tile_count = self.cached_home_tile_count(cx);
             (
                 lw,
@@ -591,7 +656,7 @@ impl LauncherView {
             let center = mode_changed;
             let st = cx.global::<AppState>().clone();
             let handle = window.window_handle();
-            cx.spawn(async move |_, cx| {
+            self.reposition_task = Some(cx.spawn(async move |_, cx| {
                 for step in 0..2 {
                     if step == 1 {
                         smol::Timer::after(Duration::from_millis(24)).await;
@@ -607,8 +672,7 @@ impl LauncherView {
                         suntools_platform::position_window_in_work_area(raw, center);
                     }
                 }
-            })
-            .detach();
+            }));
         }
     }
 
@@ -640,9 +704,16 @@ impl LauncherView {
                 .ip
                 .as_ref()
                 .is_some_and(|e| e.read(cx).is_composing(cx)),
-            Some(ActiveTool::Settings | ActiveTool::Password | ActiveTool::PluginDetail { .. }) => {
-                false
-            }
+            Some(ActiveTool::Password) => self
+                .active_tool
+                .as_ref()
+                .and_then(|(_, view)| {
+                    view.clone()
+                        .downcast::<views::password::PasswordView>()
+                        .ok()
+                })
+                .is_some_and(|page| page.read(cx).is_composing(cx)),
+            Some(ActiveTool::Settings | ActiveTool::PluginDetail { .. }) => false,
         }
     }
 
@@ -668,11 +739,11 @@ impl LauncherView {
             self.close_tool(window, cx);
             return;
         }
-        if !self.query.trim().is_empty() {
+        if !self.query.trim().is_empty() || self.plugin_list_active {
             self.clear_query(window, cx);
             return;
         }
-        self.hide_self(true, window, cx);
+        self.hide_self(true, false, window, cx);
     }
 
     pub(super) fn clamp_home_focus(&mut self, cx: &App) {
@@ -730,7 +801,7 @@ impl LauncherView {
             }
             return;
         }
-        if self.query.trim().is_empty() {
+        if self.is_home_mode() {
             let tiles = self.cached_home_tile_count(cx);
             let has_clip = self.clipboard_suggestion.is_some();
             let current = self.home_focus.clamped(tiles, has_clip);
@@ -767,7 +838,7 @@ impl LauncherView {
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let is_home = self.query.trim().is_empty();
+        let is_home = self.is_home_mode();
         let primary_key = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -942,7 +1013,7 @@ impl Render for LauncherView {
                         }
                         if t.action_menu.is_some() {
                             t.move_selection("down", cx);
-                        } else if t.query.trim().is_empty() {
+                        } else if t.is_home_mode() {
                             t.move_home_focus_tab(false, cx);
                         } else if t.tab_opens_selected_tool() {
                             t.execute_selected(w, cx);
@@ -960,7 +1031,7 @@ impl Render for LauncherView {
                         if t.action_menu.is_some() {
                             t.move_selection("up", cx);
                             cx.stop_propagation();
-                        } else if t.query.trim().is_empty() {
+                        } else if t.is_home_mode() {
                             t.move_home_focus_tab(true, cx);
                             cx.stop_propagation();
                         }
@@ -1028,7 +1099,7 @@ impl Render for LauncherView {
                     if this.action_menu.is_some() {
                         this.action_menu = None;
                         cx.notify();
-                    } else if this.query.trim().is_empty() {
+                    } else if this.is_home_mode() {
                         if let HomeFocus::Tile(idx) = this.home_focus
                             && let Some(tile) = this.cached_home_tile_at(idx, cx)
                         {
@@ -1070,18 +1141,18 @@ impl Render for LauncherView {
                     cx.stop_propagation();
                     return;
                 }
-                let empty_query = this.query.trim().is_empty();
+                let is_home = this.is_home_mode();
                 match key {
                     "up" | "down" | "pageup" | "pagedown" => {
                         this.move_selection(key, cx);
                         cx.stop_propagation();
                     }
-                    "left" | "right" if empty_query => {
+                    "left" | "right" if is_home => {
                         this.move_selection(key, cx);
                         cx.stop_propagation();
                     }
                     "tab" => {
-                        if empty_query {
+                        if is_home {
                             this.move_home_focus_tab(mods.shift, cx);
                             cx.stop_propagation();
                         } else if !mods.shift && this.tab_opens_selected_tool() {

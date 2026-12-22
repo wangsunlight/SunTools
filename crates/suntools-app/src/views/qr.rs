@@ -1,8 +1,8 @@
 mod scan;
 
 use crate::state::{
-    AppState, copy_image_to_clipboard, rgba_to_render_image, set_native_topmost,
-    spawn_native_dialog,
+    AppState, clone_render_image, copy_image_to_clipboard, rgba_to_render_image,
+    run_embedded_dialog,
 };
 use crate::ui::{
     Palette, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind, ToastState, apple_filled_btn, apple_primary_btn,
@@ -17,20 +17,16 @@ use gpui_kit::*;
 use image::RgbaImage;
 use std::sync::Arc;
 
-pub(crate) fn save_png(
-    image: Arc<RgbaImage>,
-) -> async_channel::Receiver<Option<anyhow::Result<()>>> {
-    spawn_native_dialog(move || {
-        rfd::FileDialog::new()
-            .set_file_name("SunTools_QR.png")
-            .add_filter("PNG", &["png"])
-            .save_file()
-            .map(|path| {
-                image
-                    .save_with_format(path, image::ImageFormat::Png)
-                    .map_err(Into::into)
-            })
-    })
+pub(crate) fn save_png_blocking(image: Arc<RgbaImage>) -> Option<anyhow::Result<()>> {
+    rfd::FileDialog::new()
+        .set_file_name("SunTools_QR.png")
+        .add_filter("PNG", &["png"])
+        .save_file()
+        .map(|path| {
+            image
+                .save_with_format(path, image::ImageFormat::Png)
+                .map_err(Into::into)
+        })
 }
 
 pub(crate) struct Preview {
@@ -80,6 +76,15 @@ impl QrView {
                 this.generate(input.read(cx).value().to_string(), cx);
             }
         });
+        cx.on_release(|view, cx| {
+            if let Some(preview) = view.preview.take() {
+                cx.drop_image(preview.image, None);
+            }
+            if let scan::ScanState::Ready { image, .. } = std::mem::take(&mut view.scanner.state) {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         let mut view = Self {
             embedded,
             input,
@@ -129,7 +134,22 @@ impl QrView {
     pub fn detach(&self, cx: &App) -> super::ToolBuilder {
         let text = self.input.read(cx).value().to_string();
         let scanning = self.scanning;
-        let state = self.scanner.state.clone();
+        // Clone the preview image into a brand-new `RenderImage` (`ImageId`) so releasing
+        // the source embedded `QrView` never evicts the detached window's GPU texture.
+        let state = match &self.scanner.state {
+            scan::ScanState::Ready {
+                image,
+                codes,
+                index,
+            } => clone_render_image(image).map_or(scan::ScanState::Empty, |cloned| {
+                scan::ScanState::Ready {
+                    image: cloned,
+                    codes: Arc::clone(codes),
+                    index: *index,
+                }
+            }),
+            other => other.clone(),
+        };
         Box::new(move |w, cx| {
             cx.new(|cx| {
                 let mut view = Self::open(Some(text), scanning, false, w, cx);
@@ -140,10 +160,21 @@ impl QrView {
         })
     }
 
+    fn replace_preview(&mut self, next: Option<Preview>, cx: &mut Context<Self>) {
+        let next_img = next.as_ref().map(|p| Arc::clone(&p.image));
+        if let Some(old) = std::mem::replace(&mut self.preview, next)
+            && !next_img
+                .as_ref()
+                .is_some_and(|n| Arc::ptr_eq(&old.image, n))
+        {
+            cx.drop_image(old.image, None);
+        }
+    }
+
     fn generate(&mut self, text: String, cx: &mut Context<Self>) {
         // Cancel the previous job and prevent exporting its image while editing.
         self.generation = None;
-        self.preview = None;
+        self.replace_preview(None, cx);
         self.error = None;
         self.toast.clear();
         if !text.trim().is_empty() {
@@ -154,7 +185,7 @@ impl QrView {
                 |this, result, cx| {
                     this.generation = None;
                     match result {
-                        Ok(preview) => this.preview = Some(preview),
+                        Ok(preview) => this.replace_preview(Some(preview), cx),
                         Err(error) => this.error = Some(error.to_string()),
                     }
                     cx.notify();
@@ -183,25 +214,21 @@ impl QrView {
             return;
         }
         self.saving = true;
-        if self.embedded {
-            set_native_topmost(window, false);
-        }
-        let rx = save_png(preview.pixels.clone());
-        cx.spawn_in(window, async move |this, cx| {
-            let result = rx.recv().await;
-            let _ = this.update_in(cx, |this, w, cx| {
+        let pixels = preview.pixels.clone();
+        run_embedded_dialog(
+            self.embedded,
+            window,
+            cx,
+            move || save_png_blocking(pixels),
+            |this, result, _, cx| {
                 this.saving = false;
-                if this.embedded && cx.global::<AppState>().windows.lock().launcher_visible {
-                    set_native_topmost(w, true);
-                }
                 match result {
                     Ok(Some(Ok(()))) => this.notify_result(ToastKind::Success, "二维码已保存", cx),
                     Ok(None) => cx.notify(),
                     _ => this.notify_result(ToastKind::Error, "保存失败，请更换目录后重试", cx),
                 }
-            });
-        })
-        .detach();
+            },
+        );
         cx.notify();
     }
 }
@@ -489,6 +516,81 @@ mod tests {
         cx.update(|_, cx| {
             let pixels = &view.read(cx).preview.as_ref().unwrap().pixels;
             assert_eq!(suntools_capture::decode_qr(pixels).as_deref(), Some("new"));
+        });
+    }
+
+    #[test]
+    fn detach_clones_scan_image_and_switch_code_preserves_shared_image() {
+        use super::scan::ScanState;
+        use crate::state::rgba_to_render_image;
+        use std::sync::Arc;
+
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| QrView::open(None, true, true, w, cx));
+        let original_img = rgba_to_render_image(&image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let weak_orig = Arc::downgrade(&original_img);
+
+        let build = cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.restore_scan(
+                    ScanState::Ready {
+                        image: Arc::clone(&original_img),
+                        codes: Arc::from(["first".to_string(), "second".to_string()]),
+                        index: 0,
+                    },
+                    w,
+                    cx,
+                );
+                // Switching between multiple codes reuses the same RenderImage safely.
+                v.switch_code(true, w, cx);
+                match &v.scanner.state {
+                    ScanState::Ready { image, index, .. } => {
+                        assert_eq!(*index, 1);
+                        assert!(Arc::ptr_eq(image, &original_img));
+                    }
+                    _ => panic!("expected Ready scan state"),
+                }
+                v.detach(cx)
+            })
+        });
+        drop(original_img);
+
+        // Clearing the source view releases the original Arc (and drops its ImageId)
+        // without invalidating the detached clone prepared in `build`.
+        assert!(weak_orig.upgrade().is_some());
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                v.restore_scan(ScanState::Empty, w, cx);
+            });
+        });
+        assert!(weak_orig.upgrade().is_none());
+
+        // Detaching produces a brand-new RenderImage (`ImageId`) independent of the source view.
+        let (shell, cx_det) = render(&mut app, |w, cx| {
+            crate::views::DetachedToolShell::new(build, w, cx)
+        });
+        cx_det.update(|_, cx| {
+            let detached = shell
+                .read(cx)
+                .inner
+                .clone()
+                .downcast::<QrView>()
+                .ok()
+                .unwrap();
+            match &detached.read(cx).scanner.state {
+                ScanState::Ready { image, index, .. } => {
+                    assert_eq!(*index, 1);
+                    assert_eq!(
+                        image.size(0),
+                        gpui_kit::size(gpui_kit::DevicePixels(4), gpui_kit::DevicePixels(4))
+                    );
+                }
+                _ => panic!("expected Ready scan state in detached QrView"),
+            }
         });
     }
 }

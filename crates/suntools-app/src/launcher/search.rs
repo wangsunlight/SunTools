@@ -11,9 +11,9 @@ impl LauncherView {
         {
             self.action_menu = None;
         }
-        if self.query.trim().is_empty() {
+        if self.is_home_mode() {
             self.clamp_home_focus(cx);
-        } else {
+        } else if !self.plugin_list_active {
             let selected_id = self.results.get(self.selected).map(|item| item.id.clone());
             // Refresh only apps, keeping generated values and displaced tools intact.
             let results = cx
@@ -48,17 +48,15 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) {
         if self.query != query {
-            self.qr_cache = None;
+            self.clear_qr_cache(Some(window), cx);
         }
-        let was_empty = self.query.trim().is_empty();
+        let was_home = self.is_home_mode();
+        self.plugin_list_active = false;
         self.query = query;
-        if was_empty && !self.query.trim().is_empty() {
+        let now_home = self.is_home_mode();
+        if was_home && !now_home {
             self.clear_clipboard_suggestion();
-        } else if !was_empty
-            && self.query.trim().is_empty()
-            && self.active_tool.is_none()
-            && self.onboarding.is_none()
-        {
+        } else if !was_home && now_home && self.active_tool.is_none() && self.onboarding.is_none() {
             self.refresh_clipboard(window, cx);
         }
         self.pending_confirm = None;
@@ -83,12 +81,18 @@ impl LauncherView {
     pub(super) fn ensure_qr_preview<'a>(
         cache: &'a mut Option<QrPreview>,
         text: &str,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> &'a mut QrPreview {
         if cache
             .as_ref()
             .is_none_or(|preview| preview.text.as_ref() != text)
         {
+            if let Some(prev) = cache.take()
+                && let Some(Ok(code)) = prev.result
+            {
+                cx.drop_image(code.image, window);
+            }
             let text: Arc<str> = text.into();
             let input = Arc::clone(&text);
             let generation = Arc::clone(&text);
@@ -100,17 +104,33 @@ impl LauncherView {
                     // Replacing the query drops the previous task. Recheck the row as
                     // well: a rescan or keyboard movement can change the selection.
                     let Some(preview) = this.qr_cache.as_mut() else {
+                        if let Ok(code) = result {
+                            cx.drop_image(code.image, None);
+                        }
                         return;
                     };
                     if !Arc::ptr_eq(&preview.text, &generation) {
+                        if let Ok(code) = result {
+                            cx.drop_image(code.image, None);
+                        }
                         return;
                     }
-                    preview.result = Some(result.map_err(|err| err.to_string()));
+                    let next_result = result.map_err(|err| err.to_string());
+                    let next_img = next_result.as_ref().ok().map(|c| Arc::clone(&c.image));
+                    let prev = preview.result.replace(next_result);
                     let copy = std::mem::take(&mut preview.copy_on_ready);
+                    let preview_text = Arc::clone(&preview.text);
+                    if let Some(Ok(old_code)) = prev
+                        && !next_img
+                            .as_ref()
+                            .is_some_and(|n| Arc::ptr_eq(&old_code.image, n))
+                    {
+                        cx.drop_image(old_code.image, None);
+                    }
                     if copy
                         && this.active_tool.is_none()
                         && let Some(row) = this.results.get(this.selected)
-                        && row.qr_text() == Some(&preview.text)
+                        && row.qr_text() == Some(preview_text.as_ref())
                     {
                         let id = row.id.clone();
                         this.copy_ready_qr(&id, cx);
@@ -215,23 +235,29 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) -> Div {
         if self.results.is_empty() {
-            let q_display: String = if self.query.trim().chars().count() > 24 {
-                format!(
-                    "{}…",
-                    self.query.trim().chars().take(24).collect::<String>()
-                )
-            } else {
-                self.query.trim().to_string()
-            };
+            let (empty_title, action_label) =
+                if self.plugin_list_active && self.query.trim().is_empty() {
+                    ("插件未返回结果".to_string(), "返回首页")
+                } else {
+                    let q_display: String = if self.query.trim().chars().count() > 24 {
+                        format!(
+                            "{}…",
+                            self.query.trim().chars().take(24).collect::<String>()
+                        )
+                    } else {
+                        self.query.trim().to_string()
+                    };
+                    (format!("没有匹配「{q_display}」的结果"), "清空搜索")
+                };
             return div().flex_1().min_h_0().child(
                 EmptyState::new(
                     EmptyStateKind::NoResults,
                     EmptyStateSize::Row,
                     LucideIcon::Search,
-                    format!("没有匹配「{q_display}」的结果"),
+                    empty_title,
                 )
                 .action(
-                    apple_pill_chip("clear-search", "清空搜索", false, p).on_click(cx.listener(
+                    apple_pill_chip("clear-search", action_label, false, p).on_click(cx.listener(
                         |this, _, w, cx| {
                             this.clear_query(w, cx);
                         },
@@ -397,9 +423,11 @@ impl LauncherView {
             .as_ref()
             .is_some_and(|p| p.id == selected_item.id);
         let swatch = selected_item.payload.get("color").and_then(|v| v.as_str());
-        let qr_text = selected_item.qr_text();
+        let qr_text = (selected_item.plugin_id == "builtin.qr")
+            .then(|| selected_item.qr_text())
+            .flatten();
         let qr_rendered = qr_text.and_then(|text| {
-            Self::ensure_qr_preview(&mut self.qr_cache, text, cx)
+            Self::ensure_qr_preview(&mut self.qr_cache, text, Some(window), cx)
                 .result
                 .as_ref()
         });
@@ -462,19 +490,20 @@ impl LauncherView {
                                         return;
                                     }
                                     t.saving_qr = true;
-                                    set_native_topmost(w, false);
-                                    let rx = views::qr::save_png(qr_save.clone());
-                                    cx.spawn_in(w, async move |this, cx| {
-                                        let result = rx.recv().await;
-                                        let _ = this.update_in(cx, |t, w, cx| {
+                                    let pixels = qr_save.clone();
+                                    run_embedded_dialog(
+                                        true,
+                                        w,
+                                        cx,
+                                        move || views::qr::save_png_blocking(pixels),
+                                        |t, result, w, cx| {
                                             t.saving_qr = false;
-                                            let visible = cx
+                                            if cx
                                                 .global::<AppState>()
                                                 .windows
                                                 .lock()
-                                                .launcher_visible;
-                                            if visible {
-                                                set_native_topmost(w, true);
+                                                .launcher_visible
+                                            {
                                                 t.focus_search(w, cx);
                                             }
                                             match result {
@@ -490,9 +519,8 @@ impl LauncherView {
                                                     cx,
                                                 ),
                                             }
-                                        });
-                                    })
-                                    .detach();
+                                        },
+                                    );
                                 },
                             )),
                         ),

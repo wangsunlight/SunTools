@@ -150,13 +150,36 @@ fn main() {
         }
     };
 
-    let paths = Arc::new(AppPaths::resolve().expect("failed to resolve SunTools data directory"));
+    let paths = match AppPaths::resolve() {
+        Ok(paths) => Arc::new(paths),
+        Err(err) => {
+            eprintln!("failed to resolve SunTools data directory: {err:#}");
+            if !matches!(args.action, LaunchAction::Silent) {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("SunTools 无法初始化数据目录")
+                    .set_description(format!(
+                        "无法创建或访问本地数据目录，请检查用户目录权限与磁盘空间后重试。\n\n详细信息：{err}"
+                    ))
+                    .show();
+            }
+            return;
+        }
+    };
     let log_guard = init_logging(&paths.logs_dir);
     tracing::info!(
         "starting SunTools v{} on {}",
         env!("CARGO_PKG_VERSION"),
         suntools_platform::os_version_summary()
     );
+    {
+        let updates_dir = paths.cache_dir.join("updates");
+        let _ = std::thread::Builder::new()
+            .name("suntools-update-cleanup".into())
+            .spawn(move || {
+                updater::cleanup_stale_files(&updates_dir);
+            });
+    }
 
     let engine = match SunToolsEngine::open(&paths.data_dir) {
         Ok(engine) => Arc::new(engine),
@@ -288,6 +311,43 @@ fn main() {
                             st.updater.check(st.events_tx.clone(), false);
                         }
                         AppEvent::UpdateStatusChanged => cx.refresh_windows(),
+                        AppEvent::LaunchInstallerAndQuit {
+                            path,
+                            expected_sha256,
+                        } => {
+                            let updates_dir =
+                                cx.global::<AppState>().paths.cache_dir.join("updates");
+                            if let Err(err) = cx.global::<AppState>().engine.flush_usage() {
+                                tracing::warn!("failed to save usage before update: {err:#}");
+                            }
+                            window_manager::close_all_screenshots(cx);
+                            // Release single-instance guard, global hotkeys, tray icon, and log
+                            // handles BEFORE spawning the Windows NSIS installer to avoid file locks.
+                            if cx.has_global::<HotkeyController>() {
+                                drop(cx.remove_global::<HotkeyController>());
+                            }
+                            drop(keep_tray.take());
+                            drop(keep_instance.take());
+                            drop(keep_log.take());
+                            match updater::launch_installer(&path, &expected_sha256, &updates_dir) {
+                                Ok(_) => {
+                                    cx.quit();
+                                    should_quit = true;
+                                }
+                                Err(err) => {
+                                    eprintln!("failed to launch installer: {err:#}");
+                                    rfd::MessageDialog::new()
+                                        .set_level(rfd::MessageLevel::Error)
+                                        .set_title("SunTools 更新启动失败")
+                                        .set_description(format!(
+                                            "安装程序未能启动，请手动打开更新目录或重新下载。\n\n{err}"
+                                        ))
+                                        .show();
+                                    cx.quit();
+                                    should_quit = true;
+                                }
+                            }
+                        }
                         AppEvent::Quit => {
                             if let Err(err) = cx.global::<AppState>().engine.flush_usage() {
                                 tracing::warn!("failed to save usage on exit: {err:#}");

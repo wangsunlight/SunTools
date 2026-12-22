@@ -8,7 +8,7 @@ pub(crate) use tabs::CryptoTabs;
 
 mod hash_state;
 use crate::state::{
-    copy_text_to_clipboard, read_text_from_clipboard, set_native_topmost, spawn_native_dialog,
+    copy_text_to_clipboard, read_text_from_clipboard, run_embedded_dialog, spawn_shell_action,
 };
 use crate::ui::{
     EmptyState, EmptyStateKind, EmptyStateSize, Palette, RADIUS_PANEL, SPACE_2, SPACE_3, SPACE_4,
@@ -47,6 +47,8 @@ pub struct CryptoView {
     hash: HashState,
     hash_task: Option<Task<()>>,
     hash_cancel: Option<Arc<AtomicBool>>,
+    transform_task: Option<Task<()>>,
+    transforming: bool,
     picking_file: bool,
     expected_hash: Entity<InputState>,
     cipher_kind: CipherKind,
@@ -90,6 +92,7 @@ impl CryptoView {
             embedded,
             String::new(),
             String::new(),
+            true,
             window,
             cx,
         )
@@ -103,6 +106,7 @@ impl CryptoView {
         embedded: bool,
         init_key: String,
         init_expected: String,
+        auto_recompute: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -124,6 +128,7 @@ impl CryptoView {
         });
         let sub_in = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::Change) {
+                this.cancel_transform_task();
                 this.inline_err = None;
                 this.clear_output();
                 this.recompute_auto(window, cx);
@@ -148,6 +153,7 @@ impl CryptoView {
             window,
             |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.cancel_transform_task();
                     this.inline_err = None;
                     this.clear_output();
                     this.overwrite_key_until = None;
@@ -166,6 +172,8 @@ impl CryptoView {
             hash: HashState::default(),
             hash_task: None,
             hash_cancel: None,
+            transform_task: None,
+            transforming: false,
             picking_file: false,
             expected_hash,
             cipher_kind: CipherKind::Aes128Gcm,
@@ -177,7 +185,9 @@ impl CryptoView {
             toast: ToastState::default(),
             _subs: subscriptions,
         };
-        view.recompute_auto(window, cx);
+        if auto_recompute {
+            view.recompute_auto(window, cx);
+        }
         view.focus_input(window, cx);
         view
     }
@@ -210,6 +220,11 @@ impl CryptoView {
         self.hash_task = None;
     }
 
+    pub(super) fn cancel_transform_task(&mut self) {
+        self.transform_task = None;
+        self.transforming = false;
+    }
+
     pub fn detach(&self, cx: &App) -> super::ToolBuilder {
         let (tab, enc) = (self.tab, self.enc_kind);
         let input = self.input.read(cx).value().to_string();
@@ -223,19 +238,38 @@ impl CryptoView {
             let page = cx.new(|cx| {
                 // Populate inputs via `default_value` before subscribing so no queued
                 // `InputEvent::Change` can clear the detached output or error.
-                let mut view =
-                    Self::new_with_fields(tab, input, Some(enc), false, key, expected, window, cx);
+                // Skip `recompute_auto` here so file-hash detach never wastes work hashing stale text.
+                let mut view = Self::new_with_fields(
+                    tab,
+                    input,
+                    Some(enc),
+                    false,
+                    key,
+                    expected,
+                    false,
+                    window,
+                    cx,
+                );
                 view.cipher_kind = cipher;
                 view.cipher_fmt = fmt;
                 view.cipher_key_enc = key_enc;
                 view.set_output(output);
                 view.inline_err = error;
-                if let Some(path) = hash.path() {
-                    if hash.pending {
-                        view.hash_file(path.to_owned(), cx);
+                if tab == 1 {
+                    view.cancel_hash_task();
+                    if let Some(path) = hash.path() {
+                        if hash.pending {
+                            view.hash_file(path.to_owned(), cx);
+                        } else {
+                            view.hash = hash;
+                        }
+                    } else if hash.pending {
+                        view.recompute_auto(window, cx);
                     } else {
                         view.hash = hash;
                     }
+                } else if tab == 3 {
+                    view.recompute_auto(window, cx);
                 }
                 view.focus_input(window, cx);
                 view
@@ -273,21 +307,27 @@ impl CryptoView {
     }
 
     fn paste_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match read_text_from_clipboard() {
-            Ok(txt) if !txt.is_empty() => {
-                self.cancel_hash_task();
-                self.hash.reset();
-                self.inline_err = None;
-                self.clear_output();
-                self.input.update(cx, |s, cx| s.set_value(txt, window, cx));
-                if self.tab == 1 || self.tab == 3 {
-                    self.recompute_auto(window, cx);
-                } else {
-                    cx.notify();
+        let pending = spawn_shell_action(read_text_from_clipboard);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = pending.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(txt) if !txt.is_empty() => {
+                    this.cancel_hash_task();
+                    this.cancel_transform_task();
+                    this.hash.reset();
+                    this.inline_err = None;
+                    this.clear_output();
+                    this.input.update(cx, |s, cx| s.set_value(txt, window, cx));
+                    if this.tab == 1 || this.tab == 3 {
+                        this.recompute_auto(window, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
-            }
-            _ => self.show_toast(ToastKind::Info, "剪贴板中没有文本", cx),
-        }
+                _ => this.show_toast(ToastKind::Info, "剪贴板中没有文本", cx),
+            });
+        })
+        .detach();
     }
 
     fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -343,27 +383,58 @@ impl CryptoView {
     }
 
     fn transform(&mut self, reverse: bool, cx: &mut Context<Self>) {
-        let input = self.input.read(cx).value();
-        let result = match self.tab {
-            0 if reverse => decode_text(self.enc_kind, &input),
-            0 => Ok(encode_text(self.enc_kind, &input)),
-            2 => {
-                let key = self.cipher_key.read(cx).value();
-                let transform = if reverse {
-                    decrypt_symmetric
-                } else {
-                    encrypt_with_fresh_iv
-                };
-                transform(
-                    self.cipher_kind,
-                    &input,
-                    &key,
-                    self.cipher_key_enc,
-                    self.cipher_fmt,
-                )
-            }
-            _ => return,
+        const ASYNC_CRYPTO_BYTES: usize = 32 * 1024;
+        if !matches!(self.tab, 0 | 2) {
+            return;
+        }
+        self.cancel_transform_task();
+        let tab = self.tab;
+        let enc_kind = self.enc_kind;
+        let cipher_kind = self.cipher_kind;
+        let cipher_key_enc = self.cipher_key_enc;
+        let cipher_fmt = self.cipher_fmt;
+        let input = self.input.read(cx).value().to_string();
+        let key = if tab == 2 {
+            self.cipher_key.read(cx).value().to_string()
+        } else {
+            String::new()
         };
+        let run = move || match tab {
+            0 if reverse => decode_text(enc_kind, &input),
+            0 => Ok(encode_text(enc_kind, &input)),
+            2 => {
+                let mut key = key;
+                let res = if reverse {
+                    decrypt_symmetric(cipher_kind, &input, &key, cipher_key_enc, cipher_fmt)
+                } else {
+                    encrypt_with_fresh_iv(cipher_kind, &input, &key, cipher_key_enc, cipher_fmt)
+                };
+                wipe_string(&mut key);
+                res
+            }
+            _ => unreachable!(),
+        };
+        if self.input.read(cx).value().len() > ASYNC_CRYPTO_BYTES {
+            self.inline_err = None;
+            self.transforming = true;
+            self.transform_task = Some(crate::views::background(
+                cx,
+                false,
+                run,
+                |this, result, cx| {
+                    this.transform_task = None;
+                    this.transforming = false;
+                    this.apply_transform_result(result, cx);
+                },
+            ));
+            cx.notify();
+        } else {
+            let result = run();
+            self.apply_transform_result(result, cx);
+        }
+    }
+
+    fn apply_transform_result(&mut self, result: anyhow::Result<String>, cx: &mut Context<Self>) {
         self.inline_err = None;
         match result {
             Ok(output) => self.set_output(output),
@@ -529,13 +600,14 @@ impl Render for CryptoView {
                 }),
             )
             .capture_key_down(cx.listener(|t, ev: &KeyDownEvent, w, cx| {
-                if !ev.keystroke.modifiers.secondary(cx) || t.is_composing(cx) {
+                let mods = ev.keystroke.modifiers;
+                if !mods.secondary(cx) || t.is_composing(cx) {
                     return;
                 }
                 let key = ev.keystroke.key.as_str();
                 if matches!(t.tab, 0 | 2) && key == "enter" {
-                    t.transform(ev.keystroke.modifiers.shift, cx);
-                } else if t.tab == 1 && key.eq_ignore_ascii_case("o") {
+                    t.transform(mods.shift, cx);
+                } else if t.tab == 1 && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("o") {
                     t.pick_and_hash_file(w, cx);
                 } else {
                     return;
@@ -741,5 +813,39 @@ mod interaction_tests {
             "ctrl-shift-enter"
         });
         cx.update(|_, cx| assert_eq!(view.read(cx).output, "abc"));
+    }
+
+    #[test]
+    fn ctrl_shift_o_ignores_file_picker_and_large_transform_runs_async() {
+        let mut app = app();
+        let (hash_view, cx) = render(&mut app, |w, cx| {
+            super::CryptoView::new(1, None, None, true, w, cx)
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-o cmd-alt-o"
+        } else {
+            "ctrl-shift-o ctrl-alt-o"
+        });
+        cx.update(|_, cx| assert!(!hash_view.read(cx).picking_file));
+
+        let large = "a".repeat(40_000);
+        let expected = super::encode_text(super::EncodingKind::Base64, &large);
+        let (enc_view, cx) = render(&mut app, |w, cx| {
+            super::CryptoView::new(0, Some(large), None, true, w, cx)
+        });
+        cx.update(|_, cx| {
+            enc_view.update(cx, |v, cx| {
+                v.transform(false, cx);
+                assert!(v.transforming);
+                assert!(v.transform_task.is_some());
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = enc_view.read(cx);
+            assert!(!v.transforming);
+            assert!(v.transform_task.is_none());
+            assert_eq!(v.output, expected);
+        });
     }
 }

@@ -4,8 +4,7 @@ mod update;
 use crate::hotkeys;
 use crate::icons::render_setting_icon;
 use crate::state::{
-    AppEvent, AppState, copy_text_to_clipboard, set_native_topmost, spawn_native_dialog,
-    spawn_shell_action,
+    AppEvent, AppState, copy_text_to_clipboard, run_embedded_dialog, spawn_shell_action,
 };
 use crate::ui::{
     EMBEDDED_HEADER_PR_NO_DETACH, Palette, RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
@@ -113,18 +112,20 @@ impl SettingsView {
 
     // The standalone and embedded windows can be open at the same time.
     // Apply just the current edit to the latest saved settings.
-    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppConfig)) {
+    fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppConfig)) -> bool {
         let mut cfg = cx.global::<AppState>().config();
         change(&mut cfg);
-        self.save(cfg, cx);
+        self.save(cfg, cx)
     }
 
-    fn save(&mut self, cfg: AppConfig, cx: &mut Context<Self>) {
+    fn save(&mut self, cfg: AppConfig, cx: &mut Context<Self>) -> bool {
         let state = cx.global::<AppState>().clone();
         if let Err(err) = state.save_config(cfg, cx) {
             self.show_toast(ToastKind::Error, format!("保存失败：{err}"), cx);
+            false
         } else {
             cx.notify();
+            true
         }
     }
 
@@ -141,24 +142,28 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn set_hotkey(&mut self, slot: HotkeySlot, spec: String, cx: &mut Context<Self>) {
+    fn set_hotkey(&mut self, slot: HotkeySlot, spec: String, cx: &mut Context<Self>) -> bool {
         self.cancel_recording(cx);
         self.confirm_clear_launcher = false;
-        let cfg = cx.global::<AppState>().config();
+        let state = cx.global::<AppState>().clone();
+        let cfg = state.config();
         if !spec.is_empty()
             && let Some(other) = HotkeySlot::ALL
                 .into_iter()
                 .find(|other| *other != slot && hotkeys::hotkeys_conflict(other.value(&cfg), &spec))
         {
             self.hotkey_error = Some(format!("与「{}」重复，请更换组合键", other.title()));
-            return;
+            return false;
         }
-        if spec != slot.value(&cfg) {
+        let has_warnings = !state.hotkey_warnings.lock().is_empty();
+        if spec != slot.value(&cfg) || has_warnings {
             self.edit(cx, |cfg| match slot {
                 HotkeySlot::Launcher => cfg.launcher_hotkey = spec,
                 HotkeySlot::Screenshot => cfg.screenshot_hotkey = spec,
                 HotkeySlot::PinClipboard => cfg.pin_clipboard_hotkey = spec,
-            });
+            })
+        } else {
+            true
         }
     }
 
@@ -279,7 +284,7 @@ impl Render for SettingsView {
             .child(self.hotkeys_section(&cfg, &p, cx))
             .child(self.home_and_window_section(&cfg, &p, cx))
             .child(self.applications_section(&cfg, &p, cx))
-            .child(Self::update_section(&cfg, &p, window, cx));
+            .child(self.update_section(&cfg, &p, window, cx));
         div()
             .id("settings-root")
             .track_focus(&self.focus_handle)
@@ -584,6 +589,7 @@ mod interaction_tests {
                 .set_status_for_test(UpdateStatus::ReadyToInstall {
                     info,
                     path: PathBuf::from("suntools_0.2.0_x64-setup.exe"),
+                    expected_sha256: "0".repeat(64),
                 });
             cx.refresh_windows();
             w.render_frame(cx);
@@ -712,6 +718,7 @@ mod interaction_tests {
                 .set_status_for_test(UpdateStatus::ReadyToInstall {
                     info,
                     path: PathBuf::from("suntools_0.2.0_x64-setup.exe"),
+                    expected_sha256: "0".repeat(64),
                 });
             view.update(cx, |v, cx| v.reveal_update_section(cx));
             cx.refresh_windows();
@@ -740,6 +747,72 @@ mod interaction_tests {
             w.click("do-clear-launcher-hk", cx);
             assert!(state.config().launcher_hotkey.is_empty());
             assert!(w.find(("hk-launcher", 1usize)).visible());
+        });
+    }
+
+    #[test]
+    fn conflicted_hotkey_retries_same_key_and_failed_clear_keeps_error_toast() {
+        use super::HotkeySlot;
+        use crate::ui::ToastKind;
+        use crate::updater::{RELEASES_PAGE_URL, ReleaseInfo, UpdateStatus};
+        use std::path::PathBuf;
+
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| SettingsView::new(false, w, cx));
+        cx.simulate_resize(size(px(700.), px(900.)));
+        cx.update(|w, cx| {
+            let state = cx.global::<AppState>().clone();
+            state
+                .hotkey_warnings
+                .lock()
+                .push("呼出热键 Alt+Space 被占用".into());
+            let current = state.config().launcher_hotkey;
+            // Re-applying the same hotkey when warnings exist must retry registration.
+            let ok = view.update(cx, |v, cx| v.set_hotkey(HotkeySlot::Launcher, current, cx));
+            assert!(ok);
+            assert!(state.hotkey_warnings.lock().is_empty());
+
+            // Launching installer sets disabled/loading visual state on the install button.
+            state
+                .updater
+                .set_status_for_test(UpdateStatus::ReadyToInstall {
+                    info: ReleaseInfo {
+                        version: "0.2.0".into(),
+                        tag: "v0.2.0".into(),
+                        notes: String::new(),
+                        html_url: RELEASES_PAGE_URL.into(),
+                        published_date: None,
+                        asset: None,
+                        checksums_url: None,
+                    },
+                    path: PathBuf::from("suntools_0.2.0_x64-setup.exe"),
+                    expected_sha256: "0".repeat(64),
+                });
+            view.update(cx, |v, cx| {
+                v.launching_installer = true;
+                v.reveal_update_section(cx);
+            });
+            w.render_frame(cx);
+            assert!(w.find("btn-install-update").visible());
+
+            // Force config save failure and verify clearing launcher hotkey preserves Error Toast.
+            let config_path = state.paths.data_dir.join("config.json");
+            std::fs::remove_file(&config_path).unwrap();
+            std::fs::create_dir(&config_path).unwrap();
+            view.update(cx, |v, cx| {
+                v.scroll.set_offset(Default::default());
+                v.confirm_clear_launcher = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click("do-clear-launcher-hk", cx);
+            let toast = view
+                .read(cx)
+                .toast
+                .active()
+                .expect("error toast should show");
+            assert!(matches!(toast.kind, ToastKind::Error));
+            assert!(toast.message.contains("保存失败"));
         });
     }
 }

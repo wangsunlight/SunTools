@@ -8,43 +8,27 @@ impl SettingsView {
         }
         self.picking = true;
         cx.notify();
-        let embedded = self.embedded;
-        let window_handle = window.window_handle();
-        let state = cx.global::<AppState>().clone();
-        if embedded {
-            set_native_topmost(window, false);
-        }
-        let rx = spawn_native_dialog(|| rfd::FileDialog::new().pick_folder());
-        cx.spawn(async move |this, cx| {
-            let picked = rx.recv().await.ok().flatten();
-            if embedded {
-                let _ = cx.update_window(window_handle, |_, window, cx| {
-                    if cx.global::<AppState>().windows.lock().launcher_visible {
-                        set_native_topmost(window, true);
-                    }
-                });
-            }
-            let _ = this.update(cx, |this, cx| {
+        run_embedded_dialog(
+            self.embedded,
+            window,
+            cx,
+            || rfd::FileDialog::new().pick_folder(),
+            |this, picked, _, cx| {
                 this.picking = false;
-                cx.notify();
-            });
-            let Some(folder) = picked else { return };
-            let result = cx.update(|cx| {
+                let Some(folder) = picked.ok().flatten() else {
+                    cx.notify();
+                    return;
+                };
+                let state = cx.global::<AppState>().clone();
                 let mut cfg = state.config();
-                let dirs = &mut cfg.extra_app_dirs;
-                if dirs.contains(&folder) {
-                    return Ok(false);
+                if cfg.extra_app_dirs.contains(&folder) {
+                    this.show_toast(ToastKind::Info, "已添加此目录", cx);
+                    return;
                 }
-                dirs.push(folder);
-                state.save_config(cfg, cx).map(|()| true)
-            });
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(true) => cx.notify(),
-                Ok(false) => this.show_toast(ToastKind::Info, "已添加此目录", cx),
-                Err(err) => this.show_toast(ToastKind::Error, format!("保存失败：{err}"), cx),
-            });
-        })
-        .detach();
+                cfg.extra_app_dirs.push(folder);
+                this.save(cfg, cx);
+            },
+        );
     }
 
     fn directory_rows(dirs: &[PathBuf], p: &Palette, cx: &mut Context<Self>) -> Div {

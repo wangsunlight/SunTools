@@ -982,7 +982,17 @@ impl Render for ScreenshotOverlayView {
                         .child(button("t-qr", LucideIcon::ScanQrCode, "识别二维码".into(), false).on_click(cx.listener(|t, _, w, cx| t.run_scan(true,w, cx))))
                         .child(divider())
                         .child(button("t-pin", LucideIcon::Pin, pin_tip, false).on_click(cx.listener(|t, _, w, cx| t.finish_pin(w, cx))))
-                        .child(button("t-save", LucideIcon::Download, "保存图片 (Ctrl+S)".into(), false).on_click(cx.listener(|t, _, w, cx| t.finish_save(w, cx))))
+                        .child(button(
+                            "t-save",
+                            LucideIcon::Download,
+                            if cfg!(target_os = "macos") {
+                                "保存图片 (Cmd+S)"
+                            } else {
+                                "保存图片 (Ctrl+S)"
+                            }
+                            .into(),
+                            false,
+                        ).on_click(cx.listener(|t, _, w, cx| t.finish_save(w, cx))))
                         .child(button("t-ok", LucideIcon::Check, "复制并关闭（双击选区或 Enter）".into(), true).on_click(cx.listener(|t, _, w, cx| t.finish_copy(w, cx))))
                         .child(button("t-no", LucideIcon::X, "取消 (Esc)".into(), false).on_click(cx.listener(|t, _, w, cx| {
                             if !t.closing {
@@ -998,14 +1008,16 @@ impl Render for ScreenshotOverlayView {
                     TextareaState::new(window, cx).auto_grow(1, 10).default_value(pop.content.as_str())
                 }));
                 let open_url = pop.is_url.then(|| pop.content.trim().to_string());
+                let popup_w = (vw - 48.0).clamp(200.0, 380.0);
+                let popup_max_h = (vh - 96.0).clamp(160.0, 340.0);
                 el.child(
                     div()
                         .absolute()
                         .occlude()
                         .top(px(64.))
                         .right(px(24.))
-                        .w(px(380.))
-                        .max_h(px(340.))
+                        .w(px(popup_w))
+                        .max_h(px(popup_max_h))
                         .flex()
                         .flex_col()
                         .gap(px(SPACE_2))

@@ -41,6 +41,7 @@ impl CryptoView {
                                     .xsmall()
                                     .selected_index(enc_idx)
                                     .on_click(cx.listener(|t, idx: &usize, _, cx| {
+                                        t.cancel_transform_task();
                                         t.clear_output();
                                         t.enc_kind = match *idx {
                                             1 => EncodingKind::Url,
@@ -67,7 +68,16 @@ impl CryptoView {
                             .occlude()
                             .child(
                                 with_tip(
-                                    apple_primary_btn("do-enc", "编码", p),
+                                    apple_primary_btn(
+                                        "do-enc",
+                                        if self.transforming {
+                                            "处理中…"
+                                        } else {
+                                            "编码"
+                                        },
+                                        p,
+                                    )
+                                    .when(self.transforming, |b| b.opacity(0.6).cursor_default()),
                                     if cfg!(target_os = "macos") {
                                         "编码  ⌘Enter"
                                     } else {

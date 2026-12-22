@@ -308,11 +308,19 @@ impl Palette {
 /// Applies the Apple macOS Sequoia palette and Xcode syntax colors onto `gpui-component`'s
 /// global `Theme` via `Theme::update` so `Theme::tokens` and the Base layer stay reconciled.
 pub fn apply_suntools_theme(mode: ThemeMode, cx: &mut App) -> bool {
+    apply_suntools_theme_with_appearance(mode, None, cx)
+}
+
+pub fn apply_suntools_theme_with_appearance(
+    mode: ThemeMode,
+    appearance: Option<WindowAppearance>,
+    cx: &mut App,
+) -> bool {
     let is_dark = match mode {
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
         ThemeMode::System => matches!(
-            cx.window_appearance(),
+            appearance.unwrap_or_else(|| cx.window_appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         ),
     };

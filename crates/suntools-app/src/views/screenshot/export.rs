@@ -94,27 +94,44 @@ impl ScreenshotOverlayView {
         };
         self.toast = Some(format!("正在{action}…"));
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crop.render() })
-                .await;
-            if registry.lock().screenshot_epoch != epoch {
-                return;
+        cx.spawn_in(window, async move |this, cx| match dest {
+            Destination::Clipboard => {
+                // Render crop and write to OS clipboard off the UI thread so large 4K copies
+                // never block GPUI's event loop.
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let img = crop.render()?;
+                        copy_image_to_clipboard(&img)
+                    })
+                    .await;
+                if registry.lock().screenshot_epoch != epoch {
+                    return;
+                }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.complete_export(result, action, window, cx);
+                });
             }
-            let _ = this.update_in(cx, |this, window, cx| match (dest, result) {
-                (Destination::Qr(_), result) => {
-                    registry
-                        .lock()
-                        .finish_qr_capture(result.map_err(|_| "无法截取选区，请重试"));
-                    window_manager::close_screenshots_from(window, cx);
+            Destination::Pin | Destination::Qr(_) => {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { crop.render() })
+                    .await;
+                if registry.lock().screenshot_epoch != epoch {
+                    return;
                 }
-                (Destination::Pin, Ok(img)) => this.pin_crop(img, area, scales, window, cx),
-                (Destination::Clipboard, Ok(img)) => {
-                    this.complete_export(copy_image_to_clipboard(&img), action, window, cx)
-                }
-                (_, Err(err)) => this.complete_export(Err(err), action, window, cx),
-            });
+                let _ = this.update_in(cx, |this, window, cx| match (dest, result) {
+                    (Destination::Qr(_), result) => {
+                        registry
+                            .lock()
+                            .finish_qr_capture(result.map_err(|_| "无法截取选区，请重试"));
+                        window_manager::close_screenshots_from(window, cx);
+                    }
+                    (Destination::Pin, Ok(img)) => this.pin_crop(img, area, scales, window, cx),
+                    (_, Err(err)) => this.complete_export(Err(err), action, window, cx),
+                    (Destination::Clipboard, Ok(_)) => unreachable!(),
+                });
+            }
         })
         .detach();
     }

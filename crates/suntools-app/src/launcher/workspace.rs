@@ -167,6 +167,12 @@ impl LauncherView {
         }
     }
 
+    pub(super) fn set_cached_timestamp_active(&self, active: bool, cx: &mut Context<Self>) {
+        if let Some(ts) = &self.tool_cache.timestamp {
+            ts.update(cx, |t, cx| t.set_active(active, cx));
+        }
+    }
+
     pub(super) fn open_tool(
         &mut self,
         tool: ActiveTool,
@@ -179,8 +185,10 @@ impl LauncherView {
         self.action_menu = None;
         self.pending_confirm = None;
         self.clear_clipboard_suggestion();
+        let is_timestamp = matches!(tool, ActiveTool::Timestamp { .. });
         let view = self.resolve_cached_tool(&tool, window, cx);
         self.active_tool = Some((tool, view));
+        self.set_cached_timestamp_active(is_timestamp, cx);
         self.sync_window_size(window, true, cx);
         cx.notify();
     }
@@ -188,7 +196,8 @@ impl LauncherView {
     pub(super) fn close_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tool = None;
         self.active_settings_view = None;
-        if self.query.trim().is_empty() {
+        self.set_cached_timestamp_active(false, cx);
+        if self.is_home_mode() {
             self.refresh_clipboard(window, cx);
             self.clamp_home_focus(cx);
         } else {
@@ -277,7 +286,7 @@ impl LauncherView {
                     .as_ref()
                     .is_some_and(|(_, active)| active.entity_id() == id);
                 if still_showing_source || (hide_if_not_active && t.active_tool.is_none()) {
-                    t.hide_self(false, window, cx);
+                    t.hide_self(false, false, window, cx);
                 } else {
                     cx.notify();
                 }
@@ -389,7 +398,7 @@ impl LauncherView {
             self.spawn_detach(&title, (slot, id), true, build, window, cx);
         } else {
             window_manager::open_detached_tool(tool, cx);
-            self.hide_self(false, window, cx);
+            self.hide_self(false, false, window, cx);
         }
     }
 
@@ -613,9 +622,8 @@ impl LauncherView {
                                     "scissors",
                                     Some(shot_short),
                                 )
-                                .on_click(cx.listener(move |this, _, w, cx| {
+                                .on_click(cx.listener(move |_this, _, _w, cx| {
                                     record_route_use(ToolRoute::Screenshot, cx);
-                                    this.hide_self(false, w, cx);
                                     cx.global::<AppState>().emit(AppEvent::StartScreenshot);
                                 })),
                             )
@@ -832,7 +840,7 @@ impl LauncherView {
                                     "隐藏窗口并保留草稿，按 Esc 返回启动器",
                                 )
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    this.hide_self(false, w, cx);
+                                    this.hide_self(false, false, w, cx);
                                 }))
                                 .test_support(),
                             ),
