@@ -848,4 +848,57 @@ mod interaction_tests {
             assert_eq!(v.output, expected);
         });
     }
+
+    #[test]
+    fn cipher_ui_copy_and_notice_match_st2_authenticated_envelope() {
+        use super::CipherKind;
+        use super::cipher::{cipher_cbc_notice, cipher_output_title};
+
+        for kind in [
+            CipherKind::Aes128Gcm,
+            CipherKind::Aes256Gcm,
+            CipherKind::Aes128Cbc,
+            CipherKind::Sm4Cbc,
+        ] {
+            let title = cipher_output_title(kind);
+            assert!(
+                title.contains("st2:"),
+                "expected st2 envelope title: {title}"
+            );
+            assert!(!title.contains("无认证校验"), "stale copy: {title}");
+        }
+        assert!(cipher_output_title(CipherKind::Aes128Cbc).contains("HMAC-SHA256"));
+        assert!(cipher_output_title(CipherKind::Sm4Cbc).contains("HMAC-SM3"));
+
+        assert!(cipher_cbc_notice(CipherKind::Aes128Gcm).is_none());
+        assert!(cipher_cbc_notice(CipherKind::Aes256Gcm).is_none());
+        let aes_cbc = cipher_cbc_notice(CipherKind::Aes128Cbc).unwrap();
+        assert!(
+            aes_cbc.contains("st2") && aes_cbc.contains("HMAC-SHA256") && aes_cbc.contains("st1")
+        );
+        let sm4_cbc = cipher_cbc_notice(CipherKind::Sm4Cbc).unwrap();
+        assert!(sm4_cbc.contains("st2") && sm4_cbc.contains("HMAC-SM3") && sm4_cbc.contains("st1"));
+
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::CryptoView::new(2, None, None, true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(590.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("cipher-cbc-notice").is_none());
+
+            view.update(cx, |v, cx| v.select_cipher(CipherKind::Aes128Cbc, w, cx));
+            w.render_frame(cx);
+            assert!(w.find("cipher-cbc-notice").visible());
+
+            view.update(cx, |v, cx| v.select_cipher(CipherKind::Sm4Cbc, w, cx));
+            w.render_frame(cx);
+            assert!(w.find("cipher-cbc-notice").visible());
+
+            view.update(cx, |v, cx| v.select_cipher(CipherKind::Aes256Gcm, w, cx));
+            w.render_frame(cx);
+            assert!(w.try_find("cipher-cbc-notice").is_none());
+        });
+    }
 }

@@ -1,4 +1,27 @@
 use super::*;
+use gpui_kit::base::TestSupportExt as _;
+
+pub(super) fn cipher_output_title(kind: CipherKind) -> &'static str {
+    match kind {
+        CipherKind::Aes128Gcm | CipherKind::Aes256Gcm => {
+            "输出 · 认证信封 st2:算法:Nonce:密文（兼容解密 st1）"
+        }
+        CipherKind::Aes128Cbc => "输出 · 认证信封 st2:算法:IV:密文+HMAC-SHA256（兼容解密 st1）",
+        CipherKind::Sm4Cbc => "输出 · 认证信封 st2:算法:IV:密文+HMAC-SM3（兼容解密 st1）",
+    }
+}
+
+pub(super) fn cipher_cbc_notice(kind: CipherKind) -> Option<&'static str> {
+    match kind {
+        CipherKind::Aes128Gcm | CipherKind::Aes256Gcm => None,
+        CipherKind::Aes128Cbc => Some(
+            "CBC 加密已采用 st2 Encrypt-then-MAC（HMAC-SHA256）认证防篡改；兼容解密的旧版 st1 密文无认证校验。无兼容需求时建议优先选用 AES-GCM。",
+        ),
+        CipherKind::Sm4Cbc => Some(
+            "SM4-CBC 加密已采用 st2 Encrypt-then-MAC（HMAC-SM3）认证防篡改；兼容解密的旧版 st1 密文无认证校验。无兼容需求时建议优先选用 AES-GCM。",
+        ),
+    }
+}
 
 impl CryptoView {
     fn cipher_validation_hint(&self, cx: &App) -> Option<String> {
@@ -85,16 +108,12 @@ impl CryptoView {
             KeyEncoding::Utf8 => 1,
         };
         let klen = cipher_key_len(self.cipher_kind);
-        let is_aead = self.cipher_kind.is_aead();
         let key_label = match self.cipher_key_enc {
             KeyEncoding::Hex => format!("密钥 Key（{klen}B · {} 位 Hex）", klen * 2),
             KeyEncoding::Utf8 => format!("密钥 Key（{klen}B · UTF-8）"),
         };
-        let out_title = if is_aead {
-            "输出 · 加密时自动附带随机 Nonce（st1:Nonce:密文）"
-        } else {
-            "输出 · 加密时自动附带随机 IV（st1:IV:密文 · CBC 无认证校验）"
-        };
+        let out_title = cipher_output_title(self.cipher_kind);
+        let cbc_notice = cipher_cbc_notice(self.cipher_kind);
         let algos: [(&'static str, &'static str, CipherKind); 4] = [
             ("c-a128g", "AES-128-GCM", CipherKind::Aes128Gcm),
             ("c-a256g", "AES-256-GCM", CipherKind::Aes256Gcm),
@@ -151,7 +170,11 @@ impl CryptoView {
                                 with_tip(
                                     apple_primary_btn(
                                         "do-c-enc",
-                                        if self.transforming { "处理中…" } else { "加密" },
+                                        if self.transforming {
+                                            "处理中…"
+                                        } else {
+                                            "加密"
+                                        },
                                         p,
                                     )
                                     .when(self.transforming, |b| b.opacity(0.6).cursor_default()),
@@ -236,29 +259,27 @@ impl CryptoView {
                                     ),
                             ),
                     )
-                    // CBC integrity warning
-                    .when(!is_aead, |el| {
+                    // CBC Encrypt-then-MAC & legacy st1 compatibility notice
+                    .when_some(cbc_notice, |el, notice| {
                         el.child(
                             div()
+                                .id("cipher-cbc-notice")
                                 .flex()
                                 .items_center()
                                 .gap(px(SPACE_2))
                                 .px(px(SPACE_3))
                                 .py(px(SPACE_2))
                                 .rounded(px(7.))
-                                .bg(p.warning_soft)
-                                .text_color(p.warning)
+                                .bg(p.brand_soft)
+                                .text_color(p.brand_text)
                                 .text_size(px(TEXT_XS))
                                 .child(
-                                    Icon::new(LucideIcon::CircleAlert)
+                                    Icon::new(LucideIcon::Info)
                                         .size(px(13.))
-                                        .text_color(p.warning),
+                                        .text_color(p.brand_text),
                                 )
-                                .child(
-                                    div().flex_1().child(
-                                        "CBC 模式缺少完整性/认证校验，密文或 IV 被篡改时无法检测；如无兼容需求建议优先使用 AES-GCM。",
-                                    ),
-                                ),
+                                .child(div().flex_1().child(notice))
+                                .test_support(),
                         )
                     })
                     .child(
