@@ -15,10 +15,46 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Interface as _, PCWSTR};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, ReleaseDC,
+    GetObjectW, HBITMAP, HDC, ReleaseDC,
 };
 use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+
+struct HBitmapGuard(HBITMAP);
+
+impl Drop for HBitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DeleteObject(self.0 as _);
+            }
+        }
+    }
+}
+
+struct HIconGuard(HICON);
+
+impl Drop for HIconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
+struct ScreenDcGuard(HDC);
+
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                ReleaseDC(std::ptr::null_mut(), self.0);
+            }
+        }
+    }
+}
 
 static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const ICON_SIZE_PX: i32 = 64;
@@ -116,10 +152,8 @@ fn extract_from_image_factory(factory: &IShellItemImageFactory) -> Option<RgbaIm
     let hbm = unsafe { factory.GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }
         .or_else(|_| unsafe { factory.GetImage(size, SIIGBF_BIGGERSIZEOK) })
         .ok()?;
-    let raw_hbm = hbm.0 as HBITMAP;
-    let img = unsafe { read_hbitmap_rgba(raw_hbm, std::ptr::null_mut()) };
-    unsafe { DeleteObject(raw_hbm as _) };
-    img
+    let hbm_guard = HBitmapGuard(hbm.0 as HBITMAP);
+    unsafe { read_hbitmap_rgba(hbm_guard.0, std::ptr::null_mut()) }
 }
 
 fn extract_via_shgetfileinfo(wide: &[u16]) -> Option<RgbaImage> {
@@ -135,26 +169,36 @@ fn extract_via_shgetfileinfo(wide: &[u16]) -> Option<RgbaImage> {
         if rc == 0 || shfi.hIcon.is_null() {
             return None;
         }
-        let hicon = shfi.hIcon;
+        let hicon = HIconGuard(shfi.hIcon);
         let mut ii: ICONINFO = std::mem::zeroed();
-        let got_info = GetIconInfo(hicon, &mut ii) != 0;
-        if !got_info {
-            DestroyIcon(hicon);
+        if GetIconInfo(hicon.0, &mut ii) == 0 {
             return None;
         }
-        let result = if !ii.hbmColor.is_null() {
-            read_hbitmap_rgba(ii.hbmColor, ii.hbmMask)
-        } else {
-            None
-        };
-        if !ii.hbmColor.is_null() {
-            DeleteObject(ii.hbmColor as _);
+        let color_guard = HBitmapGuard(ii.hbmColor);
+        let mask_guard = HBitmapGuard(ii.hbmMask);
+        if color_guard.0.is_null() {
+            return None;
         }
-        if !ii.hbmMask.is_null() {
-            DeleteObject(ii.hbmMask as _);
-        }
-        DestroyIcon(hicon);
-        result
+        read_hbitmap_rgba(color_guard.0, mask_guard.0)
+    }
+}
+
+fn make_top_down_bmi(w: u32, h: u32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [unsafe { std::mem::zeroed() }],
     }
 }
 
@@ -175,53 +219,42 @@ unsafe fn read_hbitmap_rgba(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Option<Rgb
     if w > 512 || h > 512 {
         return None;
     }
-    let mut bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(h as i32), // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [unsafe { std::mem::zeroed() }],
-    };
+    let mut color_bmi = make_top_down_bmi(w, h);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
-    let hdc = unsafe { GetDC(std::ptr::null_mut()) };
-    if hdc.is_null() {
+    let hdc = ScreenDcGuard(unsafe { GetDC(std::ptr::null_mut()) });
+    if hdc.0.is_null() {
         return None;
     }
     let lines = unsafe {
         GetDIBits(
-            hdc,
+            hdc.0,
             hbm_color,
             0,
             h,
             pixels.as_mut_ptr() as *mut core::ffi::c_void,
-            &mut bmi,
+            &mut color_bmi,
             DIB_RGB_COLORS,
         )
     };
+    if lines != h as i32 {
+        return None;
+    }
     let mut any_alpha = pixels.as_chunks::<4>().0.iter().any(|c| c[3] != 0);
-    if lines != 0 && !any_alpha && !hbm_mask.is_null() {
+    if !any_alpha && !hbm_mask.is_null() {
+        let mut mask_bmi = make_top_down_bmi(w, h);
         let mut mask = vec![0u8; (w * h * 4) as usize];
         let mlines = unsafe {
             GetDIBits(
-                hdc,
+                hdc.0,
                 hbm_mask,
                 0,
                 h,
                 mask.as_mut_ptr() as *mut core::ffi::c_void,
-                &mut bmi,
+                &mut mask_bmi,
                 DIB_RGB_COLORS,
             )
         };
-        if mlines != 0 {
+        if mlines == h as i32 {
             for (px, mk) in pixels
                 .as_chunks_mut::<4>()
                 .0
@@ -237,10 +270,7 @@ unsafe fn read_hbitmap_rgba(hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Option<Rgb
             any_alpha = true;
         }
     }
-    unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
-    if lines == 0 {
-        return None;
-    }
+    drop(hdc);
     for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // BGRA -> RGBA
         if !any_alpha {

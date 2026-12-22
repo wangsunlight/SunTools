@@ -10,6 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: u32 = 1;
+const MAX_USAGE_ENTRIES: usize = 2000;
+const MAX_FLUSH_RETRIES: u32 = 5;
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -18,7 +21,7 @@ fn now_unix_secs() -> i64 {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-struct Entry {
+struct UsageEntry {
     count: u64,
     last_used_at: i64,
 }
@@ -26,7 +29,7 @@ struct Entry {
 #[derive(Clone, Serialize, Deserialize)]
 struct Usage {
     schema_version: u32,
-    entries: BTreeMap<String, Entry>,
+    entries: BTreeMap<String, UsageEntry>,
 }
 
 impl Default for Usage {
@@ -39,20 +42,6 @@ impl Default for Usage {
 }
 
 impl Usage {
-    fn record(&mut self, item_id: &str, last_used_at: i64) {
-        let key = usage_key(item_id).into_owned();
-        self.entries
-            .entry(key)
-            .and_modify(|entry| {
-                entry.count = entry.count.saturating_add(1);
-                entry.last_used_at = entry.last_used_at.max(last_used_at);
-            })
-            .or_insert(Entry {
-                count: 1,
-                last_used_at,
-            });
-    }
-
     fn load(store: &JsonStore) -> Result<Self> {
         if let Some(raw) = store.load(USAGE)? {
             let saved: Self = serde_json::from_slice(&raw)?;
@@ -65,11 +54,53 @@ impl Usage {
     }
 }
 
+fn prune_entries(
+    map: &mut HashMap<String, UsageEntry>,
+    now_ts: i64,
+    max_entries: usize,
+    keep_key: Option<&str>,
+) {
+    if map.len() <= max_entries {
+        return;
+    }
+    if map.len() == max_entries + 1 {
+        let victim = map
+            .iter()
+            .filter(|(k, _)| keep_key.is_none_or(|keep| k.as_str() != keep))
+            .min_by(|(ka, ea), (kb, eb)| {
+                decay_score(**ea, now_ts)
+                    .total_cmp(&decay_score(**eb, now_ts))
+                    .then_with(|| ea.last_used_at.cmp(&eb.last_used_at))
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(victim) = victim {
+            map.remove(&victim);
+        }
+        return;
+    }
+
+    let excess = map.len() - max_entries;
+    let mut ranked: Vec<(String, f64, i64)> = map
+        .iter()
+        .filter(|(k, _)| keep_key.is_none_or(|keep| k.as_str() != keep))
+        .map(|(k, &e)| (k.clone(), decay_score(e, now_ts), e.last_used_at))
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (key, _, _) in ranked.into_iter().take(excess) {
+        map.remove(&key);
+    }
+}
+
 struct Shared {
     store: JsonStore,
-    cache: RwLock<Arc<Usage>>,
-    /// O(1) hash mirror of `cache.entries` for zero-tree-walk frecency lookup on every keystroke.
-    fast_index: RwLock<Arc<HashMap<String, Entry>>>,
+    /// Single source of truth for O(1) frecency reads and atomic writes; serialized as a
+    /// `BTreeMap` on disk to keep deterministic key ordering without dual-lock drift.
+    entries: RwLock<Arc<HashMap<String, UsageEntry>>>,
     dirty: AtomicBool,
     writing: Mutex<()>,
 }
@@ -80,8 +111,14 @@ impl Shared {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let snapshot = self.cache.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let result = self.store.save(USAGE, snapshot.as_ref());
+        let snapshot = Arc::clone(&self.entries.read().unwrap_or_else(|e| e.into_inner()));
+        let ordered: BTreeMap<String, UsageEntry> =
+            snapshot.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let disk = Usage {
+            schema_version: SCHEMA_VERSION,
+            entries: ordered,
+        };
+        let result = self.store.save(USAGE, &disk);
         if result.is_err() {
             self.dirty.store(true, Ordering::Release);
         }
@@ -91,8 +128,10 @@ impl Shared {
     fn writer(&self, rx: &mpsc::Receiver<()>, interval: Duration) {
         while rx.recv().is_ok() {
             // One deadline per burst. Repeated clicks never postpone the flush.
+            let mut delay = interval;
+            let mut failures = 0u32;
             loop {
-                let deadline = Instant::now() + interval;
+                let deadline = Instant::now() + delay;
                 while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                     match rx.recv_timeout(left) {
                         Ok(()) => continue,
@@ -102,7 +141,19 @@ impl Shared {
                 }
                 match self.flush() {
                     Ok(()) => break,
-                    Err(err) => tracing::warn!("usage save failed, retrying: {err:#}"),
+                    Err(err) => {
+                        failures += 1;
+                        if failures >= MAX_FLUSH_RETRIES {
+                            tracing::warn!(
+                                "usage save failed {failures} times, pausing retries until next update: {err:#}"
+                            );
+                            break;
+                        }
+                        delay = delay.saturating_mul(2).min(MAX_BACKOFF);
+                        tracing::warn!(
+                            "usage save failed (attempt {failures}/{MAX_FLUSH_RETRIES}), retrying in {delay:?}: {err:#}"
+                        );
+                    }
                 }
             }
         }
@@ -141,7 +192,7 @@ fn usage_key(id: &str) -> Cow<'_, str> {
     Cow::Borrowed(id)
 }
 
-fn decay_score(entry: Entry, now_ts: i64) -> f64 {
+fn decay_score(entry: UsageEntry, now_ts: i64) -> f64 {
     let age_hours = ((now_ts.saturating_sub(entry.last_used_at)).max(0) as f64) / 3600.0;
     // Exponential half-life of ~72 hours.
     let recency = (-age_hours / 72.0 * std::f64::consts::LN_2).exp();
@@ -161,12 +212,13 @@ impl FrecencyStore {
             tracing::warn!("keeping usage in memory to protect original file: {err:#}");
             Usage::default()
         });
-        let fast_map: HashMap<String, Entry> =
-            usage.entries.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let mut entries: HashMap<String, UsageEntry> = usage.entries.into_iter().collect();
+        if entries.len() > MAX_USAGE_ENTRIES {
+            prune_entries(&mut entries, now_unix_secs(), MAX_USAGE_ENTRIES, None);
+        }
         let shared = Arc::new(Shared {
             store,
-            cache: RwLock::new(Arc::new(usage)),
-            fast_index: RwLock::new(Arc::new(fast_map)),
+            entries: RwLock::new(Arc::new(entries)),
             dirty: AtomicBool::new(false),
             writing: Mutex::new(()),
         });
@@ -200,19 +252,25 @@ impl FrecencyStore {
             return;
         }
         let key = usage_key(item_id).into_owned();
-        let updated_entry = {
-            let mut cache = self.shared.cache.write().unwrap_or_else(|e| e.into_inner());
-            let usage = Arc::make_mut(&mut cache);
-            usage.record(item_id, now_ts);
-            usage.entries.get(&key).copied()
-        };
-        if let Some(entry) = updated_entry {
-            let mut fast = self
+        {
+            let mut guard = self
                 .shared
-                .fast_index
+                .entries
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            Arc::make_mut(&mut fast).insert(key, entry);
+            let map = Arc::make_mut(&mut guard);
+            map.entry(key.clone())
+                .and_modify(|entry| {
+                    entry.count = entry.count.saturating_add(1);
+                    entry.last_used_at = entry.last_used_at.max(now_ts);
+                })
+                .or_insert(UsageEntry {
+                    count: 1,
+                    last_used_at: now_ts,
+                });
+            if map.len() > MAX_USAGE_ENTRIES {
+                prune_entries(map, now_ts, MAX_USAGE_ENTRIES, Some(&key));
+            }
         }
         if let Some(wake) = &self.wake {
             self.shared.dirty.store(true, Ordering::Release);
@@ -226,7 +284,7 @@ impl FrecencyStore {
         let snapshot = Arc::clone(
             &self
                 .shared
-                .fast_index
+                .entries
                 .read()
                 .unwrap_or_else(|e| e.into_inner()),
         );
@@ -242,9 +300,13 @@ impl FrecencyStore {
 
     #[cfg(test)]
     pub fn bonus_at(&self, item_id: &str, now_ts: i64) -> f64 {
-        let guard = self.shared.cache.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .shared
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let key = usage_key(item_id);
-        let Some(&entry) = guard.entries.get(key.as_ref()) else {
+        let Some(&entry) = guard.get(key.as_ref()) else {
             return 0.0;
         };
         decay_score(entry, now_ts)
@@ -371,5 +433,54 @@ mod tests {
         assert!(reloaded.bonus_at("feat:builtin.json:json.format", 1_700_001_010) > 0.0);
         assert!(reloaded.bonus_at("feat:builtin.crypto:crypto.jwt", 1_700_001_010) > 0.0);
         assert!(reloaded.bonus_at("smart:builtin.json", 1_700_001_010) > 0.0);
+    }
+
+    #[test]
+    fn concurrent_updates_never_regress_and_capacity_evicts_oldest_lowest_score() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FrecencyStore::load(JsonStore::open(dir.path()).unwrap()).unwrap());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let st = Arc::clone(&store);
+                s.spawn(move || {
+                    for i in 0..50 {
+                        st.record_use_at("app:hot", 1_700_000_000 + i);
+                    }
+                });
+            }
+        });
+        let guard = store.shared.entries.read().unwrap();
+        assert_eq!(guard.get("app:hot").unwrap().count, 400);
+        drop(guard);
+
+        // Exceed MAX_USAGE_ENTRIES and verify oldest entries are evicted while hot/recent remain.
+        let now = 1_700_100_000;
+        store.record_use_at("app:ancient", now - 365 * 86400);
+        for i in 0..MAX_USAGE_ENTRIES {
+            store.record_use_at(&format!("app:item:{i:04}"), now);
+        }
+        let guard = store.shared.entries.read().unwrap();
+        assert_eq!(guard.len(), MAX_USAGE_ENTRIES);
+        assert!(!guard.contains_key("app:ancient"));
+        assert!(guard.contains_key("app:hot"));
+    }
+
+    #[test]
+    fn writer_backs_off_and_stops_retrying_after_limit_on_persistent_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FrecencyStore::with_interval(
+            JsonStore::open(dir.path()).unwrap(),
+            Duration::from_millis(2),
+        )
+        .unwrap();
+        // Replace usage.json with a directory so persist always fails.
+        let path = dir.path().join(USAGE);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        store.record_use_at("app:fail", 100);
+        // After bounded retries (2 + 4 + 8 + 16 + 32 ms), writer should pause cleanly and drop promptly.
+        std::thread::sleep(Duration::from_millis(120));
+        drop(store);
     }
 }

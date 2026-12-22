@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+mod icns;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -87,6 +89,29 @@ pub(crate) fn fnv1a_hex(input: &str) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Returns true if `target` starts with a syntactically valid RFC 3986 URL scheme (`scheme:...`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn has_url_scheme(target: &str) -> bool {
+    let Some((scheme, _)) = target.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Parses `defaults read com.apple.finder AppleShowAllFiles` boolean output case-insensitively.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_apple_show_all_files(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes"
+    )
 }
 
 /// Removes cached icon files in `icons_dir` that are no longer referenced by any discovered app.
@@ -452,12 +477,32 @@ pub fn open_screen_recording_settings() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::recognize_text;
+    use super::{has_url_scheme, parse_apple_show_all_files, recognize_text};
 
     #[test]
     fn recognize_text_rejects_overflow_and_invalid_dimensions() {
         assert!(recognize_text(&[], 0, 10).is_err());
         assert!(recognize_text(&[0; 16], u32::MAX, u32::MAX).is_err());
         assert!(recognize_text(&[0; 16], (i32::MAX as u32) + 1, 1).is_err());
+    }
+
+    #[test]
+    fn macos_helpers_parse_booleans_and_url_schemes() {
+        for truthy in ["true", "TRUE", "True", "1", "yes", "YES", "  YeS \n"] {
+            assert!(parse_apple_show_all_files(truthy), "{truthy:?}");
+        }
+        for falsy in ["false", "0", "no", "NO", "", "invalid"] {
+            assert!(!parse_apple_show_all_files(falsy), "{falsy:?}");
+        }
+
+        assert!(has_url_scheme("https://example.com"));
+        assert!(has_url_scheme(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ));
+        assert!(has_url_scheme("file:///Applications/Safari.app"));
+        assert!(!has_url_scheme("-a"));
+        assert!(!has_url_scheme("-flag:value"));
+        assert!(!has_url_scheme("/Applications/Safari.app"));
+        assert!(!has_url_scheme(""));
     }
 }

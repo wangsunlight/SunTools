@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use suntools_platform::AppEntry;
 use suntools_plugin::{
     ItemKind, PinyinText, PluginManifest, RESULT_LIMIT, SearchItem, SearchQuery, ToolProvider,
@@ -11,6 +15,7 @@ use suntools_plugin::{
 };
 
 const CACHE_SCHEMA_VERSION: u32 = 2;
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize)]
 struct CachedIndexedApp {
@@ -86,7 +91,7 @@ impl AppSearchProvider {
     fn build(icons_dir: PathBuf, cache_path: Option<PathBuf>, extra_dirs: Vec<PathBuf>) -> Self {
         let initial = cache_path
             .as_deref()
-            .and_then(|path| load_app_cache(path, &extra_dirs))
+            .and_then(|path| load_app_cache(path, &icons_dir, &extra_dirs))
             .unwrap_or_default();
         if !initial.items.is_empty() {
             tracing::info!("preloaded {} cached applications", initial.items.len());
@@ -146,14 +151,27 @@ impl AppSearchProvider {
             }
             let count = items.len();
             let snapshot = Arc::new(AppSnapshot::from_indexed(items));
+            let mut preserved_count = None;
             {
                 // A directory change queues a scan. Never publish an obsolete snapshot.
                 let current = read_lock(&self.extra_dirs);
                 if *current != dirs {
                     continue;
                 }
-                *write_lock(&self.apps) = Arc::clone(&snapshot);
-                self.version.fetch_add(1, Ordering::Release);
+                let mut apps_guard = write_lock(&self.apps);
+                // Protect non-empty warm/previous caches from transient empty scan failures.
+                if count == 0 && !apps_guard.items.is_empty() {
+                    preserved_count = Some(apps_guard.items.len());
+                } else {
+                    *apps_guard = Arc::clone(&snapshot);
+                    self.version.fetch_add(1, Ordering::Release);
+                }
+            }
+            if let Some(kept) = preserved_count {
+                tracing::warn!(
+                    "application scan returned 0 entries; preserving existing snapshot ({kept} apps)"
+                );
+                continue;
             }
             if let Some(cache_path) = &self.cache_path
                 && let Err(err) = save_app_cache(cache_path, &dirs, &snapshot.items)
@@ -181,22 +199,56 @@ impl AppSearchProvider {
     }
 }
 
-fn load_app_cache(cache_path: &Path, expected_dirs: &[PathBuf]) -> Option<AppSnapshot> {
+fn normalize_icon_name(name: &std::ffi::OsStr) -> OsString {
+    if cfg!(windows) {
+        OsString::from(name.to_string_lossy().to_lowercase())
+    } else {
+        name.to_os_string()
+    }
+}
+
+fn load_existing_icon_names(icons_dir: &Path) -> Option<HashSet<OsString>> {
+    if icons_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(icons_dir).ok()?;
+    let mut existing = HashSet::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            existing.insert(normalize_icon_name(&entry.file_name()));
+        }
+    }
+    Some(existing)
+}
+
+fn load_app_cache(
+    cache_path: &Path,
+    icons_dir: &Path,
+    expected_dirs: &[PathBuf],
+) -> Option<AppSnapshot> {
     let raw = std::fs::read(cache_path).ok()?;
     let cache: AppIndexCache = serde_json::from_slice(&raw).ok()?;
     if cache.schema_version != CACHE_SCHEMA_VERSION || cache.extra_dirs != expected_dirs {
         return None;
     }
-    let mut seen = std::collections::HashSet::with_capacity(cache.entries.len());
+    // Single `read_dir` pass replaces N synchronous per-icon `stat` calls on startup.
+    let existing_icons = load_existing_icon_names(icons_dir);
+    let mut seen = HashSet::with_capacity(cache.entries.len());
     let mut items = Vec::with_capacity(cache.entries.len());
     for mut cached in cache.entries {
         if !seen.insert(cached.entry.id.clone()) {
             continue;
         }
-        if let Some(icon) = &cached.entry.icon_path
-            && !icon.is_file()
-        {
-            cached.entry.icon_path = None;
+        if let Some(icon) = &cached.entry.icon_path {
+            let exists = match (&existing_icons, icon.parent(), icon.file_name()) {
+                (Some(set), Some(parent), Some(name)) if parent == icons_dir => {
+                    set.contains(&normalize_icon_name(name))
+                }
+                _ => icon.is_file(),
+            };
+            if !exists {
+                cached.entry.icon_path = None;
+            }
         }
         let icon_path = cached.entry.icon_path.as_deref().map(Arc::from);
         items.push(IndexedApp {
@@ -209,12 +261,94 @@ fn load_app_cache(cache_path: &Path, expected_dirs: &[PathBuf]) -> Option<AppSna
     Some(AppSnapshot::from_indexed(items))
 }
 
+struct StagedTempFile {
+    path: PathBuf,
+    file: Option<File>,
+    persisted: bool,
+}
+
+impl StagedTempFile {
+    fn create_in(dir: &Path, stem: &str) -> std::io::Result<Self> {
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for _ in 0..64 {
+            let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dir.join(format!(".{stem}.{pid}.{nanos:x}.{seq}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        path: candidate,
+                        file: Some(file),
+                        persisted: false,
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "unable to allocate unique temporary cache file",
+        ))
+    }
+
+    fn write_and_sync(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("temporary cache file already closed"))?;
+        file.write_all(payload)?;
+        file.sync_all()
+    }
+
+    fn persist(mut self, dest: &Path) -> std::io::Result<()> {
+        // Close handle before atomic replace on Windows.
+        self.file.take();
+        const RETRY_DELAYS_MS: [u64; 4] = [5, 10, 15, 20];
+        let mut attempt = 0;
+        loop {
+            match std::fs::rename(&self.path, dest) {
+                Ok(()) => {
+                    self.persisted = true;
+                    return Ok(());
+                }
+                Err(err)
+                    if cfg!(windows)
+                        && attempt < RETRY_DELAYS_MS.len()
+                        && (err.kind() == ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.persisted {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn save_app_cache(
     cache_path: &Path,
     extra_dirs: &[PathBuf],
     items: &[IndexedApp],
 ) -> std::io::Result<()> {
-    if let Some(parent) = cache_path.parent() {
+    let parent = cache_path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
     }
     let entries: Vec<CachedIndexedApp> = items
@@ -231,13 +365,13 @@ fn save_app_cache(
         entries,
     })
     .map_err(std::io::Error::other)?;
-    let tmp = cache_path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, payload)?;
-    if let Err(err) = std::fs::rename(&tmp, cache_path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    let stem = cache_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("apps_cache");
+    let mut staged = StagedTempFile::create_in(parent, stem)?;
+    staged.write_and_sync(&payload)?;
+    staged.persist(cache_path)
 }
 
 impl IndexedApp {
@@ -445,5 +579,61 @@ mod tests {
         let mismatched =
             AppSearchProvider::with_cache(PathBuf::new(), cache, vec![PathBuf::from("other")]);
         assert_eq!(mismatched.count(), 0);
+    }
+
+    #[test]
+    fn transient_empty_scan_preserves_cached_apps_and_batch_verifies_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let icons_dir = dir.path().join("icons");
+        std::fs::create_dir_all(&icons_dir).unwrap();
+        let existing_icon = icons_dir.join("present.png");
+        let missing_icon = icons_dir.join("missing.png");
+        std::fs::write(&existing_icon, b"png").unwrap();
+
+        let cache = dir.path().join("apps_cache.json");
+        let provider = AppSearchProvider::with_cache(icons_dir.clone(), cache.clone(), vec![]);
+
+        let mut app_with_icon = entry("WithIcon");
+        app_with_icon.icon_path = Some(existing_icon.clone());
+        let mut app_stale_icon = entry("StaleIcon");
+        app_stale_icon.icon_path = Some(missing_icon);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(()).unwrap();
+        drop(tx);
+        provider.scan_loop(
+            &rx,
+            |_, _| vec![app_with_icon.clone(), app_stale_icon.clone()],
+            || {},
+        );
+        assert_eq!(provider.count(), 2);
+
+        // A transient empty scan must neither clear memory nor overwrite the valid disk cache.
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        tx2.try_send(()).unwrap();
+        drop(tx2);
+        let mut notified = false;
+        provider.scan_loop(&rx2, |_, _| Vec::new(), || notified = true);
+        assert!(!notified);
+        assert_eq!(provider.count(), 2);
+
+        // Reloading via single-read_dir batch icon verification keeps existing_icon and drops missing_icon.
+        let reloaded = AppSearchProvider::with_cache(icons_dir, cache, vec![]);
+        assert_eq!(reloaded.count(), 2);
+        assert_eq!(
+            reloaded
+                .item_by_id("app:WithIcon")
+                .unwrap()
+                .icon_path
+                .as_deref(),
+            Some(existing_icon.as_path())
+        );
+        assert!(
+            reloaded
+                .item_by_id("app:StaleIcon")
+                .unwrap()
+                .icon_path
+                .is_none()
+        );
     }
 }

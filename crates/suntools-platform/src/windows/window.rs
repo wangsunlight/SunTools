@@ -12,12 +12,13 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, IsWindow, LR_SHARED, LoadImageW, PostMessageW, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_SETICON, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_SHARED, LoadImageW,
+    PostMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON, WS_BORDER,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 static PREV_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -332,30 +333,43 @@ pub fn set_window_visible(
     };
     unsafe {
         if visible {
+            // Preserve the window's configured topmost state so launcher/overlay/pin windows
+            // stay always-on-top without forcing normal standalone windows to HWND_TOPMOST.
+            let is_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
             if activate {
                 capture_previous_foreground();
                 ShowWindow(hwnd, SW_SHOW);
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                if is_topmost {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                }
                 BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
             } else {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                if is_topmost {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
         } else {
             ShowWindow(hwnd, SW_HIDE);
             if restore_previous_focus {
                 let prev = PREV_HWND.swap(0, Ordering::SeqCst);
-                if prev != 0 && prev != hwnd as isize && IsWindow(prev as HWND) != 0 {
-                    SetForegroundWindow(prev as HWND);
+                let prev_hwnd = prev as HWND;
+                if prev != 0
+                    && prev != hwnd as isize
+                    && IsWindow(prev_hwnd) != 0
+                    && IsWindowVisible(prev_hwnd) != 0
+                    && IsIconic(prev_hwnd) == 0
+                {
+                    SetForegroundWindow(prev_hwnd);
                 }
             }
         }

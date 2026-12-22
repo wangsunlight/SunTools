@@ -2,7 +2,7 @@ use super::{ComGuard, to_wide};
 use crate::{SystemAction, fnv1a_hex};
 use anyhow::{Context, Result};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, LPARAM,
@@ -73,6 +73,53 @@ pub fn open_target_as_admin(target: &str) -> Result<()> {
     })
 }
 
+fn is_apps_folder_target(target: &str) -> bool {
+    const PREFIX: &str = r"shell:AppsFolder\";
+    target
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
+}
+
+fn windows_root_dir() -> PathBuf {
+    std::env::var_os("SYSTEMROOT")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("WINDIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn explorer_exe_path() -> PathBuf {
+    windows_root_dir().join("explorer.exe")
+}
+
+fn shutdown_exe_path() -> PathBuf {
+    windows_root_dir().join("System32").join("shutdown.exe")
+}
+
+struct CoTaskMemGuard(*mut core::ffi::c_void);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(self.0);
+            }
+        }
+    }
+}
+
+struct LocalFreeGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0 as _);
+            }
+        }
+    }
+}
+
 fn with_admin_request(
     target: &str,
     invoke: impl FnOnce(&mut SHELLEXECUTEINFOW) -> Result<()>,
@@ -87,7 +134,7 @@ fn with_admin_request(
         nShow: SW_SHOW,
         ..unsafe { std::mem::zeroed() }
     };
-    if !target.starts_with(r"shell:AppsFolder\") {
+    if !is_apps_folder_target(target) {
         request.lpFile = file.as_ptr();
         return invoke(&mut request);
     }
@@ -104,11 +151,10 @@ fn with_admin_request(
         )
     };
     anyhow::ensure!(hr >= 0 && !pidl.is_null(), "无法找到此应用，请重新扫描应用");
+    let _pidl_guard = CoTaskMemGuard(pidl.cast());
     request.fMask |= SEE_MASK_INVOKEIDLIST;
     request.lpIDList = pidl.cast();
-    let result = invoke(&mut request);
-    unsafe { CoTaskMemFree(pidl.cast()) };
-    result
+    invoke(&mut request)
 }
 
 fn format_explorer_select_arg(path: &Path) -> Option<String> {
@@ -129,14 +175,15 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
     // the entire flag as `"/select,C:\path with spaces"`, which Explorer silently ignores.
     // A trailing backslash before `"` would escape the closing quote, so normalize `/` and
     // strip trailing `\`, falling back to opening bare drive roots directly.
+    let explorer = explorer_exe_path();
     if let Some(arg) = format_explorer_select_arg(path) {
-        Command::new("explorer.exe")
+        Command::new(&explorer)
             .raw_arg(arg)
             .spawn()
             .with_context(|| format!("failed to reveal {}", path.display()))?;
     } else {
         let normalized = path.to_string_lossy().replace('/', "\\");
-        Command::new("explorer.exe")
+        Command::new(&explorer)
             .arg(normalized)
             .spawn()
             .with_context(|| format!("failed to open {}", path.display()))?;
@@ -297,7 +344,7 @@ pub fn execute_system_action(action: SystemAction) -> Result<()> {
             }
         }
         SystemAction::Restart => {
-            let status = Command::new("shutdown.exe")
+            let status = Command::new(shutdown_exe_path())
                 .args(["/r", "/t", "0"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
@@ -309,7 +356,7 @@ pub fn execute_system_action(action: SystemAction) -> Result<()> {
             );
         }
         SystemAction::Shutdown => {
-            let status = Command::new("shutdown.exe")
+            let status = Command::new(shutdown_exe_path())
                 .args(["/s", "/t", "0"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
@@ -344,31 +391,39 @@ fn current_user_sid_string() -> Option<String> {
 
         let mut needed: u32 = 0;
         let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER {
-            return None;
-        }
-        let mut buf = vec![0u8; needed as usize];
-        if GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr() as *mut core::ffi::c_void,
-            needed,
-            &mut needed,
-        ) == 0
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>()
+            || GetLastError() != ERROR_INSUFFICIENT_BUFFER
         {
             return None;
         }
+        const _: () = assert!(align_of::<usize>() >= align_of::<TOKEN_USER>());
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_count];
+        let mut returned: u32 = 0;
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut returned,
+        ) == 0
+            || (returned as usize) < std::mem::size_of::<TOKEN_USER>()
+        {
+            return None;
+        }
+        // SAFETY: `buf` is `usize`-aligned (>= align_of::<TOKEN_USER>()) and has at least
+        // `size_of::<TOKEN_USER>()` initialized bytes written by `GetTokenInformation`.
         let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut sid_wide: *mut u16 = std::ptr::null_mut();
         if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) == 0 || sid_wide.is_null() {
             return None;
         }
+        let _sid_guard = LocalFreeGuard(sid_wide.cast());
         let mut len = 0usize;
         while *sid_wide.add(len) != 0 {
             len += 1;
         }
         let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
-        LocalFree(sid_wide as _);
         Some(sid)
     }
 }
@@ -398,16 +453,6 @@ pub fn with_current_user_security_descriptor<R>(
             || sd_ptr.is_null()
         {
             return None;
-        }
-        struct LocalFreeGuard(*mut core::ffi::c_void);
-        impl Drop for LocalFreeGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe {
-                        LocalFree(self.0 as _);
-                    }
-                }
-            }
         }
         let _guard = LocalFreeGuard(sd_ptr);
         Some(f(sd_ptr as *const core::ffi::c_void))
@@ -505,10 +550,27 @@ mod tests {
 
     #[test]
     fn current_user_ipc_isolation_helpers_succeed() {
+        let sid = current_user_sid_string().unwrap();
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
         let id = current_user_ipc_id();
         assert_eq!(id.len(), 16);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
         let got_sd = with_current_user_security_descriptor(|ptr| !ptr.is_null());
         assert_eq!(got_sd, Some(true));
+    }
+
+    #[test]
+    fn apps_folder_prefix_is_case_insensitive_and_system_binaries_are_absolute() {
+        assert!(is_apps_folder_target(r"shell:AppsFolder\Foo!App"));
+        assert!(is_apps_folder_target(r"SHELL:appsfolder\Foo!App"));
+        assert!(!is_apps_folder_target(r"C:\Program Files\App.exe"));
+        assert!(!is_apps_folder_target("中文应用路径"));
+
+        let explorer = explorer_exe_path();
+        let shutdown = shutdown_exe_path();
+        assert!(explorer.is_absolute());
+        assert!(shutdown.is_absolute());
+        assert!(explorer.ends_with("explorer.exe"));
+        assert!(shutdown.ends_with(Path::new("System32").join("shutdown.exe")));
     }
 }

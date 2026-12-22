@@ -49,72 +49,186 @@ fn ascii_alnum_mask(s: &str) -> u64 {
     mask
 }
 
+enum PinyinToken {
+    Cjk {
+        plains: [&'static str; 4],
+        full_count: usize,
+        init_chars: [char; 4],
+        init_count: usize,
+    },
+    Ascii {
+        ch: char,
+        is_initial: bool,
+    },
+}
+
 /// Converts text into lowercase, concatenated full pinyin (no tones), and pinyin initials,
 /// including bounded polyphone alternatives (e.g. 重庆 -> zhongqing / chongqing).
+///
+/// Full pinyin and initials are expanded independently in two passes within `MAX_PINYIN_VARIANTS`:
+/// pass 1 expands common primary/secondary readings so rare 3rd/4th readings of earlier characters
+/// never starve common readings of later polyphones (e.g. "中国工商银行重庆分行"); pass 2 uses
+/// remaining budget to pair 3rd/4th readings against the primary string.
 pub fn to_pinyin_text(text: &str) -> PinyinText {
     let lower = text.to_lowercase();
-    let mut full_variants = vec![String::with_capacity(text.len() * 2)];
-    let mut init_variants = vec![String::with_capacity(text.len())];
+    let mut tokens = Vec::with_capacity(text.len());
     let mut prev_sep = true;
 
     for ch in text.chars() {
         if let Some(multi) = ch.to_pinyin_multi() {
             let mut plains = [""; 4];
-            let mut count = 0usize;
+            let mut full_count = 0usize;
+            let mut init_chars = ['\0'; 4];
+            let mut init_count = 0usize;
             for py in multi {
                 let plain = py.plain();
-                if !plains[..count].contains(&plain) {
-                    plains[count] = plain;
-                    count += 1;
-                    if count == plains.len() {
-                        break;
-                    }
+                if full_count < plains.len() && !plains[..full_count].contains(&plain) {
+                    plains[full_count] = plain;
+                    full_count += 1;
+                }
+                if let Some(first) = plain.chars().next()
+                    && init_count < init_chars.len()
+                    && !init_chars[..init_count].contains(&first)
+                {
+                    init_chars[init_count] = first;
+                    init_count += 1;
                 }
             }
-            if count > 0 {
-                let base_len = full_variants.len();
-                if count > 1 && base_len < MAX_PINYIN_VARIANTS {
-                    for &plain in &plains[1..count] {
-                        let first = plain.chars().next();
-                        for i in 0..base_len {
-                            if full_variants.len() >= MAX_PINYIN_VARIANTS {
-                                break;
-                            }
-                            let mut next_full = full_variants[i].clone();
-                            next_full.push_str(plain);
-                            full_variants.push(next_full);
-
-                            let mut next_init = init_variants[i].clone();
-                            if let Some(c) = first {
-                                next_init.push(c);
-                            }
-                            init_variants.push(next_init);
-                        }
-                    }
-                }
-                let primary = plains[0];
-                let first = primary.chars().next();
-                for i in 0..base_len {
-                    full_variants[i].push_str(primary);
-                    if let Some(c) = first {
-                        init_variants[i].push(c);
-                    }
-                }
+            if full_count > 0 {
+                tokens.push(PinyinToken::Cjk {
+                    plains,
+                    full_count,
+                    init_chars,
+                    init_count,
+                });
             }
             prev_sep = false;
         } else if ch.is_ascii_alphanumeric() {
             let lc = ch.to_ascii_lowercase();
-            for v in &mut full_variants {
-                v.push(lc);
-            }
-            if prev_sep || ch.is_ascii_uppercase() {
-                for v in &mut init_variants {
-                    v.push(lc);
-                }
-            }
+            tokens.push(PinyinToken::Ascii {
+                ch: lc,
+                is_initial: prev_sep || ch.is_ascii_uppercase(),
+            });
             prev_sep = false;
         } else {
             prev_sep = true;
+        }
+    }
+
+    let mut full_variants = vec![String::with_capacity(text.len() * 2)];
+    let mut init_variants = vec![String::with_capacity(text.len())];
+
+    // Pass 1: expand primary + first secondary reading so later polyphones aren't starved
+    // by rare 3rd/4th readings of earlier characters.
+    for token in &tokens {
+        match *token {
+            PinyinToken::Cjk {
+                plains,
+                full_count,
+                init_chars,
+                init_count,
+            } => {
+                let base_full = full_variants.len();
+                if full_count > 1 && base_full < MAX_PINYIN_VARIANTS {
+                    let secondary = plains[1];
+                    for i in 0..base_full {
+                        if full_variants.len() >= MAX_PINYIN_VARIANTS {
+                            break;
+                        }
+                        let mut next_full = full_variants[i].clone();
+                        next_full.push_str(secondary);
+                        full_variants.push(next_full);
+                    }
+                }
+                let primary = plains[0];
+                for v in &mut full_variants[..base_full] {
+                    v.push_str(primary);
+                }
+
+                if init_count > 0 {
+                    let base_init = init_variants.len();
+                    if init_count > 1 && base_init < MAX_PINYIN_VARIANTS {
+                        let secondary_init = init_chars[1];
+                        for i in 0..base_init {
+                            if init_variants.len() >= MAX_PINYIN_VARIANTS {
+                                break;
+                            }
+                            let mut next_init = init_variants[i].clone();
+                            next_init.push(secondary_init);
+                            init_variants.push(next_init);
+                        }
+                    }
+                    let primary_init = init_chars[0];
+                    for v in &mut init_variants[..base_init] {
+                        v.push(primary_init);
+                    }
+                }
+            }
+            PinyinToken::Ascii { ch, is_initial } => {
+                for v in &mut full_variants {
+                    v.push(ch);
+                }
+                if is_initial {
+                    for v in &mut init_variants {
+                        v.push(ch);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: use any remaining slots to pair 3rd/4th readings against the primary string.
+    for (pos, token) in tokens.iter().enumerate() {
+        let PinyinToken::Cjk {
+            plains,
+            full_count,
+            init_chars,
+            init_count,
+        } = *token
+        else {
+            continue;
+        };
+        if full_count > 2 && full_variants.len() < MAX_PINYIN_VARIANTS {
+            for &alt in &plains[2..full_count] {
+                if full_variants.len() >= MAX_PINYIN_VARIANTS {
+                    break;
+                }
+                let mut variant = String::with_capacity(full_variants[0].len() + 4);
+                for (idx, tok) in tokens.iter().enumerate() {
+                    match *tok {
+                        PinyinToken::Cjk { plains: p, .. } => {
+                            variant.push_str(if idx == pos { alt } else { p[0] });
+                        }
+                        PinyinToken::Ascii { ch, .. } => variant.push(ch),
+                    }
+                }
+                full_variants.push(variant);
+            }
+        }
+        if init_count > 2 && init_variants.len() < MAX_PINYIN_VARIANTS {
+            for &alt in &init_chars[2..init_count] {
+                if init_variants.len() >= MAX_PINYIN_VARIANTS {
+                    break;
+                }
+                let mut variant = String::with_capacity(init_variants[0].len());
+                for (idx, tok) in tokens.iter().enumerate() {
+                    match *tok {
+                        PinyinToken::Cjk {
+                            init_chars: ic,
+                            init_count: cnt,
+                            ..
+                        } if cnt > 0 => {
+                            variant.push(if idx == pos { alt } else { ic[0] });
+                        }
+                        PinyinToken::Ascii {
+                            ch,
+                            is_initial: true,
+                        } => variant.push(ch),
+                        _ => {}
+                    }
+                }
+                init_variants.push(variant);
+            }
         }
     }
 
@@ -265,7 +379,7 @@ impl FuzzyScorer {
             return Some(1.0);
         }
         self.ensure_query(q);
-        let cq = self.cached.as_ref().expect("query just cached");
+        let cq = self.cached.as_ref()?;
         let q_mask = cq.positive_alnum_mask;
         let raw_possible =
             q_mask == 0 || !hay.raw_mask_exact || (q_mask & !hay.raw_ascii_mask) == 0;
@@ -703,7 +817,8 @@ mod tests {
         let start = Instant::now();
         let kinds = detect_smart_kind(&huge);
         assert!(kinds.is_none());
-        assert!(start.elapsed().as_millis() < 50);
+        let max_ms = if cfg!(debug_assertions) { 2_000 } else { 50 };
+        assert!(start.elapsed().as_millis() < max_ms);
     }
 
     #[test]
@@ -751,7 +866,28 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(hits, 1);
         // Generous upper bound for unoptimized debug test runs; release is < 5ms.
-        assert!(elapsed.as_millis() < 2000, "took {elapsed:?}");
+        let max_ms = if cfg!(debug_assertions) { 10_000 } else { 500 };
+        assert!(elapsed.as_millis() < max_ms, "took {elapsed:?}");
+    }
+
+    #[test]
+    fn later_polyphones_in_long_names_keep_secondary_readings() {
+        let mut scorer = FuzzyScorer::new();
+        let long_name = to_pinyin_text("中国工商银行重庆分行");
+        assert!(scorer.score_pinyin("chongqing", &long_name).is_some());
+        assert!(scorer.score_pinyin("yinhang", &long_name).is_some());
+        assert!(scorer.score_pinyin("fenhang", &long_name).is_some());
+        assert!(
+            scorer
+                .score_pinyin("yinhangchongqingfenhang", &long_name)
+                .is_some()
+        );
+        assert!(scorer.score_pinyin("cqfh", &long_name).is_some());
+        assert!(scorer.score_pinyin("zggsyhcqfh", &long_name).is_some());
+
+        // When slots remain after Pass 1, 3rd readings are still paired with the primary string.
+        let bank_3rd = to_pinyin_text("重庆银行");
+        assert!(scorer.score_pinyin("zhongqingyinheng", &bank_3rd).is_some());
     }
 
     #[test]

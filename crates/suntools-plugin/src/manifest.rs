@@ -6,6 +6,22 @@ use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+const MAX_NAME_LEN: usize = 128;
+const MAX_VERSION_LEN: usize = 64;
+const MAX_DESCRIPTION_LEN: usize = 1024;
+const MAX_AUTHOR_LEN: usize = 128;
+const MAX_PATH_LEN: usize = 256;
+const MAX_RUNTIME_ARGS: usize = 64;
+const MAX_RUNTIME_ARG_LEN: usize = 512;
+const MAX_PERMISSIONS: usize = 32;
+const MAX_NETWORK_DOMAINS: usize = 64;
+const MAX_DOMAIN_LEN: usize = 253;
+const MAX_FEATURES: usize = 64;
+const MAX_FEATURE_TITLE_LEN: usize = 128;
+const MAX_FEATURE_EXPLAIN_LEN: usize = 512;
+const MAX_FEATURE_CMDS: usize = 64;
+const MAX_CMD_LEN: usize = 128;
+
 fn default_schema_version() -> u32 {
     MANIFEST_SCHEMA_VERSION
 }
@@ -147,7 +163,8 @@ impl PluginManifest {
         matches!(self.origin, PluginOrigin::Builtin)
     }
 
-    /// Validates schema version, identifiers, duplicate feature codes, and relative path safety.
+    /// Validates schema version, identifiers, duplicate feature codes, URLs, length limits,
+    /// and relative path safety.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != MANIFEST_SCHEMA_VERSION {
             return Err(format!(
@@ -158,17 +175,57 @@ impl PluginManifest {
         if !is_valid_plugin_id(&self.id) {
             return Err(format!("插件 ID 格式无效：{}", self.id));
         }
-        if self.name.trim().is_empty() {
-            return Err("插件名称不能为空".into());
+        let name_trimmed = self.name.trim();
+        if name_trimmed.is_empty() || self.name.len() > MAX_NAME_LEN || has_control_char(&self.name)
+        {
+            return Err("插件名称无效或超出长度限制".into());
+        }
+        if self.version.len() > MAX_VERSION_LEN || has_control_char(&self.version) {
+            return Err("插件版本号格式无效或超出长度限制".into());
+        }
+        if self.description.len() > MAX_DESCRIPTION_LEN || self.description.contains('\0') {
+            return Err("插件描述超出长度限制或包含非法字符".into());
+        }
+        if self.author.len() > MAX_AUTHOR_LEN || has_control_char(&self.author) {
+            return Err("插件作者字段无效或超出长度限制".into());
+        }
+        if let Some(homepage) = &self.homepage
+            && crate::matcher::parse_http_url(homepage).is_none()
+        {
+            return Err(format!("插件主页 URL 无效：{homepage}"));
+        }
+        if let PluginOrigin::Marketplace {
+            registry,
+            package_sha256,
+        } = &self.origin
+        {
+            if let Some(reg) = registry
+                && crate::matcher::parse_http_url(reg).is_none()
+            {
+                return Err(format!("插件市场地址 URL 无效：{reg}"));
+            }
+            if let Some(sha) = package_sha256
+                && (sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("插件包 SHA-256 校验和格式无效".into());
+            }
         }
         if !is_safe_icon_spec(&self.icon) {
             return Err(format!("插件图标路径不安全：{}", self.icon));
         }
         match &self.runtime {
             PluginRuntime::NativeBuiltin => {}
-            PluginRuntime::Subprocess { entry, .. } => {
+            PluginRuntime::Subprocess { entry, args } => {
                 if !is_safe_relative_path(entry) {
                     return Err(format!("插件入口路径不安全：{entry}"));
+                }
+                if args.len() > MAX_RUNTIME_ARGS {
+                    return Err(format!("插件启动参数数量超过上限（{MAX_RUNTIME_ARGS}）"));
+                }
+                for arg in args {
+                    if arg.len() > MAX_RUNTIME_ARG_LEN || arg.contains('\0') {
+                        return Err("插件启动参数超出长度限制或包含非法字符".into());
+                    }
                 }
             }
             PluginRuntime::Wasm { module } => {
@@ -176,6 +233,27 @@ impl PluginManifest {
                     return Err(format!("插件 WASM 模块路径不安全：{module}"));
                 }
             }
+        }
+        if self.permissions.len() > MAX_PERMISSIONS {
+            return Err(format!("插件权限声明数量超过上限（{MAX_PERMISSIONS}）"));
+        }
+        for perm in &self.permissions {
+            if let PluginPermission::Network { domains } = perm {
+                if domains.len() > MAX_NETWORK_DOMAINS {
+                    return Err(format!("网络权限域名数量超过上限（{MAX_NETWORK_DOMAINS}）"));
+                }
+                for domain in domains {
+                    if domain.is_empty()
+                        || domain.len() > MAX_DOMAIN_LEN
+                        || domain.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(format!("网络权限域名格式无效：{domain}"));
+                    }
+                }
+            }
+        }
+        if self.features.len() > MAX_FEATURES {
+            return Err(format!("插件功能数量超过上限（{MAX_FEATURES}）"));
         }
         let mut seen_codes = std::collections::HashSet::with_capacity(self.features.len());
         for feat in &self.features {
@@ -185,14 +263,44 @@ impl PluginManifest {
             if !seen_codes.insert(feat.code.as_str()) {
                 return Err(format!("功能标识重复：{}", feat.code));
             }
-            if feat.title.trim().is_empty() {
-                return Err(format!("功能 {} 缺少标题", feat.code));
+            if feat.title.trim().is_empty()
+                || feat.title.len() > MAX_FEATURE_TITLE_LEN
+                || has_control_char(&feat.title)
+            {
+                return Err(format!("功能 {} 标题无效或超出长度限制", feat.code));
+            }
+            if feat.explain.len() > MAX_FEATURE_EXPLAIN_LEN || feat.explain.contains('\0') {
+                return Err(format!("功能 {} 说明超出长度限制或包含非法字符", feat.code));
+            }
+            if feat.cmds.len() > MAX_FEATURE_CMDS {
+                return Err(format!(
+                    "功能 {} 触发词数量超过上限（{MAX_FEATURE_CMDS}）",
+                    feat.code
+                ));
+            }
+            for cmd in &feat.cmds {
+                if cmd.trim().is_empty() || cmd.len() > MAX_CMD_LEN || has_control_char(cmd) {
+                    return Err(format!("功能 {} 包含无效触发词", feat.code));
+                }
             }
             if let Some(icon) = &feat.icon
                 && !is_safe_icon_spec(icon)
             {
                 return Err(format!("功能图标路径不安全：{icon}"));
             }
+        }
+        Ok(())
+    }
+
+    /// Stricter origin-sensitive validation for external (marketplace/local) plugin packages.
+    /// Rejects built-in namespaces, built-in origins, and `PluginRuntime::NativeBuiltin`.
+    pub fn validate_external(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.id.starts_with("builtin.") || self.is_builtin() {
+            return Err(format!("外部插件不能使用内置命名空间或来源：{}", self.id));
+        }
+        if matches!(self.runtime, PluginRuntime::NativeBuiltin) {
+            return Err("外部插件不能声明 native_builtin 运行时".into());
         }
         Ok(())
     }
@@ -224,12 +332,50 @@ pub enum ExecuteResult {
     },
 }
 
+fn has_control_char(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Returns true for Windows DOS reserved device names (including with any extension like `con.txt`).
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let lower = stem.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 /// Validates a reverse-DNS or namespaced plugin ID (safe as a single directory name on all OSes).
 pub fn is_valid_plugin_id(id: &str) -> bool {
     if !(3..=64).contains(&id.len()) {
         return false;
     }
     if id.starts_with('.') || id.ends_with('.') || id.contains("..") {
+        return false;
+    }
+    if is_windows_reserved_name(id) {
         return false;
     }
     let bytes = id.as_bytes();
@@ -251,23 +397,30 @@ pub fn is_valid_feature_code(code: &str) -> bool {
 }
 
 fn is_safe_relative_path(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.contains(':')
+    if raw.is_empty()
+        || raw.len() > MAX_PATH_LEN
+        || raw != raw.trim()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains(':')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
     {
         return false;
     }
-    !trimmed
-        .split(['/', '\\'])
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    !raw.split(['/', '\\']).any(|seg| {
+        seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_windows_reserved_name(seg)
+    })
 }
 
 fn is_safe_icon_spec(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed.is_empty() || is_safe_relative_path(trimmed)
+    raw.is_empty() || is_safe_relative_path(raw)
 }
 
 /// Builds the stable home-pin key for any built-in or installed plugin feature.
@@ -361,5 +514,96 @@ mod tests {
         m.features = vec![feat.clone(), feat];
         assert!(m.validate().is_err());
         assert!(!is_valid_plugin_pin("plugin:../bad:run"));
+    }
+
+    #[test]
+    fn manifest_blocks_windows_reserved_names_unsafe_paths_urls_and_external_builtin() {
+        for bad_id in [
+            "con",
+            "nul",
+            "prn",
+            "aux",
+            "com1",
+            "lpt9",
+            "con.demo",
+            "nul.plugin",
+        ] {
+            assert!(!is_valid_plugin_id(bad_id), "{bad_id} must be rejected");
+        }
+        for bad_path in [
+            " bin/run.exe",
+            "bin/run.exe ",
+            "bin/foo./run.exe",
+            "bin/foo /run.exe",
+            "bin/con.exe",
+            "bin/NUL.txt",
+            "bin/lpt1",
+            "bin/a<b.exe",
+            "bin/a?b.exe",
+            "bin/a|b.exe",
+            "bin/a\nb.exe",
+        ] {
+            assert!(
+                !is_safe_relative_path(bad_path),
+                "{bad_path:?} must be rejected"
+            );
+        }
+
+        let mut external = PluginManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            id: "community.safe".into(),
+            name: "Safe".into(),
+            version: "1.0.0".into(),
+            description: "Desc".into(),
+            author: "tester".into(),
+            homepage: Some("https://example.com".into()),
+            icon: "assets/icon.png".into(),
+            origin: PluginOrigin::Marketplace {
+                registry: Some("https://plugins.suntools.dev".into()),
+                package_sha256: Some("a".repeat(64)),
+            },
+            runtime: PluginRuntime::Subprocess {
+                entry: "bin/plugin".into(),
+                args: vec!["--stdio".into()],
+            },
+            permissions: vec![],
+            features: vec![],
+        };
+        assert!(external.validate_external().is_ok());
+
+        // Non-HTTP homepage or registry URLs are rejected.
+        external.homepage = Some("javascript:alert(1)".into());
+        assert!(external.validate().is_err());
+        external.homepage = Some("file:///etc/passwd".into());
+        assert!(external.validate().is_err());
+        external.homepage = None;
+
+        external.origin = PluginOrigin::Marketplace {
+            registry: Some("file:///tmp/reg".into()),
+            package_sha256: None,
+        };
+        assert!(external.validate().is_err());
+        external.origin = PluginOrigin::Local;
+
+        // External manifests cannot claim NativeBuiltin runtime.
+        external.runtime = PluginRuntime::NativeBuiltin;
+        assert!(external.validate_external().is_err());
+
+        // Feature count / cmd limits enforced.
+        external.runtime = PluginRuntime::Wasm {
+            module: "plugin.wasm".into(),
+        };
+        external.features = (0..=MAX_FEATURES)
+            .map(|i| FeatureDef {
+                code: format!("f{i}"),
+                title: "T".into(),
+                explain: "E".into(),
+                cmds: vec![],
+                mode: FeatureMode::Command,
+                pinnable: false,
+                icon: None,
+            })
+            .collect();
+        assert!(external.validate().is_err());
     }
 }

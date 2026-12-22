@@ -3,6 +3,7 @@ use serde::Serialize;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tempfile::NamedTempFile;
 
 pub(crate) const CONFIG: &str = "config.json";
@@ -33,9 +34,33 @@ impl JsonStore {
         let mut file = NamedTempFile::new_in(&self.dir)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
-        file.persist(self.dir.join(name))
-            .with_context(|| format!("无法保存 {name}"))?;
-        Ok(())
+        let dest = self.dir.join(name);
+        const RETRY_DELAYS_MS: [u64; 4] = [5, 10, 15, 20];
+        let mut attempt = 0;
+        loop {
+            match file.persist(&dest) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if attempt < RETRY_DELAYS_MS.len()
+                        && is_transient_persist_error(&err.error) =>
+                {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                    file = err.file;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("无法保存 {name}"));
+                }
+            }
+        }
+    }
+}
+
+fn is_transient_persist_error(err: &std::io::Error) -> bool {
+    if cfg!(windows) {
+        err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    } else {
+        false
     }
 }
 

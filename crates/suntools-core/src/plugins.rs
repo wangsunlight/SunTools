@@ -5,15 +5,22 @@
 
 use anyhow::{Context, Result, bail};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use suntools_plugin::{PluginManifest, is_valid_plugin_id};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_PLUGIN_DEPTH: usize = 16;
+const MAX_PLUGIN_FILES: usize = 2048;
+const MAX_PLUGIN_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginStatus {
     Enabled,
     Disabled,
+    NotLoaded,
     Failed(String),
 }
 
@@ -89,49 +96,61 @@ impl PluginStore {
     /// Atomically installs (or upgrades) an external plugin from an unpacked directory containing
     /// a valid `manifest.json`. Symlinks are rejected to prevent path escape.
     pub fn install_from_dir(&self, source_dir: &Path) -> Result<InstalledPlugin> {
+        let src_meta = fs::symlink_metadata(source_dir)
+            .with_context(|| format!("无法访问插件源目录：{}", source_dir.display()))?;
+        if src_meta.file_type().is_symlink() {
+            bail!("插件源目录不能是符号链接：{}", source_dir.display());
+        }
+        if !src_meta.is_dir() {
+            bail!("插件源路径不是目录：{}", source_dir.display());
+        }
+
         let manifest =
             read_and_validate_manifest(source_dir, None).map_err(|msg| anyhow::anyhow!("{msg}"))?;
-        if manifest.id.starts_with("builtin.") || manifest.is_builtin() {
-            bail!("不能安装或覆盖内置插件：{}", manifest.id);
-        }
         fs::create_dir_all(&self.plugins_dir).context("无法创建插件目录")?;
 
         let target_dir = self.plugins_dir.join(&manifest.id);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let staging_dir = self
-            .plugins_dir
-            .join(format!(".staging-{}-{nonce}", manifest.id));
-        let backup_dir = self
-            .plugins_dir
-            .join(format!(".backup-{}-{nonce}", manifest.id));
+        let staging_holder = ManagedTempDir::new_in(&self.plugins_dir, ".staging-")
+            .context("无法创建插件暂存目录")?;
+        let staging_dir = staging_holder.path().join(&manifest.id);
 
-        if let Err(err) = copy_dir_no_symlinks(source_dir, &staging_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(err).context("复制插件文件失败");
-        }
+        let mut limits = CopyLimits::default();
+        copy_dir_no_symlinks(source_dir, &staging_dir, 0, &mut limits)
+            .context("复制插件文件失败")?;
+
+        // Re-validate manifest inside the private staging directory to eliminate TOCTOU races.
+        let staged_manifest = read_and_validate_manifest(&staging_dir, Some(&manifest.id))
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
 
         let had_existing = target_dir.exists();
-        if had_existing {
-            fs::rename(&target_dir, &backup_dir).context("备份旧版本插件失败")?;
+        let backup_holder = if had_existing {
+            Some(
+                ManagedTempDir::new_in(&self.plugins_dir, ".backup-")
+                    .context("无法创建插件备份目录")?,
+            )
+        } else {
+            None
+        };
+        let backup_dir = backup_holder
+            .as_ref()
+            .map(|holder| holder.path().join(&staged_manifest.id));
+
+        if let Some(backup) = &backup_dir {
+            fs::rename(&target_dir, backup).context("备份旧版本插件失败")?;
         }
         if let Err(err) = fs::rename(&staging_dir, &target_dir) {
-            let _ = fs::remove_dir_all(&staging_dir);
-            if had_existing {
-                let _ = fs::rename(&backup_dir, &target_dir);
+            if let Some(backup) = &backup_dir {
+                let _ = fs::rename(backup, &target_dir);
             }
             return Err(err).context("切换插件目录失败");
         }
-        if had_existing {
-            let _ = fs::remove_dir_all(&backup_dir);
-        }
+        // `backup_holder` and `staging_holder` drop here, clearing any read-only files on Windows
+        // and automatically removing temporary directories.
 
         Ok(InstalledPlugin {
-            id: manifest.id.clone(),
+            id: staged_manifest.id.clone(),
             install_dir: target_dir,
-            manifest: Ok(manifest),
+            manifest: Ok(staged_manifest),
         })
     }
 
@@ -145,7 +164,7 @@ impl PluginStore {
 
         let target_dir = self.plugins_dir.join(plugin_id);
         let removed = if target_dir.exists() {
-            fs::remove_dir_all(&target_dir).context("删除插件目录失败")?;
+            remove_dir_all_force(&target_dir).context("删除插件目录失败")?;
             true
         } else {
             false
@@ -153,7 +172,7 @@ impl PluginStore {
         if purge_data {
             let data_dir = self.plugin_data_root.join(plugin_id);
             if data_dir.exists() {
-                fs::remove_dir_all(&data_dir).context("清理插件数据目录失败")?;
+                remove_dir_all_force(&data_dir).context("清理插件数据目录失败")?;
             }
         }
         Ok(removed)
@@ -171,15 +190,93 @@ impl PluginStore {
     }
 }
 
+struct ManagedTempDir(Option<tempfile::TempDir>);
+
+impl ManagedTempDir {
+    fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?;
+        Ok(Self(Some(dir)))
+    }
+
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .map(tempfile::TempDir::path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+}
+
+impl Drop for ManagedTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            clear_readonly_recursive(dir.path());
+            let _ = dir.close();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    if meta.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            clear_readonly_recursive(&entry.path());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly_recursive(_path: &Path) {}
+
+fn remove_dir_all_force(path: &Path) -> io::Result<()> {
+    clear_readonly_recursive(path);
+    fs::remove_dir_all(path)
+}
+
 fn read_and_validate_manifest(
     dir: &Path,
     expected_id: Option<&str>,
 ) -> Result<PluginManifest, String> {
     let manifest_path = dir.join(MANIFEST_FILE);
-    let raw = fs::read(&manifest_path).map_err(|err| format!("无法读取 {MANIFEST_FILE}：{err}"))?;
+    let meta = fs::symlink_metadata(&manifest_path)
+        .map_err(|err| format!("无法访问 {MANIFEST_FILE}：{err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{MANIFEST_FILE} 必须是常规文件且不能是符号链接"));
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{MANIFEST_FILE} 体积超过限制（最大 {} KiB）",
+            MAX_MANIFEST_BYTES / 1024
+        ));
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    let file =
+        fs::File::open(&manifest_path).map_err(|err| format!("无法读取 {MANIFEST_FILE}：{err}"))?;
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("无法读取 {MANIFEST_FILE}：{err}"))?;
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{MANIFEST_FILE} 体积超过限制（最大 {} KiB）",
+            MAX_MANIFEST_BYTES / 1024
+        ));
+    }
     let manifest: PluginManifest =
         serde_json::from_slice(&raw).map_err(|err| format!("插件清单 JSON 无效：{err}"))?;
-    manifest.validate()?;
+    manifest.validate_external()?;
     if let Some(expected) = expected_id
         && manifest.id != expected
     {
@@ -191,7 +288,35 @@ fn read_and_validate_manifest(
     Ok(manifest)
 }
 
-fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<()> {
+struct CopyLimits {
+    files: usize,
+    bytes: u64,
+    max_depth: usize,
+    max_files: usize,
+    max_bytes: u64,
+}
+
+impl Default for CopyLimits {
+    fn default() -> Self {
+        Self {
+            files: 0,
+            bytes: 0,
+            max_depth: MAX_PLUGIN_DEPTH,
+            max_files: MAX_PLUGIN_FILES,
+            max_bytes: MAX_PLUGIN_TOTAL_BYTES,
+        }
+    }
+}
+
+fn copy_dir_no_symlinks(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    limits: &mut CopyLimits,
+) -> Result<()> {
+    if depth > limits.max_depth {
+        bail!("插件目录嵌套深度超过上限（{}）", limits.max_depth);
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -201,9 +326,23 @@ fn copy_dir_no_symlinks(src: &Path, dst: &Path) -> Result<()> {
         }
         let target = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_dir_no_symlinks(&entry.path(), &target)?;
+            copy_dir_no_symlinks(&entry.path(), &target, depth + 1, limits)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), target)?;
+            limits.files = limits
+                .files
+                .checked_add(1)
+                .filter(|&n| n <= limits.max_files)
+                .ok_or_else(|| anyhow::anyhow!("插件包文件数量超过上限（{}）", limits.max_files))?;
+            let remaining = limits.max_bytes.saturating_sub(limits.bytes);
+            let mut src_file = fs::File::open(entry.path())?;
+            let mut dst_file = fs::File::create(&target)?;
+            let copied = io::copy(&mut src_file.by_ref().take(remaining + 1), &mut dst_file)?;
+            if copied > remaining {
+                bail!("插件包总大小超过上限（{} 字节）", limits.max_bytes);
+            }
+            limits.bytes += copied;
+        } else {
+            bail!("插件包包含不支持的特殊文件：{}", entry.path().display());
         }
     }
     Ok(())
@@ -299,5 +438,61 @@ mod tests {
         )
         .unwrap();
         assert!(store.install_from_dir(src.path()).is_err());
+
+        // Rejects external plugin claiming NativeBuiltin runtime.
+        let mut native_spoof = sample_manifest("community.spoof", "1.0.0");
+        native_spoof.runtime = PluginRuntime::NativeBuiltin;
+        fs::write(
+            src.path().join(MANIFEST_FILE),
+            serde_json::to_vec(&native_spoof).unwrap(),
+        )
+        .unwrap();
+        assert!(store.install_from_dir(src.path()).is_err());
+    }
+
+    #[test]
+    fn copy_limits_and_readonly_uninstall_cleanup_work() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        fs::write(src.path().join("a.bin"), vec![0u8; 64]).unwrap();
+        fs::write(src.path().join("b.bin"), vec![0u8; 64]).unwrap();
+
+        let mut byte_cap = CopyLimits {
+            max_bytes: 100,
+            ..Default::default()
+        };
+        assert!(copy_dir_no_symlinks(src.path(), dst.path(), 0, &mut byte_cap).is_err());
+
+        let dst2 = tempfile::tempdir().unwrap();
+        let mut file_cap = CopyLimits {
+            max_files: 1,
+            ..Default::default()
+        };
+        assert!(copy_dir_no_symlinks(src.path(), dst2.path(), 0, &mut file_cap).is_err());
+
+        // Installing and uninstalling a plugin with read-only files leaves no residue.
+        let root = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(root.path());
+        let pkg = tempfile::tempdir().unwrap();
+        let bin_dir = pkg.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let demo_path = bin_dir.join("demo");
+        fs::write(&demo_path, b"readonly-binary").unwrap();
+        fs::write(
+            pkg.path().join(MANIFEST_FILE),
+            serde_json::to_vec(&sample_manifest("community.ro", "1.0.0")).unwrap(),
+        )
+        .unwrap();
+
+        let installed = store.install_from_dir(pkg.path()).unwrap();
+        let installed_bin = installed.install_dir.join("bin/demo");
+        let mut perms = fs::metadata(&installed_bin).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&installed_bin, perms).unwrap();
+
+        assert!(store.uninstall("community.ro", true).unwrap());
+        assert!(!installed.install_dir.exists());
+        // No leaked .staging-* or .backup-* directories.
+        assert_eq!(fs::read_dir(store.plugins_dir()).unwrap().count(), 0);
     }
 }

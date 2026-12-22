@@ -32,7 +32,7 @@ fn load_existing_icons(icons_dir: &Path) -> HashSet<String> {
             && s.len() > 4
             && s[s.len() - 4..].eq_ignore_ascii_case(".png")
         {
-            existing.insert(s.to_ascii_lowercase());
+            existing.insert(s.to_lowercase());
         }
     }
     existing
@@ -173,7 +173,7 @@ fn collect_shortcuts(
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
+            .map(str::to_lowercase)
             .unwrap_or_default();
         if ext != "lnk" && ext != "exe" && ext != "appref-ms" {
             continue;
@@ -181,7 +181,7 @@ fn collect_shortcuts(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let lower = stem.to_ascii_lowercase();
+        let lower = stem.to_lowercase();
         if lower.contains("uninstall")
             || lower.contains("卸载")
             || lower.starts_with("readme")
@@ -284,23 +284,20 @@ fn collect_uwp_apps_native(
             if name.is_empty() {
                 continue;
             }
-            let lower = name.to_ascii_lowercase();
+            let lower = name.to_lowercase();
             if lower.contains("uninstall") || lower.contains("卸载") || !seen.insert(lower) {
                 continue;
             }
             let icon_path = extract_shell_item_icon_png(&item, app_id, icons_dir, existing_icons);
             let shell_target = format!(r"shell:AppsFolder\{app_id}");
             out.push(AppEntry {
-                id: format!("app:uwp:{}", app_id.to_ascii_lowercase()),
+                id: format!("app:uwp:{}", app_id.to_lowercase()),
                 name: name.to_string(),
                 localized_name: None,
                 launch_path: PathBuf::from(shell_target),
                 icon_path,
                 is_virtual: true,
             });
-        }
-        if (fetched as usize) < batch.len() {
-            break;
         }
     }
 }
@@ -326,6 +323,31 @@ mod tests {
                     .starts_with(r"shell:AppsFolder\")
             );
         }
+    }
+
+    #[test]
+    fn collect_shortcuts_uses_unicode_lowercase_for_dedup() {
+        let root = tempfile::tempdir().unwrap();
+        let icons = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Café.exe"), b"exe").unwrap();
+        std::fs::write(root.path().join("CAFÉ.exe"), b"exe").unwrap();
+        std::fs::write(root.path().join("UninstallApp.exe"), b"exe").unwrap();
+
+        let existing = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+        let mut missing = Vec::new();
+        collect_shortcuts(
+            root.path(),
+            0,
+            icons.path(),
+            &existing,
+            &mut seen,
+            &mut apps,
+            &mut missing,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name.to_lowercase(), "café");
     }
 
     #[test]

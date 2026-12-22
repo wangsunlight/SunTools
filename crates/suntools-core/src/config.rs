@@ -129,6 +129,60 @@ fn normalize_pins(pins: &mut Vec<String>) {
     pins.truncate(kept);
 }
 
+fn is_safe_hotkey(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut has_primary_mod = false;
+    let mut key: Option<String> = None;
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" | "alt" | "option" | "opt" | "super" | "meta" | "cmd"
+            | "command" | "win" => {
+                has_primary_mod = true;
+            }
+            "shift" => {}
+            _ => {
+                if key.is_some() {
+                    return false;
+                }
+                key = Some(lower);
+            }
+        }
+    }
+    let Some(key) = key else {
+        return false;
+    };
+    let is_fn_key = matches!(
+        key.as_str(),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+    );
+    is_fn_key || has_primary_mod
+}
+
+fn sanitize_hotkey(slot: &mut String) {
+    let trimmed = slot.trim();
+    if trimmed.is_empty() || !is_safe_hotkey(trimmed) {
+        slot.clear();
+    } else if trimmed.len() != slot.len() {
+        *slot = trimmed.to_owned();
+    }
+}
+
+fn migrate_legacy_config_fields(
+    from_version: u64,
+    _fields: &mut serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    // v0.1.2+ starts at schema v2; v1 shares compatible fields and can upgrade via defaults.
+    from_version == 1
+}
+
 impl AppConfig {
     pub fn switch_home_preset(&mut self, next: HomePreset) {
         if self.home_preset == next {
@@ -156,10 +210,19 @@ impl AppConfig {
     }
 
     fn sanitize(&mut self) {
+        sanitize_hotkey(&mut self.launcher_hotkey);
+        sanitize_hotkey(&mut self.screenshot_hotkey);
+        sanitize_hotkey(&mut self.pin_clipboard_hotkey);
         normalize_pins(&mut self.pinned_home_items);
         if let Some(pins) = &mut self.other_preset_pins {
             normalize_pins(pins);
         }
+        let mut seen_dirs = std::collections::HashSet::new();
+        self.extra_app_dirs.retain(|dir| {
+            !dir.as_os_str().is_empty()
+                && dir.to_str().is_none_or(|s| !s.trim().is_empty())
+                && seen_dirs.insert(dir.clone())
+        });
         let mut seen_disabled = std::collections::HashSet::new();
         self.disabled_plugins.retain(|id| {
             suntools_plugin::is_valid_plugin_id(id) && seen_disabled.insert(id.clone())
@@ -206,11 +269,36 @@ impl AppConfig {
                     );
                 }
             };
-        if let Some(version) = fields.remove("schema_version")
-            && version.as_u64() != Some(u64::from(SCHEMA_VERSION))
-        {
-            tracing::warn!("unsupported settings schema, protecting original file");
-            return Self::unavailable("配置来自不兼容的版本，已暂停自动更新检查并保护原配置。");
+        if let Some(version_val) = fields.remove("schema_version") {
+            match version_val.as_u64() {
+                Some(v) if v == u64::from(SCHEMA_VERSION) => {}
+                Some(v) if v < u64::from(SCHEMA_VERSION) => {
+                    if !migrate_legacy_config_fields(v, &mut fields) {
+                        tracing::warn!(
+                            "unsupported legacy settings schema v{v}, protecting original file"
+                        );
+                        return Self::unavailable(
+                            "配置来自不兼容的旧版本，已暂停自动更新检查并保护原配置。",
+                        );
+                    }
+                }
+                Some(v) => {
+                    tracing::warn!(
+                        "settings schema v{v} is newer than supported v{SCHEMA_VERSION}, protecting original file"
+                    );
+                    return Self::unavailable(
+                        "配置来自更新的版本，已暂停自动更新检查并保护原配置。",
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        "invalid settings schema_version type, protecting original file"
+                    );
+                    return Self::unavailable(
+                        "配置版本号格式无效，已暂停自动更新检查并保护原配置。",
+                    );
+                }
+            }
         }
         // Keep valid preferences available in memory without overwriting a damaged file.
         let mut document = serde_json::Value::Object(fields);
@@ -491,5 +579,47 @@ mod tests {
             format!("{expected_meta} + `")
         );
         assert_eq!(AppConfig::display_hotkey("f5"), "F5");
+    }
+
+    #[test]
+    fn sanitize_strips_unsafe_hotkeys_dedups_dirs_and_distinguishes_schema_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStore::open(dir.path()).unwrap();
+        let path = dir.path().join(CONFIG);
+
+        // Bare keys and Shift-only hotkeys are stripped; valid combos and F1-F12 survive.
+        fs::write(
+            &path,
+            serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "launcher_hotkey": "Shift+KeyA",
+                "screenshot_hotkey": "Space",
+                "pin_clipboard_hotkey": "Ctrl+Shift+KeyP",
+                "extra_app_dirs": ["", "   ", "apps", "apps", "tools"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&store);
+        assert!(!cfg.read_only);
+        assert!(cfg.launcher_hotkey.is_empty());
+        assert!(cfg.screenshot_hotkey.is_empty());
+        assert_eq!(cfg.pin_clipboard_hotkey, "Ctrl+Shift+KeyP");
+        assert_eq!(
+            cfg.extra_app_dirs,
+            vec![PathBuf::from("apps"), PathBuf::from("tools")]
+        );
+
+        // Older v1 schema migrates cleanly while future schema > SCHEMA_VERSION stays read-only.
+        fs::write(&path, r#"{"schema_version":1,"theme":"dark"}"#).unwrap();
+        let migrated = AppConfig::load(&store);
+        assert!(!migrated.read_only);
+        assert_eq!(migrated.theme, ThemeMode::Dark);
+
+        fs::write(&path, r#"{"schema_version":0}"#).unwrap();
+        assert!(AppConfig::load(&store).read_only);
+
+        fs::write(&path, r#"{"schema_version":999}"#).unwrap();
+        assert!(AppConfig::load(&store).read_only);
     }
 }

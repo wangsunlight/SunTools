@@ -18,6 +18,7 @@ pub struct JsonSummary {
 }
 
 const MAX_JSON_DEPTH: usize = 128;
+const MAX_FORMAT_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 struct Writer {
     text: String,
@@ -43,6 +44,8 @@ struct Parser<'a> {
     pos: usize,
     summary: Option<JsonSummary>,
     output: Option<Writer>,
+    fail_on_limit: bool,
+    output_overflowed: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -53,6 +56,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             summary: None,
             output: None,
+            fail_on_limit: false,
+            output_overflowed: false,
         }
     }
 
@@ -62,8 +67,16 @@ impl<'a> Parser<'a> {
             // Finish validation even when an automatic preview would be too large.
             if out.text.len() > out.limit {
                 self.output = None;
+                self.output_overflowed = true;
             }
         }
+    }
+
+    fn check_output_limit(&self) -> Result<(), JsonErrorInfo> {
+        if self.fail_on_limit && self.output_overflowed {
+            return Err(self.error_at(self.pos, "JSON 输出体积超过限制"));
+        }
+        Ok(())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -111,6 +124,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<(), JsonErrorInfo> {
+        self.check_output_limit()?;
         self.skip_ws();
         let start = self.pos;
         match self.peek() {
@@ -118,7 +132,7 @@ impl<'a> Parser<'a> {
             Some(b'"') => {
                 let value = self.parse_string(self.output.is_some())?;
                 self.emit(|out| write_escaped_string(&value, &mut out.text));
-                return Ok(());
+                return self.check_output_limit();
             }
             Some(b't') => self.parse_literal(b"true")?,
             Some(b'f') => self.parse_literal(b"false")?,
@@ -129,7 +143,7 @@ impl<'a> Parser<'a> {
         }
         let token = &self.src[start..self.pos];
         self.emit(|out| out.text.push_str(token));
-        Ok(())
+        self.check_output_limit()
     }
 
     fn parse_literal(&mut self, lit: &[u8]) -> Result<(), JsonErrorInfo> {
@@ -370,13 +384,30 @@ fn transform(input: &str, indent: usize, limit: usize) -> Result<Option<String>,
     Ok(parser.output.map(|out| out.text))
 }
 
+fn transform_strict(input: &str, indent: usize, limit: usize) -> Result<String, JsonErrorInfo> {
+    let mut parser = Parser::new(input);
+    parser.fail_on_limit = true;
+    parser.output = Some(Writer {
+        text: String::with_capacity(input.len().min(limit)),
+        indent,
+        limit,
+    });
+    parser.parse_root()?;
+    if parser.output_overflowed {
+        return Err(parser.error_at(parser.pos, "JSON 输出体积超过限制"));
+    }
+    match parser.output {
+        Some(out) => Ok(out.text),
+        None => Err(parser.error_at(parser.pos, "JSON 输出体积超过限制")),
+    }
+}
+
 pub fn format_json(input: &str, indent_spaces: usize) -> Result<String, JsonErrorInfo> {
-    transform(input, indent_spaces.clamp(1, 8), usize::MAX)
-        .map(|out| out.expect("unlimited formatter"))
+    transform_strict(input, indent_spaces.clamp(1, 8), MAX_FORMAT_OUTPUT_BYTES)
 }
 
 pub fn minify_json(input: &str) -> Result<String, JsonErrorInfo> {
-    transform(input, 0, usize::MAX).map(|out| out.expect("unlimited formatter"))
+    transform_strict(input, 0, MAX_FORMAT_OUTPUT_BYTES)
 }
 
 /// Keep the original document editable when automatic indentation would expand it too far.
@@ -392,7 +423,7 @@ pub fn summarize_json(input: &str) -> Result<JsonSummary, JsonErrorInfo> {
     let mut parser = Parser::new(input);
     parser.summary = Some(JsonSummary::default());
     parser.parse_root()?;
-    Ok(parser.summary.unwrap())
+    Ok(parser.summary.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -496,5 +527,25 @@ mod tests {
         ] {
             assert!(validate_json(bad).is_err(), "{bad:?} should be invalid");
         }
+    }
+
+    #[test]
+    fn format_json_enforces_output_size_limit_with_error_info() {
+        let small = r#"{"a":[1,2,3,4,5]}"#;
+        let err = transform_strict(small, 4, 16).unwrap_err();
+        assert!(err.message.contains("体积超过限制"));
+        assert!(err.line >= 1 && err.column >= 1);
+
+        // Deeply nested small input (~140 KB) would expand past 64 MiB with 8-space indentation.
+        let bomb = format!(
+            "{}[{}0]{}",
+            "[".repeat(126),
+            "0,".repeat(68_000),
+            "]".repeat(126)
+        );
+        let err = format_json(&bomb, 8).unwrap_err();
+        assert!(err.message.contains("体积超过限制"));
+        // Minify stays well under the 64 MiB cap and succeeds.
+        assert_eq!(minify_json(&bomb).unwrap(), bomb);
     }
 }

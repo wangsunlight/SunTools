@@ -1,6 +1,8 @@
-use crate::{AppEntry, SystemAction, fnv1a_hex};
+use crate::icns::{extract_icns_file_to_png, normalize_icns_filename};
+use crate::{AppEntry, SystemAction, fnv1a_hex, has_url_scheme, parse_apple_show_all_files};
 use anyhow::{Context, Result};
-use image::{ImageFormat, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ColorType, ImageEncoder as _};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker};
@@ -9,7 +11,7 @@ use objc2_app_kit::{
     NSFloatingWindowLevel, NSNormalWindowLevel, NSRunningApplication, NSScreen,
     NSScreenSaverWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSPoint, NSSize, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSPoint, NSString, NSURL};
 use objc2_vision::{
     VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
     VNRequestTextRecognitionLevel,
@@ -19,6 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -43,9 +46,8 @@ pub fn capture_previous_foreground() {
     let ws = NSWorkspace::sharedWorkspace();
     if let Some(front) = ws.frontmostApplication() {
         let pid = front.processIdentifier();
-        if pid != std::process::id() as i32
-            && let Ok(mut guard) = PREV_APP_PID.lock()
-        {
+        if pid != std::process::id() as i32 {
+            let mut guard = PREV_APP_PID.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(pid);
         }
     }
@@ -151,7 +153,11 @@ pub fn position_window_on_cursor_monitor(handle: RawWindowHandle, top_ratio: f32
             break;
         }
     }
-    let Some(vf) = target else {
+    let Some(vf) = target.or_else(|| {
+        NSScreen::mainScreen(mtm)
+            .or_else(|| screens.firstObject())
+            .map(|s| s.visibleFrame())
+    }) else {
         return;
     };
     let wf = win.frame();
@@ -186,14 +192,19 @@ pub fn set_window_visible(
         }
     } else {
         win.orderOut(None);
-        if restore_previous_focus
-            && let Ok(mut guard) = PREV_APP_PID.lock()
-            && let Some(pid) = guard.take()
-            && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-        {
-            #[allow(deprecated)]
-            let _ =
-                app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        if restore_previous_focus {
+            let pid = PREV_APP_PID
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(pid) = pid
+                && let Some(app) =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            {
+                #[allow(deprecated)]
+                let _ = app
+                    .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            }
         }
     }
 }
@@ -250,35 +261,63 @@ fn collect_bundles(
             if !seen.insert(key) {
                 continue;
             }
-            let display_name = read_bundle_display_name(&path);
-            let icon_path = extract_app_icon_png(&path, icons_dir);
+            let meta = read_bundle_metadata(&path);
+            let icon_path = extract_app_icon_png(&path, icons_dir, meta.icon_file.as_deref());
             out.push(AppEntry {
                 id: format!("app:{}", path.to_string_lossy()),
                 name: stem.to_string(),
-                localized_name: display_name.filter(|d| d != stem),
+                localized_name: meta.display_name.filter(|d| d != stem),
                 launch_path: path,
                 icon_path,
                 is_virtual: false,
             });
-        } else if path.is_dir() && depth < 2 {
+        } else if entry.file_type().is_ok_and(|ft| ft.is_dir()) && depth < 2 {
             collect_bundles(&path, depth + 1, icons_dir, seen, out);
         }
     }
 }
 
-fn extract_app_icon_png(app_path: &Path, icons_dir: &Path) -> Option<PathBuf> {
-    let key = fnv1a_hex(&app_path.to_string_lossy());
+fn path_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn extract_app_icon_png(
+    app_path: &Path,
+    icons_dir: &Path,
+    icon_file: Option<&str>,
+) -> Option<PathBuf> {
+    let app_mtime = path_mtime_secs(app_path);
+    let plist_mtime = path_mtime_secs(&app_path.join("Contents").join("Info.plist"));
+    let key = fnv1a_hex(&format!(
+        "v2|{}|{app_mtime}|{plist_mtime}",
+        app_path.to_string_lossy()
+    ));
     let dest = icons_dir.join(format!("{key}.png"));
     if dest.exists() {
         return Some(dest);
     }
+
+    // Prefer pure-Rust `.icns` extraction so background scanner threads never trigger
+    // AppKit graphics-context rasterization (`setSize` / `TIFFRepresentation`).
+    if let Some(icon_name) = icon_file.and_then(normalize_icns_filename) {
+        let icns_path = app_path.join("Contents").join("Resources").join(icon_name);
+        if let Some(saved) = extract_icns_file_to_png(&icns_path, icons_dir, &dest) {
+            return Some(saved);
+        }
+    }
+
     autoreleasepool(|_| {
         let path_ns = NSString::from_str(&app_path.to_string_lossy());
         let ws = NSWorkspace::sharedWorkspace();
         let img = ws.iconForFile(&path_ns);
 
-        // Prefer an existing NSBitmapImageRep directly to avoid AppKit graphics-context
-        // rasterization on background threads; pick the smallest bitmap >= 64px or largest <= 64px.
+        // Only inspect pre-existing `NSBitmapImageRep` instances; never call `setSize` or
+        // `TIFFRepresentation` on a background thread.
         let mut best_rep: Option<(isize, Retained<NSBitmapImageRep>)> = None;
         for rep in img.representations().iter() {
             if let Ok(bmp) = rep.downcast::<NSBitmapImageRep>() {
@@ -298,14 +337,7 @@ fn extract_app_icon_png(app_path: &Path, icons_dir: &Path) -> Option<PathBuf> {
             }
         }
 
-        let rep = match best_rep {
-            Some((_, bmp)) => bmp,
-            None => {
-                img.setSize(NSSize::new(64.0, 64.0));
-                let tiff = img.TIFFRepresentation()?;
-                NSBitmapImageRep::imageRepWithData(&tiff)?
-            }
-        };
+        let (_, rep) = best_rep?;
         let props: Retained<NSDictionary<_, AnyObject>> = NSDictionary::new();
         let png =
             unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
@@ -319,14 +351,26 @@ fn extract_app_icon_png(app_path: &Path, icons_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| anyhow::anyhow!("图片像素缓冲区尺寸不匹配"))?;
-    let mut png_bytes = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut png_bytes, ImageFormat::Png)
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("图片尺寸溢出"))?;
+    anyhow::ensure!(rgba.len() >= expected_len, "图片像素缓冲区尺寸不匹配");
+
+    let mut png_bytes = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::NoFilter);
+    encoder
+        .write_image(
+            &rgba[..expected_len],
+            width,
+            height,
+            ColorType::Rgba8.into(),
+        )
         .context("编码 OCR 图像失败")?;
 
     autoreleasepool(|_| {
-        let data = NSData::with_bytes(png_bytes.get_ref());
+        let data = NSData::with_bytes(&png_bytes);
         let options: Retained<NSDictionary<VNImageOption, AnyObject>> = NSDictionary::new();
         let handler = VNImageRequestHandler::initWithData_options(
             VNImageRequestHandler::alloc(),
@@ -365,14 +409,34 @@ pub fn recognize_text(rgba: &[u8], width: u32, height: u32) -> Result<String> {
     })
 }
 
-fn read_bundle_display_name(app_path: &Path) -> Option<String> {
+#[derive(Default)]
+struct BundleMetadata {
+    display_name: Option<String>,
+    icon_file: Option<String>,
+}
+
+fn read_bundle_metadata(app_path: &Path) -> BundleMetadata {
     let plist_path = app_path.join("Contents").join("Info.plist");
-    let val = plist::Value::from_file(plist_path).ok()?;
-    let dict = val.as_dictionary()?;
-    dict.get("CFBundleDisplayName")
+    let Ok(val) = plist::Value::from_file(plist_path) else {
+        return BundleMetadata::default();
+    };
+    let Some(dict) = val.as_dictionary() else {
+        return BundleMetadata::default();
+    };
+    let display_name = dict
+        .get("CFBundleDisplayName")
         .or_else(|| dict.get("CFBundleName"))
         .and_then(|v| v.as_string())
-        .map(|s| s.to_string())
+        .map(str::to_owned);
+    let icon_file = dict
+        .get("CFBundleIconFile")
+        .or_else(|| dict.get("CFBundleIconName"))
+        .and_then(|v| v.as_string())
+        .map(str::to_owned);
+    BundleMetadata {
+        display_name,
+        icon_file,
+    }
 }
 
 fn ensure_command_ok(output: Output, action_desc: &str) -> Result<()> {
@@ -387,21 +451,53 @@ fn ensure_command_ok(output: Output, action_desc: &str) -> Result<()> {
     anyhow::bail!("{action_desc}失败：{detail}");
 }
 
+fn resolve_local_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
 pub fn open_target(target: &str) -> Result<()> {
-    let output = Command::new("/usr/bin/open")
-        .arg(target)
-        .output()
-        .with_context(|| format!("failed to open {target}"))?;
-    ensure_command_ok(output, &format!("打开 '{target}'"))
+    anyhow::ensure!(!target.is_empty() && !target.contains('\0'), "目标路径无效");
+    autoreleasepool(|_| {
+        let path = Path::new(target);
+        let url = if !path.exists() && has_url_scheme(target) {
+            let ns = NSString::from_str(target);
+            NSURL::URLWithString(&ns)
+                .ok_or_else(|| anyhow::anyhow!("无法解析打开目标：'{target}'"))?
+        } else {
+            let resolved = resolve_local_path(path);
+            let ns = NSString::from_str(&resolved.to_string_lossy());
+            NSURL::fileURLWithPath(&ns)
+        };
+        let ws = NSWorkspace::sharedWorkspace();
+        anyhow::ensure!(ws.openURL(&url), "打开 '{target}' 失败");
+        Ok(())
+    })
 }
 
 pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
-    let output = Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .output()
-        .with_context(|| format!("failed to reveal {}", path.display()))?;
-    ensure_command_ok(output, "在 Finder 中定位")
+    anyhow::ensure!(
+        !path.as_os_str().is_empty(),
+        "在 Finder 中定位失败：路径为空"
+    );
+    let resolved = resolve_local_path(path);
+    anyhow::ensure!(
+        resolved.exists(),
+        "在 Finder 中定位失败：路径不存在 {}",
+        path.display()
+    );
+    autoreleasepool(|_| {
+        let ns = NSString::from_str(&resolved.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&ns);
+        let urls = NSArray::from_retained_slice(&[url]);
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
+        Ok(())
+    })
 }
 
 pub fn execute_system_action(action: SystemAction) -> Result<()> {
@@ -446,14 +542,27 @@ pub fn execute_system_action(action: SystemAction) -> Result<()> {
             ensure_command_ok(output, "切换深浅色模式（请检查自动化权限）")?;
         }
         SystemAction::ToggleHiddenFiles => {
-            let output = Command::new("/bin/sh")
+            let currently_shown = Command::new("/usr/bin/defaults")
+                .args(["read", "com.apple.finder", "AppleShowAllFiles"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .is_some_and(|out| {
+                    parse_apple_show_all_files(&String::from_utf8_lossy(&out.stdout))
+                });
+            let next_val = if currently_shown { "false" } else { "true" };
+            let output = Command::new("/usr/bin/defaults")
                 .args([
-                    "-c",
-                    r#"cur=$(defaults read com.apple.finder AppleShowAllFiles 2>/dev/null || echo false); if [ "$cur" = "true" ] || [ "$cur" = "1" ]; then defaults write com.apple.finder AppleShowAllFiles -bool false; else defaults write com.apple.finder AppleShowAllFiles -bool true; fi; killall Finder"#,
+                    "write",
+                    "com.apple.finder",
+                    "AppleShowAllFiles",
+                    "-bool",
+                    next_val,
                 ])
                 .output()
                 .context("无法切换显示隐藏文件")?;
             ensure_command_ok(output, "切换显示隐藏文件")?;
+            let _ = Command::new("/usr/bin/killall").arg("Finder").output();
         }
         SystemAction::Restart => {
             let output = Command::new("/usr/bin/osascript")

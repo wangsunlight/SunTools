@@ -3,17 +3,19 @@ use anyhow::{Context, Result};
 use image::RgbaImage;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, S_OK};
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND, LPARAM, RECT, S_OK};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors,
-    EnumDisplaySettingsW, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HMONITOR,
-    MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
+    DEVMODEW, DIB_RGB_COLORS, DM_POSITION, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC,
+    HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
@@ -32,12 +34,24 @@ fn get_dpi_for_monitor_fn() -> Option<GetDpiForMonitorFn> {
     static PROC: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
     *PROC.get_or_init(|| {
         let dll = super::to_wide("Shcore.dll");
-        // Keep Shcore.dll loaded for the lifetime of the process to avoid repeated LoadLibraryW calls.
-        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        // Load strictly from System32 to avoid DLL hijacking; keep loaded only if resolved.
+        let module = unsafe {
+            LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if module.is_null() {
             return None;
         }
-        let proc = unsafe { GetProcAddress(module, c"GetDpiForMonitor".as_ptr().cast()) }?;
+        let Some(proc) = (unsafe { GetProcAddress(module, c"GetDpiForMonitor".as_ptr().cast()) })
+        else {
+            unsafe {
+                FreeLibrary(module);
+            }
+            return None;
+        };
         // SAFETY: `GetDpiForMonitor` in Shcore.dll matches the documented stdcall signature.
         Some(unsafe {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForMonitorFn>(proc)
@@ -104,6 +118,7 @@ fn enumerate_monitors() -> Result<Vec<MonitorSpec>> {
         let (x, y, width, height) = if unsafe {
             EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dev_mode)
         } != 0
+            && (dev_mode.dmFields & DM_POSITION) != 0
             && dev_mode.dmPelsWidth > 0
             && dev_mode.dmPelsHeight > 0
         {
@@ -111,8 +126,8 @@ fn enumerate_monitors() -> Result<Vec<MonitorSpec>> {
             (pos.x, pos.y, dev_mode.dmPelsWidth, dev_mode.dmPelsHeight)
         } else {
             let rc = info.monitorInfo.rcMonitor;
-            let w = (rc.right - rc.left).max(0) as u32;
-            let h = (rc.bottom - rc.top).max(0) as u32;
+            let w = rc.right.saturating_sub(rc.left).max(0) as u32;
+            let h = rc.bottom.saturating_sub(rc.top).max(0) as u32;
             if w == 0 || h == 0 {
                 continue;
             }
@@ -164,18 +179,26 @@ impl Drop for BitmapGuard {
     }
 }
 
-fn ensure_opaque_alpha_if_blank(bgra: &mut [u8]) {
-    let pixels = bgra.len() / 4;
-    if pixels == 0 {
-        return;
-    }
-    // Standard Windows 8/10/11 DWM desktop BitBlt fills alpha = 255 on every pixel.
-    // Only sweep the buffer if a virtual/legacy display driver leaves BGRX alpha = 0.
-    let samples = [0, pixels / 3, (pixels * 2) / 3, pixels - 1];
-    if samples.iter().all(|&i| bgra[i * 4 + 3] == 0) {
-        for chunk in bgra.as_chunks_mut::<4>().0 {
-            chunk[3] = 255;
+struct SelectGuard {
+    dc: HDC,
+    prev: HGDIOBJ,
+}
+
+impl Drop for SelectGuard {
+    fn drop(&mut self) {
+        if !self.dc.is_null() && !self.prev.is_null() {
+            unsafe {
+                SelectObject(self.dc, self.prev);
+            }
         }
+    }
+}
+
+/// Desktop framebuffers captured via GDI `BitBlt` are always opaque, but mixed GDI/RDP/DirectComposition
+/// surfaces can leave individual regions with `alpha == 0`; unconditionally force alpha = 255.
+fn ensure_opaque_alpha(bgra: &mut [u8]) {
+    for chunk in bgra.as_chunks_mut::<4>().0 {
+        chunk[3] = 255;
     }
 }
 
@@ -186,6 +209,7 @@ fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
         .checked_mul(spec.height as usize)
         .and_then(|px| px.checked_mul(4))
         .context("monitor buffer size overflow")?;
+    let byte_len_u32 = u32::try_from(byte_len).context("monitor buffer size exceeds u32")?;
 
     let screen_dc = ScreenDc(unsafe { GetDC(std::ptr::null_mut()) });
     anyhow::ensure!(!screen_dc.0.is_null(), "GetDC(NULL) failed");
@@ -196,18 +220,27 @@ fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
     let bitmap = BitmapGuard(unsafe { CreateCompatibleBitmap(screen_dc.0, w, h) });
     anyhow::ensure!(!bitmap.0.is_null(), "CreateCompatibleBitmap failed");
 
-    let prev_obj = unsafe { SelectObject(mem_dc.0, bitmap.0) };
-    let blt_ok = unsafe { BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, spec.x, spec.y, SRCCOPY) };
-    if blt_ok == 0 {
-        unsafe {
-            SelectObject(mem_dc.0, prev_obj);
-        }
-        anyhow::bail!("BitBlt failed for monitor at ({}, {})", spec.x, spec.y);
-    }
-
-    // Deselect before `GetDIBits` per MSDN guidelines.
-    unsafe {
-        SelectObject(mem_dc.0, prev_obj);
+    {
+        let prev_obj = unsafe { SelectObject(mem_dc.0, bitmap.0) };
+        let hgdi_error = (-1isize) as HGDIOBJ;
+        anyhow::ensure!(
+            !prev_obj.is_null() && prev_obj != hgdi_error,
+            "SelectObject failed for monitor at ({}, {})",
+            spec.x,
+            spec.y
+        );
+        let _selected = SelectGuard {
+            dc: mem_dc.0,
+            prev: prev_obj,
+        };
+        let blt_ok = unsafe { BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, spec.x, spec.y, SRCCOPY) };
+        anyhow::ensure!(
+            blt_ok != 0,
+            "BitBlt failed for monitor at ({}, {})",
+            spec.x,
+            spec.y
+        );
+        // `_selected` deselects `bitmap` before `GetDIBits` per MSDN guidelines.
     }
 
     let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
@@ -218,7 +251,7 @@ fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB,
-        biSizeImage: byte_len as u32,
+        biSizeImage: byte_len_u32,
         ..unsafe { std::mem::zeroed() }
     };
 
@@ -242,7 +275,7 @@ fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
     unsafe {
         buf.set_len(byte_len);
     }
-    ensure_opaque_alpha_if_blank(&mut buf);
+    ensure_opaque_alpha(&mut buf);
 
     let bgra = RgbaImage::from_raw(spec.width, spec.height, buf)
         .context("captured BGRA buffer dimensions mismatch")?;
@@ -391,8 +424,8 @@ unsafe extern "system" fn enum_visible_windows_proc(hwnd: HWND, lparam: LPARAM) 
         return 1;
     }
 
-    let width = rc.right - rc.left;
-    let height = rc.bottom - rc.top;
+    let width = rc.right.saturating_sub(rc.left);
+    let height = rc.bottom.saturating_sub(rc.top);
     if width >= 32 && height >= 32 {
         ctx.rects
             .push((rc.left, rc.top, width as u32, height as u32));
@@ -434,18 +467,18 @@ pub fn wait_for_compositor_settle() {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_opaque_alpha_if_blank;
+    use super::ensure_opaque_alpha;
 
     #[test]
-    fn blank_alpha_helper_preserves_opaque_buffers_and_repairs_zero_alpha() {
-        let mut opaque = vec![
-            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
-        ];
-        ensure_opaque_alpha_if_blank(&mut opaque);
-        assert_eq!(opaque[3], 255);
+    fn opaque_alpha_helper_forces_every_pixel_opaque_even_in_mixed_buffers() {
+        let mut mixed = vec![10, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 128, 1, 2, 3, 0];
+        ensure_opaque_alpha(&mut mixed);
+        assert!(mixed.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert_eq!(&mixed[0..3], &[10, 20, 30]);
+        assert_eq!(&mixed[4..7], &[40, 50, 60]);
 
         let mut blank = vec![10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0, 1, 2, 3, 0];
-        ensure_opaque_alpha_if_blank(&mut blank);
+        ensure_opaque_alpha(&mut blank);
         assert!(blank.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 }
