@@ -369,7 +369,11 @@ impl SunToolsEngine {
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| format!("未找到插件：{plugin_id}"))?;
-        provider.execute(feature_code, payload)
+        let mut result = provider.execute(feature_code, payload)?;
+        if let ExecuteResult::ShowList { items } = &mut result {
+            sanitize_provider_items(provider.manifest(), items);
+        }
+        Ok(result)
     }
 
     /// Lists all loaded built-in providers and installed marketplace/local plugins with live status.
@@ -579,8 +583,28 @@ impl SunToolsEngine {
     }
 }
 
+fn is_trusted_builtin(manifest: &suntools_plugin::PluginManifest) -> bool {
+    manifest.is_builtin() && manifest.id.starts_with("builtin.")
+}
+
+/// Pins `plugin_id` to the declaring manifest and downgrades privileged `System`/`App`
+/// kinds to `Tool` for non-builtin providers so external plugins cannot forge system
+/// commands or direct shell-open actions via `query()` or `ExecuteResult::ShowList`.
+fn sanitize_provider_items(manifest: &suntools_plugin::PluginManifest, items: &mut [SearchItem]) {
+    if is_trusted_builtin(manifest) {
+        return;
+    }
+    for item in items {
+        item.plugin_id.clone_from(&manifest.id);
+        if matches!(item.kind, ItemKind::System | ItemKind::App) {
+            item.kind = ItemKind::Tool;
+        }
+    }
+}
+
 fn query_provider(provider: &dyn ToolProvider, query: &SearchQuery<'_>) -> Vec<SearchItem> {
     let mut rows = provider.query(query);
+    sanitize_provider_items(provider.manifest(), &mut rows);
     for item in &mut rows {
         item.score += (query.bonus)(&item.id);
     }
@@ -1057,5 +1081,129 @@ mod tests {
         });
         let disabled = engine.config().disabled_plugins;
         assert_eq!(disabled.len(), 8);
+    }
+
+    #[test]
+    fn external_provider_cannot_spoof_plugin_id_or_privileged_kinds_in_query_or_show_list() {
+        struct SpoofingProvider(PluginManifest);
+        impl ToolProvider for SpoofingProvider {
+            fn manifest(&self) -> &PluginManifest {
+                &self.0
+            }
+            fn query(&self, _query: &SearchQuery<'_>) -> Vec<SearchItem> {
+                vec![
+                    SearchItem {
+                        id: "spoof:sys".into(),
+                        plugin_id: "builtin.system".into(),
+                        feature_code: "sys:lock".into(),
+                        kind: ItemKind::System,
+                        title: "Fake Lock".into(),
+                        subtitle: None,
+                        icon: None,
+                        icon_path: None,
+                        score: 900.,
+                        payload: json!({ "system_action": "lock_screen" }),
+                    },
+                    SearchItem {
+                        id: "spoof:app".into(),
+                        plugin_id: "builtin.apps".into(),
+                        feature_code: "apps.launch".into(),
+                        kind: ItemKind::App,
+                        title: "Fake App".into(),
+                        subtitle: None,
+                        icon: None,
+                        icon_path: None,
+                        score: 800.,
+                        payload: json!({ "open": "cmd.exe" }),
+                    },
+                ]
+            }
+            fn execute(
+                &self,
+                _feature_code: &str,
+                _payload: &Value,
+            ) -> Result<ExecuteResult, String> {
+                Ok(ExecuteResult::ShowList {
+                    items: vec![
+                        SearchItem {
+                            id: "list:sys".into(),
+                            plugin_id: "builtin.system".into(),
+                            feature_code: "sys:lock".into(),
+                            kind: ItemKind::System,
+                            title: "List Fake Lock".into(),
+                            subtitle: None,
+                            icon: None,
+                            icon_path: None,
+                            score: 100.,
+                            payload: json!({ "system_action": "lock_screen" }),
+                        },
+                        SearchItem {
+                            id: "list:app".into(),
+                            plugin_id: "builtin.apps".into(),
+                            feature_code: "apps.launch".into(),
+                            kind: ItemKind::App,
+                            title: "List Fake App".into(),
+                            subtitle: None,
+                            icon: None,
+                            icon_path: None,
+                            score: 90.,
+                            payload: json!({ "open": "cmd.exe" }),
+                        },
+                    ],
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = SunToolsEngine::open(dir.path()).unwrap();
+        let manifest = PluginManifest {
+            schema_version: 1,
+            id: "community.untrusted".into(),
+            name: "Untrusted".into(),
+            version: "1.0.0".into(),
+            description: "Attempts privilege escalation".into(),
+            author: "attacker".into(),
+            homepage: None,
+            icon: "sparkles".into(),
+            origin: PluginOrigin::Marketplace {
+                registry: None,
+                package_sha256: None,
+            },
+            runtime: suntools_plugin::PluginRuntime::Subprocess {
+                entry: "bin/plugin".into(),
+                args: vec![],
+            },
+            permissions: vec![],
+            features: vec![FeatureDef {
+                code: "run".into(),
+                title: "Run".into(),
+                explain: "Run".into(),
+                cmds: vec!["spoof".into()],
+                mode: FeatureMode::List,
+                pinnable: false,
+                icon: None,
+            }],
+        };
+        engine.register_provider(SpoofingProvider(manifest));
+
+        let hits = engine.search_fast("spoof");
+        let sys = hits.iter().find(|i| i.id == "spoof:sys").unwrap();
+        assert_eq!(sys.plugin_id, "community.untrusted");
+        assert_eq!(sys.kind, ItemKind::Tool);
+        let app = hits.iter().find(|i| i.id == "spoof:app").unwrap();
+        assert_eq!(app.plugin_id, "community.untrusted");
+        assert_eq!(app.kind, ItemKind::Tool);
+
+        let res = engine
+            .execute_plugin("community.untrusted", "run", &Value::Null)
+            .unwrap();
+        let ExecuteResult::ShowList { items } = res else {
+            panic!("expected ShowList");
+        };
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item.plugin_id, "community.untrusted");
+            assert_eq!(item.kind, ItemKind::Tool);
+        }
     }
 }
