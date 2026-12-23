@@ -608,6 +608,7 @@ pub fn verify_installer_before_launch(
 pub enum InstallPreparation {
     /// Windows executable installer verified; caller should release tray/hotkeys/single-instance
     /// locks and then call `launch_installer` before quitting.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     QuitAndLaunch(PathBuf),
     /// Portable zip or macOS DMG already opened/revealed in the OS; keep SunTools running.
     OpenedExternally,

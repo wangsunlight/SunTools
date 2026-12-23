@@ -625,7 +625,6 @@ fn begin_capture(
             });
             for (idx, frame) in monitors.into_iter().enumerate() {
                 let monitor = &frame.monitor;
-                let sf = monitor.scale_factor.max(1.0);
                 let matched_display = match_display_for_monitor(
                     monitor,
                     primary_scale,
@@ -641,12 +640,15 @@ fn begin_capture(
                     (b, Some(id))
                 } else {
                     #[cfg(target_os = "windows")]
-                    let fallback = Bounds {
-                        origin: point(px(monitor.x as f32 / sf), px(monitor.y as f32 / sf)),
-                        size: size(
-                            px(monitor.physical_width() as f32 / sf),
-                            px(monitor.physical_height() as f32 / sf),
-                        ),
+                    let fallback = {
+                        let sf = monitor.scale_factor.max(1.0);
+                        Bounds {
+                            origin: point(px(monitor.x as f32 / sf), px(monitor.y as f32 / sf)),
+                            size: size(
+                                px(monitor.physical_width() as f32 / sf),
+                                px(monitor.physical_height() as f32 / sf),
+                            ),
+                        }
                     };
                     #[cfg(not(target_os = "windows"))]
                     let fallback = Bounds {
