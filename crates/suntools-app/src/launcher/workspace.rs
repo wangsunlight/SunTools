@@ -8,6 +8,7 @@ enum ToolSlot {
     Crypto,
     Timestamp,
     Ip,
+    Curl,
     Qr,
     Password,
     PluginDetail,
@@ -97,8 +98,8 @@ impl LauncherView {
                     entity.into()
                 }
             }
-            // Generated passwords and one-shot external plugin views live only while open.
-            ActiveTool::Password | ActiveTool::PluginDetail { .. } => {
+            // Embedded cURL sessions, generated passwords, and one-shot external plugin views live only while open.
+            ActiveTool::Curl { .. } | ActiveTool::Password | ActiveTool::PluginDetail { .. } => {
                 views::build_tool_view(tool, true, window, cx)
             }
             ActiveTool::Settings => {
@@ -143,6 +144,11 @@ impl LauncherView {
             ActiveTool::Ip { .. } => {
                 if let Some(e) = &self.tool_cache.ip {
                     e.update(cx, |v, cx| v.focus_input(window, cx));
+                }
+            }
+            ActiveTool::Curl { .. } => {
+                if let Ok(page) = active.clone().downcast::<views::curl::CurlView>() {
+                    page.update(cx, |v, cx| v.focus_input(window, cx));
                 }
             }
             ActiveTool::Password => {
@@ -222,7 +228,7 @@ impl LauncherView {
                 }
             }
             ToolSlot::Crypto => self.tool_cache.crypto.release(id),
-            ToolSlot::Password | ToolSlot::PluginDetail => {}
+            ToolSlot::Curl | ToolSlot::Password | ToolSlot::PluginDetail => {}
             ToolSlot::Ip => {
                 if self
                     .tool_cache
@@ -330,6 +336,11 @@ impl LauncherView {
                 .ip
                 .as_ref()
                 .map(|e| (ToolSlot::Ip, e.read(cx).detach(cx))),
+            ActiveTool::Curl { .. } => active
+                .clone()
+                .downcast::<views::curl::CurlView>()
+                .ok()
+                .map(|page| (ToolSlot::Curl, page.read(cx).detach(cx))),
             ActiveTool::Password => active
                 .clone()
                 .downcast::<views::password::PasswordView>()
@@ -417,6 +428,7 @@ impl LauncherView {
             ActiveTool::Crypto { .. } => "jwt",
             ActiveTool::Timestamp { .. } => "timestamp",
             ActiveTool::Ip { .. } => "ip",
+            ActiveTool::Curl { .. } => "curl",
             ActiveTool::Qr { .. } => "qr",
             ActiveTool::Password => "password",
             ActiveTool::Settings => "settings",
@@ -667,6 +679,15 @@ impl LauncherView {
                                         if active_key != "ip" {
                                             record_route_use(ToolRoute::Ip, cx);
                                             t.open_tool(ActiveTool::Ip { initial: None }, w, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                nav_item("nav-curl", "curl", "cURL 请求", LucideIcon::Send, "send", None)
+                                    .on_click(cx.listener(move |t, _, w, cx| {
+                                        if active_key != "curl" {
+                                            record_route_use(ToolRoute::Curl, cx);
+                                            t.open_tool(ActiveTool::Curl { initial: None }, w, cx);
                                         }
                                     })),
                             )

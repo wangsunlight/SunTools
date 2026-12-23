@@ -151,7 +151,6 @@ impl LauncherView {
             tile.kind,
             tile.icon.as_deref(),
             tile.icon_path.as_ref(),
-            None,
             p.is_dark,
         ))
         .child(

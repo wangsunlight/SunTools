@@ -26,11 +26,11 @@ pub fn resolve_icon(name: Option<&str>) -> LucideIcon {
         "rotate-cw" => LucideIcon::RotateCw,
         "power" => LucideIcon::Power,
         "globe" => LucideIcon::Globe,
-        "palette" => LucideIcon::Palette,
         "search" => LucideIcon::Search,
         "settings" => LucideIcon::Settings,
         "dices" => LucideIcon::Dices,
         "qr-code" => LucideIcon::QrCode,
+        "send" => LucideIcon::Send,
         "shield" => LucideIcon::Shield,
         _ => LucideIcon::Sparkles,
     }
@@ -46,9 +46,9 @@ pub fn icon_accent(kind: ItemKind, icon_name: Option<&str>) -> (u32, u32) {
         (_, "clock") => (0xA855F7, 0x7C3AED),          // violet
         (_, "calculator") => (0xF59E0B, 0xD97706),     // amber
         (_, "globe") => (0x06B6D4, 0x0891B2),          // cyan
-        (_, "palette") => (0xEC4899, 0xDB2777),        // pink
         (_, "dices") => (0xF97316, 0xEA580C),          // orange
         (_, "qr-code") => (0x14B8A6, 0x0D9488),        // teal
+        (_, "send") => (0x38BDF8, 0x0284C7),           // sky
         (_, "settings") => (0x9CA3AF, 0x4B5563),       // slate
         (ItemKind::App, _) => (0x6366F1, 0x4F46E5),    // indigo
         (ItemKind::System, _) => (0x9CA3AF, 0x4B5563), // slate
@@ -81,15 +81,14 @@ pub fn render_app_logo_tile(size_px: f32) -> impl IntoElement {
     img(Arc::clone(&LOGO)).size(px(size_px)).flex_shrink_0()
 }
 
-/// Renders a sized badge for a search item or clipboard banner (solid swatch for HEX colors).
+/// Renders a sized badge for a search item or clipboard banner.
 pub fn render_item_badge_sized(
     size_px: f32,
     kind: ItemKind,
     icon_name: Option<&str>,
-    hex_swatch: Option<&str>,
     is_dark: bool,
 ) -> Div {
-    render_item_badge_with_path(size_px, kind, icon_name, None, hex_swatch, is_dark)
+    render_item_badge_with_path(size_px, kind, icon_name, None, is_dark)
 }
 
 /// Renders a sized badge, preferring a cached native PNG icon on disk when available (V02-06).
@@ -98,26 +97,9 @@ pub fn render_item_badge_with_path(
     kind: ItemKind,
     icon_name: Option<&str>,
     icon_path: Option<&Arc<Path>>,
-    hex_swatch: Option<&str>,
     is_dark: bool,
 ) -> Div {
     let radius = (size_px * 0.24).clamp(5.0, 10.0).round();
-    if let Some(color) = hex_swatch.and_then(swatch_color) {
-        return div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(size_px))
-            .rounded(px(radius))
-            .bg(color)
-            .border_1()
-            .border_color(if is_dark {
-                Hsla::from(rgb(0xFFFFFF)).opacity(0.24)
-            } else {
-                Hsla::from(rgb(0x000000)).opacity(0.16)
-            })
-            .flex_shrink_0();
-    }
     if let Some(path) = icon_path
         && !path.as_os_str().is_empty()
     {
@@ -173,11 +155,6 @@ pub fn render_setting_icon(icon: LucideIcon, is_dark: bool) -> Div {
         } else {
             rgb(0x4B5563)
         }))
-}
-
-fn swatch_color(raw: &str) -> Option<Hsla> {
-    let color = suntools_tools::color_tool::parse_hex_color(raw)?;
-    Some(rgba(u32::from_be_bytes([color.r, color.g, color.b, color.a])).into())
 }
 
 pub fn kind_label(kind: ItemKind) -> &'static str {

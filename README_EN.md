@@ -50,12 +50,12 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="./docs/images/search-color.png" alt="Color Converter" /><br />
-      <sub><b>Inline Color Converter</b> · HEX / RGB / HSL conversion &amp; nearest Tailwind token</sub>
-    </td>
-    <td align="center" width="50%">
       <img src="./docs/images/search-qr.png" alt="QR Code Generator" /><br />
       <sub><b>Inline QR Generator</b> · Live preview with one-click copy or PNG export</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/password.png" alt="Password Generator" /><br />
+      <sub><b>Password Generator</b> · Custom length and character sets with instant copy</sub>
     </td>
   </tr>
   <tr>
@@ -95,7 +95,7 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 ### Smart Clipboard Detection
 
 - When you open the launcher or return home from a search or tool, SunTools reads the current text available for paste through the system clipboard. This includes text from password managers and text marked as sensitive.
-- SunTools checks up to 256 KiB of text locally for JSON, Unix timestamps, dates, JWTs, colors, IP addresses, URLs and math expressions. Matching items get actions. Ordinary text stays off the home screen. HTTP and HTTPS links can use intranet hosts or international domain names. The preview initially shows only the scheme, host and any non-default port. Select Details for a redacted preview.
+- SunTools checks up to 256 KiB of text locally for JSON, Unix timestamps, dates, JWTs, IP addresses, URLs and math expressions. Matching items get actions. Ordinary text stays off the home screen. HTTP and HTTPS links can use intranet hosts or international domain names. The preview initially shows only the scheme, host and any non-default port. Select Details for a redacted preview.
 - Silent startup and direct launches of Settings, screenshots and standalone tools skip this check. The launcher does not monitor the clipboard in the background or save a clipboard history.
 
 ### Screenshot, Annotation & Pinning
@@ -130,7 +130,6 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 Type directly in the launcher for instant results:
 
 - **Generators**: `uuid`, `uuid7`, `nanoid [length]`, or `pwd [length]` — press Enter to copy.
-- **Color Converter**: `#HEX`, `rgb()`, or `hsl()` with instant conversion and nearest Tailwind color token.
 - **[QR generator](./docs/images/qr-workspace.png)** Enter text or a URL to preview a QR code, copy the image or save a PNG. For quick previews, enter `qr <text>` in the launcher.
 - **[QR image reader](./docs/images/qr-scan.png)** Search for `qrscan` or open the QR tool’s image tab. Click **Capture & Scan**, drag around a QR code on screen and release to see the result. Press `Esc` or right-click to cancel and keep the previous result. You can also choose a file, drop an image or paste a screenshot with `Ctrl/Cmd + V`. Decoding runs locally. Use the arrows to switch between codes, then select text or copy the full result.
 - **[Password generator](./docs/images/password.png)** Search for `password` or open the tool from the sidebar. Choose 6 to 128 characters (16 by default), include uppercase letters, lowercase letters, digits or symbols, and optionally exclude similar characters. Changing an option generates a new password. Copy it before leaving the page. The tool keeps no password history.
@@ -144,6 +143,12 @@ Type directly in the launcher for instant results:
 - Input and clipboard detection run locally. When you submit a public IPv4 address, SunTools sends it to [cip.cc](https://www.cip.cc/) over HTTPS by default and automatically switches to [ipwho.is](https://ipwhois.io/documentation) if the lookup fails. Public IPv6 addresses go directly to ipwho.is.
 - Switch tabs to compare location and ISP results for the same public IPv4 address. The cip.cc tab also shows its two additional records, while the ipwho.is tab includes the organization and autonomous system number (ASN). Each tab keeps its result until you edit the address. Locations are approximate and some fields may be unavailable.
 - SunTools identifies private, loopback and reserved addresses locally. Usage statistics store the tool ID and omit queried addresses and results.
+
+### cURL Request
+
+- Search for `curl`, `http`, or `api` to open the lightweight HTTP request workspace, type `curl <command or URL>` directly in the launcher, or import a copied `curl` command from the home clipboard banner (always prefills without auto-sending).
+- Supports `GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD` / `OPTIONS`, URL-synced query parameters, custom headers, and `JSON` / `Text` / `Form` bodies. Paste a `curl` command directly into the URL field or click **Import cURL** (compatible with Bash and Windows CMD DevTools exports), and export the current request back to a POSIX `curl` command in one click.
+- The response pane opens after sending (with a draggable vertical splitter) and shows status codes, latency, response size, syntax-highlighted JSON/HTML/YAML bodies (with pretty/raw toggle and one-click JSON folding), and copyable response headers, or lets you cancel in-flight requests. Embedded sessions are not cached when switching tools or closing the launcher—only standalone windows retain state until closed. No request history or sensitive headers are written to disk, and usage statistics record only the tool ID.
 
 ### Privacy & Diagnostics
 
@@ -204,7 +209,7 @@ If SunTools is running, it receives `--settings`, `--screenshot` and `--open` re
 | Flag | Description |
 | :--- | :--- |
 | `--silent` | Start minimized to the system tray (used by auto-start) |
-| `--open=<tool>` | Launch directly into `json`, `qr` (`qrcode`), `password` (`pwd`), `ip`, `crypto`, `hash`, `cipher`, `jwt`, `timestamp` (`ts`), or `settings` (`prefs`) |
+| `--open=<tool>` | Launch directly into `json`, `qr` (`qrcode`), `password` (`pwd`), `ip`, `curl` (`http`), `crypto`, `hash`, `cipher`, `jwt`, `timestamp` (`ts`), or `settings` (`prefs`) |
 | `--theme=<mode>` | Override theme (`light`, `dark`, `system`) |
 | `--screenshot` | Launch straight into screenshot mode |
 | `--settings` | Open the standalone Settings window |

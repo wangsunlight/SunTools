@@ -136,14 +136,6 @@ impl LauncherView {
             return;
         }
 
-        if item.opens_tool_view()
-            && let Some(spec) = suntools_plugin::builtin::entry(&item.plugin_id, &item.feature_code)
-            && spec.route == suntools_plugin::builtin::ToolRoute::Color
-        {
-            state.engine.record_use(&item.id);
-            self.fill_query_prefix("#2563EB", window, cx);
-            return;
-        }
         if item.plugin_id == "builtin.screenshot" {
             state.engine.record_use(&item.id);
             state.emit(AppEvent::StartScreenshot);
@@ -340,15 +332,6 @@ impl LauncherView {
             });
         })
         .detach();
-    }
-
-    fn fill_query_prefix(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.suppress_query_change = true;
-        self.search_input
-            .update(cx, |s, cx| s.set_value(value, window, cx));
-        self.suppress_query_change = false;
-        self.on_query_change(value.into(), window, cx);
-        self.focus_search(window, cx);
     }
 
     pub(super) fn confirm_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {

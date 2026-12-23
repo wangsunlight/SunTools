@@ -19,8 +19,8 @@ use suntools_core::{SunToolsEngine, ThemeMode};
 use suntools_platform::AppPaths;
 use suntools_search::AppSearchProvider;
 use suntools_tools::{
-    ScreenshotProvider, calculator::CalculatorProvider, color_tool::ColorToolProvider,
-    crypto_tool::CryptoToolProvider, generator::GeneratorProvider, ip_tool::IpProvider,
+    ScreenshotProvider, calculator::CalculatorProvider, crypto_tool::CryptoToolProvider,
+    curl_tool::CurlProvider, generator::GeneratorProvider, ip_tool::IpProvider,
     json_tool::JsonToolProvider, password::PasswordProvider, qr_tool::QrToolProvider,
     system_cmd::SystemCommandProvider, timestamp::TimestampProvider,
 };
@@ -132,7 +132,7 @@ fn register_builtin_providers(engine: &SunToolsEngine, apps: &Arc<AppSearchProvi
     engine.register_provider(GeneratorProvider::new());
     engine.register_provider(PasswordProvider::default());
     engine.register_provider(IpProvider::default());
-    engine.register_provider(ColorToolProvider::new());
+    engine.register_provider(CurlProvider::default());
     engine.register_provider(QrToolProvider::new());
     engine.register_provider(SystemCommandProvider::new());
     engine.register_provider_arc(Arc::clone(apps) as Arc<dyn suntools_plugin::ToolProvider>);

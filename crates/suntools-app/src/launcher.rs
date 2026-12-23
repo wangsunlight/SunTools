@@ -54,6 +54,7 @@ enum ClipAction {
     OpenJwt(String),
     OpenTimestamp(String),
     OpenIp(String),
+    OpenCurl(String),
     OpenUrlEncode(String),
     OpenUrl(String),
     Copy(String),
@@ -67,7 +68,6 @@ struct ClipboardSuggestion {
     primary_label: &'static str,
     secondary_label: Option<&'static str>,
     icon_name: &'static str,
-    swatch_hex: Option<String>,
     source_fingerprint: [u8; 32],
     primary: ClipAction,
     secondary: Option<ClipAction>,
@@ -704,6 +704,11 @@ impl LauncherView {
                 .ip
                 .as_ref()
                 .is_some_and(|e| e.read(cx).is_composing(cx)),
+            Some(ActiveTool::Curl { .. }) => self
+                .active_tool
+                .as_ref()
+                .and_then(|(_, view)| view.clone().downcast::<views::curl::CurlView>().ok())
+                .is_some_and(|page| page.read(cx).is_composing(cx)),
             Some(ActiveTool::Password) => self
                 .active_tool
                 .as_ref()

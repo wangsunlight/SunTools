@@ -31,6 +31,20 @@ pub enum HomePreset {
 }
 
 impl HomePreset {
+    fn other(self) -> Self {
+        match self {
+            Self::Developer => Self::General,
+            Self::General => Self::Developer,
+        }
+    }
+
+    fn legacy_color_replacement(self) -> &'static str {
+        match self {
+            Self::Developer => "tool:curl",
+            Self::General => "tool:ip",
+        }
+    }
+
     pub fn default_pins(self) -> Vec<String> {
         match self {
             Self::Developer => vec![
@@ -38,14 +52,14 @@ impl HomePreset {
                 "tool:screenshot".into(),
                 "tool:timestamp".into(),
                 "tool:crypto".into(),
-                "tool:color".into(),
+                "tool:curl".into(),
                 "tool:qr".into(),
             ],
             Self::General => vec![
                 "tool:screenshot".into(),
                 "tool:timestamp".into(),
                 "tool:qr".into(),
-                "tool:color".into(),
+                "tool:ip".into(),
                 "tool:crypto".into(),
                 "tool:settings".into(),
             ],
@@ -112,6 +126,16 @@ fn valid_home_pin(key: &str) -> bool {
         || key.strip_prefix("app:").is_some_and(|id| !id.is_empty())
         || suntools_plugin::builtin::pinned(key).is_some()
         || suntools_plugin::is_valid_plugin_pin(key)
+}
+
+fn migrate_and_normalize_pins(pins: &mut Vec<String>, preset: HomePreset) {
+    let replacement = preset.legacy_color_replacement();
+    for pin in pins.iter_mut() {
+        if pin == "tool:color" {
+            *pin = replacement.into();
+        }
+    }
+    normalize_pins(pins);
 }
 
 fn normalize_pins(pins: &mut Vec<String>) {
@@ -213,9 +237,9 @@ impl AppConfig {
         sanitize_hotkey(&mut self.launcher_hotkey);
         sanitize_hotkey(&mut self.screenshot_hotkey);
         sanitize_hotkey(&mut self.pin_clipboard_hotkey);
-        normalize_pins(&mut self.pinned_home_items);
+        migrate_and_normalize_pins(&mut self.pinned_home_items, self.home_preset);
         if let Some(pins) = &mut self.other_preset_pins {
-            normalize_pins(pins);
+            migrate_and_normalize_pins(pins, self.home_preset.other());
         }
         let mut seen_dirs = std::collections::HashSet::new();
         self.extra_app_dirs.retain(|dir| {
@@ -507,15 +531,39 @@ mod tests {
         fs::write(&path, r#"{"pinned_home_items":[]}"#).unwrap();
         assert!(AppConfig::load(&store).pinned_home_items.is_empty());
 
-        // Duplicate/canonical pins are deduplicated cleanly.
+        // Duplicate/canonical pins are deduplicated and removed tool:color migrates per preset.
         fs::write(
             &path,
-            r#"{"pinned_home_items":["feat:builtin.qr:qr.generate","tool:json","tool:json","app:demo"]}"#,
+            r#"{"home_preset":"developer","pinned_home_items":["feat:builtin.qr:qr.generate","tool:color","tool:json","tool:json","app:demo"],"other_preset_pins":["tool:screenshot","tool:color"]}"#,
         )
         .unwrap();
+        let migrated_dev = AppConfig::load(&store);
         assert_eq!(
-            AppConfig::load(&store).pinned_home_items,
-            vec!["tool:json".to_string(), "app:demo".to_string()]
+            migrated_dev.pinned_home_items,
+            vec![
+                "tool:curl".to_string(),
+                "tool:json".to_string(),
+                "app:demo".to_string()
+            ]
+        );
+        assert_eq!(
+            migrated_dev.other_preset_pins.unwrap(),
+            vec!["tool:screenshot".to_string(), "tool:ip".to_string()]
+        );
+
+        fs::write(
+            &path,
+            r#"{"home_preset":"general","pinned_home_items":["tool:qr","tool:color","tool:ip"],"other_preset_pins":["tool:json","tool:color"]}"#,
+        )
+        .unwrap();
+        let migrated_gen = AppConfig::load(&store);
+        assert_eq!(
+            migrated_gen.pinned_home_items,
+            vec!["tool:qr".to_string(), "tool:ip".to_string()]
+        );
+        assert_eq!(
+            migrated_gen.other_preset_pins.unwrap(),
+            vec!["tool:json".to_string(), "tool:curl".to_string()]
         );
     }
 
@@ -526,6 +574,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.pinned_home_items.clear();
         assert!(cfg.pin_home_item("feat:builtin.json:json.format").is_err());
+        assert!(cfg.pin_home_item("tool:color").is_err());
         assert!(cfg.pin_home_item("tool:json").unwrap());
         for n in 1..MAX_HOME_PINS {
             assert!(cfg.pin_home_item(&format!("app:{n}")).unwrap());

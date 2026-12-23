@@ -102,11 +102,11 @@ fn internal_and_unicode_urls_open_in_browser_before_qr_preview() {
 #[test]
 fn preview_results_are_readonly_and_keep_the_query_intact() {
     use crate::ui_tests::{check_readonly_at, check_readonly_result};
-    use gpui_kit::{point, px, size, test::TestWindowExt};
+    use gpui_kit::{px, size, test::TestWindowExt};
     let mut app = app();
     let (view, cx) = render(&mut app, super::LauncherView::new);
     cx.simulate_resize(size(px(720.), px(408.)));
-    for query in ["12345678+1", "#2563EB", "uuid", "qr SunTools preview text"] {
+    for query in ["12345678+1", "uuid", "qr SunTools preview text"] {
         let item = cx.update(|w, cx| {
             view.update(cx, |v, cx| {
                 v.focus_search(w, cx);
@@ -130,19 +130,6 @@ fn preview_results_are_readonly_and_keep_the_query_intact() {
                 check_readonly_result(cx, bounds, &result);
             } else {
                 check_readonly_at(cx, bounds.center(), &result);
-            }
-        }
-        if query == "#2563EB" {
-            cx.update(|w, _| {
-                assert!(w.find("color-results").bounds().bottom() <= w.viewport_size().height);
-            });
-            for (idx, key) in ["hex", "rgb", "hsl", "tailwind"].into_iter().enumerate() {
-                let bounds = cx.update(|w, cx| {
-                    w.render_frame(cx);
-                    w.find(("color-output", idx)).bounds()
-                });
-                let start = point(bounds.right() - px(35.), bounds.center().y);
-                check_readonly_at(cx, start, item.payload[key].as_str().unwrap());
             }
         }
         cx.update(|_, cx| {
@@ -331,6 +318,34 @@ fn removed_file_tool_has_no_entry_point() {
             assert!(crate::LaunchAction::tool(alias).is_none());
             let hits = state.engine.search_fast(alias);
             assert!(hits.iter().all(|hit| hit.plugin_id != "builtin.files"));
+        }
+    });
+}
+
+#[test]
+fn removed_color_tool_has_no_entry_point() {
+    use super::AppState;
+    let app = app();
+    app.update(|cx| {
+        let state = cx.global::<AppState>();
+        assert!(super::resolve_home_tile("tool:color", state).is_none());
+        assert!(
+            state
+                .engine
+                .feature_item_by_id("feat:builtin.color:color.convert")
+                .is_none()
+        );
+        for alias in [
+            "color",
+            "颜色",
+            "#2563EB",
+            "rgb(37, 99, 235)",
+            "hsl(217, 91%, 60%)",
+            "tailwind",
+        ] {
+            assert!(crate::LaunchAction::tool(alias).is_none());
+            let hits = state.engine.search_fast(alias);
+            assert!(hits.iter().all(|hit| hit.plugin_id != "builtin.color"));
         }
     });
 }
@@ -529,15 +544,7 @@ fn feature_aliases_pins_and_cli_route_to_the_same_page() {
                 assert_eq!(Some(panel), tool);
             }
         }
-        for key in [
-            "color",
-            "颜色",
-            "qr",
-            "二维码",
-            "密码",
-            "密码生成",
-            "password",
-        ] {
+        for key in ["qr", "二维码", "密码", "密码生成", "password"] {
             let result = search(key);
             assert!(result.opens_tool_view());
             assert!(pin_key_for_item(&result).is_some());
@@ -665,6 +672,69 @@ fn ip_search_opens_a_result_and_sidebar_restores_it() {
     cx.update(|_, cx| {
         assert!(view.read(cx).active_tool.is_none());
         assert_eq!(view.read(cx).query, "ip 192.168.1.9");
+    });
+}
+
+#[test]
+fn curl_search_prefills_without_sending_and_embedded_does_not_cache() {
+    use gpui_kit::{px, size, test::TestWindowExt};
+    let mut app = app();
+    let (view, cx) = render(&mut app, super::LauncherView::new);
+    cx.update(|_, cx| {
+        let st = cx.global::<super::AppState>();
+        for key in ["curl", "http", "请求"] {
+            let item = st.engine.search_fast(key).items.remove(0);
+            assert_eq!(
+                super::pin_key_for_item(&item).as_deref(),
+                Some("tool:curl"),
+                "{key}"
+            );
+            assert_eq!(
+                super::ActiveTool::from_feature(&item),
+                Some(super::ActiveTool::Curl { initial: None }),
+                "{key}"
+            );
+        }
+    });
+    cx.simulate_input("curl -X POST https://api.example.com/v1/ping -H 'X-Key: 1'");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_resize(size(px(940.), px(540.)));
+    let original_id = cx.update(|w, cx| {
+        w.render_frame(cx);
+        let (tool, active) = view.read(cx).active_tool.as_ref().unwrap();
+        assert!(matches!(tool, super::ActiveTool::Curl { initial: Some(_) }));
+        let id = active.entity_id();
+        w.click("nav-json", cx);
+        id
+    });
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        w.click("nav-curl", cx);
+    });
+    let reopened_id = cx.update(|w, cx| {
+        w.render_frame(cx);
+        let (tool, active) = view.read(cx).active_tool.as_ref().unwrap();
+        assert_eq!(tool, &super::ActiveTool::Curl { initial: None });
+        assert_ne!(active.entity_id(), original_id);
+        let page = active
+            .clone()
+            .downcast::<crate::views::curl::CurlView>()
+            .unwrap();
+        assert!(!page.read(cx).is_composing(cx));
+        active.entity_id()
+    });
+    cx.update(|w, cx| {
+        view.update(cx, |v, cx| v.prepare_for_hide(w, cx));
+        assert!(view.read(cx).active_tool.is_none());
+        view.update(cx, |v, cx| {
+            v.open_tool(super::ActiveTool::Curl { initial: None }, w, cx);
+        });
+        let (_, active) = view.read(cx).active_tool.as_ref().unwrap();
+        assert_ne!(active.entity_id(), reopened_id);
+    });
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        assert!(view.read(cx).active_tool.is_none());
     });
 }
 
@@ -1046,7 +1116,7 @@ fn home_up_from_clipboard_wraps_to_last_row_start_for_four_tiles() {
         cfg.pinned_home_items = vec![
             "tool:json".into(),
             "tool:screenshot".into(),
-            "tool:color".into(),
+            "tool:ip".into(),
             "tool:timestamp".into(),
         ];
         st.engine.update_config(cfg).unwrap();

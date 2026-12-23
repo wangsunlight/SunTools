@@ -51,6 +51,9 @@ pub enum ActiveTool {
     Ip {
         initial: Option<String>,
     },
+    Curl {
+        initial: Option<String>,
+    },
     Qr {
         initial: Option<String>,
         scan: bool,
@@ -71,6 +74,7 @@ impl ActiveTool {
             Self::Crypto { .. } => "加密解密与编解码",
             Self::Timestamp { .. } => "时间戳转换",
             Self::Ip { .. } => "IP 地址查询",
+            Self::Curl { .. } => "cURL 请求",
             Self::Qr { .. } => "二维码",
             Self::Password => "密码生成",
             Self::Settings => "偏好设置",
@@ -98,6 +102,7 @@ impl ActiveTool {
             Json => Self::Json { initial },
             Timestamp => Self::Timestamp { initial },
             Ip => Self::Ip { initial },
+            Curl => Self::Curl { initial },
             Crypto => crypto(0, None),
             Hash => crypto(1, None),
             Cipher => crypto(2, None),
@@ -120,7 +125,7 @@ impl ActiveTool {
                     }),
             },
             Password => Self::Password,
-            Color | Screenshot => return None,
+            Screenshot => return None,
         })
     }
 }

@@ -154,6 +154,9 @@ impl LauncherView {
             ClipAction::OpenIp(txt) => {
                 self.open_tool(ActiveTool::Ip { initial: Some(txt) }, window, cx);
             }
+            ClipAction::OpenCurl(cmd) => {
+                self.open_tool(ActiveTool::Curl { initial: Some(cmd) }, window, cx);
+            }
             ClipAction::OpenUrlEncode(txt) => {
                 self.open_tool(
                     ActiveTool::Crypto {
@@ -219,14 +222,10 @@ impl LauncherView {
             .text_size(px(TEXT_XS))
             .text_color(p.text_muted);
         if let ClipAction::Copy(value) = &s.primary {
-            let (main, color) = match &s.secondary {
-                Some(ClipAction::Copy(_)) => (&s.title, Some(&s.preview)),
-                _ => (value, None),
-            };
             title = title
                 .min_w_0()
                 .when_some(
-                    s.title.strip_suffix(main).filter(|s| !s.is_empty()),
+                    s.title.strip_suffix(value).filter(|s| !s.is_empty()),
                     |el, prefix| el.child(prefix.to_owned()),
                 )
                 .child(
@@ -234,33 +233,18 @@ impl LauncherView {
                         .id("clip-output")
                         .test_support()
                         .min_w_0()
-                        .w(px(estimate_banner_text_width(main)))
+                        .w(px(estimate_banner_text_width(value)))
                         .max_w_full()
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
-                            preview_line("clip-main", "剪贴板转换结果", main, window, cx)
+                            preview_line("clip-main", "剪贴板转换结果", value, window, cx)
                                 .xsmall()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text),
                         ),
                 );
-            detail = if let Some(rgb) = color {
-                detail.child(
-                    div()
-                        .id("clip-rgb-output")
-                        .test_support()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            preview_line("clip-rgb", "RGB 色值", rgb, window, cx)
-                                .xsmall()
-                                .text_size(px(TEXT_XS))
-                                .text_color(p.text_muted),
-                        ),
-                )
-            } else {
-                detail.child(preview)
-            };
+            detail = detail.child(preview);
         } else {
             title = title.whitespace_nowrap().child(s.title.clone());
             detail = detail.child(preview);
@@ -273,7 +257,6 @@ impl LauncherView {
         let fingerprint = s.source_fingerprint;
         let secondary = s.secondary.as_ref();
         let sec_label = s.secondary_label;
-        let swatch = s.swatch_hex.as_deref();
         let hover_bg = p.row_selected_bg;
         let (badge_lbl, tone) = s.badge;
         let (badge_fg, badge_bg) = match tone {
@@ -310,7 +293,6 @@ impl LauncherView {
                         34.,
                         ItemKind::SmartTool,
                         Some(s.icon_name),
-                        swatch,
                         p.is_dark,
                     ))
                     .child(
@@ -502,7 +484,6 @@ fn timestamp_suggestion(
         primary_label: "复制时间",
         secondary_label: Some("转换工具"),
         icon_name: "clock",
-        swatch_hex: None,
         source_fingerprint,
         primary: ClipAction::Copy(snap.local_str),
         secondary: Some(ClipAction::OpenTimestamp(trimmed.to_string())),
@@ -521,6 +502,32 @@ fn detect_clipboard_suggestion(
         return None;
     }
 
+    if suntools_tools::curl_tool::is_curl_command(trimmed)
+        && let Ok(parsed) = suntools_tools::curl_tool::parse_curl_command(trimmed)
+    {
+        let req = &parsed.request;
+        let target = suntools_tools::curl_tool::redact_target_preview(&req.url);
+        let mut details = Vec::new();
+        if !req.headers.is_empty() {
+            details.push(format!("{} 请求头", req.headers.len()));
+        }
+        if req.body_mode != suntools_tools::curl_tool::BodyMode::None {
+            details.push(format!("{} Body", req.body_mode.label()));
+        }
+        details.push("仅预填不自动发送".into());
+        return Some(ClipboardSuggestion {
+            title: format!("{} {target}", req.method.as_str()),
+            badge: ("剪贴板 · cURL", BadgeTone::Brand),
+            preview: details.join(" · "),
+            primary_label: "导入请求",
+            secondary_label: None,
+            icon_name: "send",
+            source_fingerprint,
+            primary: ClipAction::OpenCurl(trimmed.to_owned()),
+            secondary: None,
+        });
+    }
+
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
         let special = suntools_tools::ip_tool::special_use(ip);
         return Some(ClipboardSuggestion {
@@ -536,7 +543,6 @@ fn detect_clipboard_suggestion(
             },
             secondary_label: None,
             icon_name: "globe",
-            swatch_hex: None,
             source_fingerprint,
             primary: ClipAction::OpenIp(trimmed.into()),
             secondary: None,
@@ -561,7 +567,6 @@ fn detect_clipboard_suggestion(
                     primary_label: "格式化",
                     secondary_label: None,
                     icon_name: "braces",
-                    swatch_hex: None,
                     source_fingerprint,
                     primary: ClipAction::OpenJson(trimmed.to_string()),
                     secondary: None,
@@ -580,7 +585,6 @@ fn detect_clipboard_suggestion(
                     primary_label: "解析",
                     secondary_label: None,
                     icon_name: "key-round",
-                    swatch_hex: None,
                     source_fingerprint,
                     primary: ClipAction::OpenJwt(trimmed.to_string()),
                     secondary: None,
@@ -595,40 +599,12 @@ fn detect_clipboard_suggestion(
                     primary_label: "打开链接",
                     secondary_label: Some("URL 编解码"),
                     icon_name: "globe",
-                    swatch_hex: None,
                     source_fingerprint,
                     primary: ClipAction::OpenUrl(trimmed.to_string()),
                     secondary: Some(ClipAction::OpenUrlEncode(trimmed.to_string())),
                 });
             }
         }
-    }
-
-    if let Some(color) = suntools_tools::color_tool::parse_color(trimmed) {
-        let hex = color.to_hex();
-        let rgb = color.to_rgb();
-        let rgb_label = if color.a < 255 {
-            "复制 RGBA"
-        } else {
-            "复制 RGB"
-        };
-        let (primary, secondary) = if trimmed.starts_with('#') {
-            ((rgb_label, &rgb), ("复制 HEX", &hex))
-        } else {
-            (("复制 HEX", &hex), (rgb_label, &rgb))
-        };
-        return Some(ClipboardSuggestion {
-            title: hex.clone(),
-            badge: ("剪贴板 · 颜色", BadgeTone::Brand),
-            preview: rgb.clone(),
-            primary_label: primary.0,
-            secondary_label: Some(secondary.0),
-            icon_name: "palette",
-            source_fingerprint,
-            primary: ClipAction::Copy(primary.1.clone()),
-            secondary: Some(ClipAction::Copy(secondary.1.clone())),
-            swatch_hex: Some(hex),
-        });
     }
 
     // Bare epochs require a nonzero leading digit. Explicit units also cover
@@ -676,7 +652,6 @@ fn detect_clipboard_suggestion(
             primary_label: "复制时间戳",
             secondary_label: Some("转换工具"),
             icon_name: "clock",
-            swatch_hex: None,
             source_fingerprint,
             primary: ClipAction::Copy(value),
             secondary: Some(ClipAction::OpenTimestamp(trimmed.to_string())),
@@ -691,7 +666,6 @@ fn detect_clipboard_suggestion(
             primary_label: "复制结果",
             secondary_label: None,
             icon_name: "calculator",
-            swatch_hex: None,
             source_fingerprint,
             primary: ClipAction::Copy(res.value),
             secondary: None,
@@ -717,38 +691,23 @@ mod tests {
         let mut app = app();
         let (view, cx) = render(&mut app, super::LauncherView::new);
         cx.simulate_resize(size(px(600.), px(super::home::home_height(6, true))));
-        for raw in [
-            "1700000000",
-            "12345678+1",
-            "1/3",
-            "#2563EB",
-            "rgba(37, 99, 235, 0.004)",
-        ] {
+        for raw in ["1700000000", "12345678+1", "1/3"] {
             let suggestion = detect_clipboard_suggestion(raw).unwrap();
             let ClipAction::Copy(value) = &suggestion.primary else {
                 panic!()
             };
-            let mut fields = vec![("clip-output", value)];
-            if suggestion.swatch_hex.is_some() {
-                fields = vec![
-                    ("clip-output", &suggestion.title),
-                    ("clip-rgb-output", &suggestion.preview),
-                ];
-            }
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
                     v.clipboard_suggestion = Some(suggestion.clone());
                     cx.notify();
                 })
             });
-            for (id, text) in fields {
-                let bounds = cx.update(|w, cx| {
-                    w.render_frame(cx);
-                    w.find(id).bounds()
-                });
-                check_readonly_result(cx, bounds, text);
-                cx.update(|_, cx| assert!(view.read(cx).clipboard_suggestion.is_some()));
-            }
+            let bounds = cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.find("clip-output").bounds()
+            });
+            check_readonly_result(cx, bounds, value);
+            cx.update(|_, cx| assert!(view.read(cx).clipboard_suggestion.is_some()));
         }
     }
 
@@ -863,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_conversions_preserve_explicit_units_and_low_alpha() {
+    fn clipboard_conversions_preserve_explicit_units() {
         for (date, value) in [
             ("1970-01-01T00:00:01.500Z", "1500ms"),
             ("1969-12-31T23:59:59.999999999Z", "-1ns"),
@@ -881,21 +840,6 @@ mod tests {
                 ClipAction::Copy(value.into())
             );
         }
-        let ClipAction::Copy(rgba) = detect_clipboard_suggestion("#00000001").unwrap().primary
-        else {
-            panic!("expected RGBA");
-        };
-        assert_eq!(suntools_tools::color_tool::parse_color(&rgba).unwrap().a, 1);
-        assert_eq!(
-            detect_clipboard_suggestion(&rgba).unwrap().primary,
-            ClipAction::Copy("#00000001".into())
-        );
-        assert_eq!(
-            detect_clipboard_suggestion("hsl(0 100% 50% / 50%)")
-                .unwrap()
-                .primary,
-            ClipAction::Copy("#FF000080".into())
-        );
         assert_eq!(
             detect_clipboard_suggestion("calc 1000/10/2")
                 .unwrap()
@@ -954,18 +898,10 @@ mod tests {
             ClipAction::Copy("1700000000123".into())
         );
 
-        let col = detect_clipboard_suggestion("#0071e3").unwrap();
-        assert_eq!(col.preview, "rgb(0, 113, 227)");
-        assert_eq!(col.primary, ClipAction::Copy("rgb(0, 113, 227)".into()));
-        assert_eq!(col.secondary, Some(ClipAction::Copy("#0071E3".into())));
-
-        // 8-digit & 4-digit HEX retain alpha channel via color_tool::parse_color.
-        let col8 = detect_clipboard_suggestion("#0071e380").unwrap();
-        assert!(col8.preview.starts_with("rgba(0, 113, 227, "));
-        assert_eq!(col8.primary_label, "复制 RGBA");
-        assert_eq!(col8.secondary, Some(ClipAction::Copy("#0071E380".into())));
-        let col4 = detect_clipboard_suggestion("#f0a8").unwrap();
-        assert!(col4.preview.starts_with("rgba(255, 0, 170, "));
+        assert!(detect_clipboard_suggestion("#0071e3").is_none());
+        assert!(detect_clipboard_suggestion("#2563EB").is_none());
+        assert!(detect_clipboard_suggestion("rgb(0, 113, 227)").is_none());
+        assert!(detect_clipboard_suggestion("hsl(217, 91%, 60%)").is_none());
 
         let url = detect_clipboard_suggestion("https://example.com/a?b=1").unwrap();
         assert!(matches!(url.primary, ClipAction::OpenUrl(_)));
@@ -997,6 +933,14 @@ mod tests {
         assert_eq!(calc.title, "= 60");
         let approx = detect_clipboard_suggestion("1/3").unwrap();
         assert!(approx.title.starts_with("≈ "));
+
+        let curl_cmd = "curl -X POST 'https://alice:pw@api.example.com/v1/login?token=secret99' -H 'Authorization: Bearer tok_xyz' --data-raw '{\"user\":\"a\"}'";
+        let curl = detect_clipboard_suggestion(curl_cmd).unwrap();
+        assert_eq!(curl.title, "POST https://api.example.com/v1/login");
+        assert!(!curl.title.contains("secret99"));
+        assert!(!curl.title.contains("alice"));
+        assert!(!curl.preview.contains("tok_xyz"));
+        assert_eq!(curl.primary, ClipAction::OpenCurl(curl_cmd.into()));
 
         // Reject trivial JSON, leading-zero / out-of-range timestamps, and plain text.
         assert!(detect_clipboard_suggestion("{}").is_none());

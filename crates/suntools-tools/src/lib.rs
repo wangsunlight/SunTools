@@ -1,6 +1,6 @@
 pub mod calculator;
-pub mod color_tool;
 pub mod crypto_tool;
+pub mod curl_tool;
 pub mod generator;
 pub mod ip_tool;
 pub mod json_tool;

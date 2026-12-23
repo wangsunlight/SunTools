@@ -770,13 +770,13 @@ mod tests {
         let engine = SunToolsEngine::open(dir.path()).unwrap();
         let mk_manifest = |title: &str| {
             PluginManifest::builtin(
-                "builtin.color",
-                "palette",
+                "builtin.demo",
+                "sparkles",
                 vec![FeatureDef {
-                    code: "color.convert".into(),
+                    code: "demo.action".into(),
                     title: title.into(),
-                    explain: "HEX/RGB".into(),
-                    cmds: vec!["color".into()],
+                    explain: "Demo".into(),
+                    cmds: vec!["demo".into()],
                     mode: FeatureMode::BuiltinView,
                     pinnable: true,
                     icon: None,
@@ -792,9 +792,9 @@ mod tests {
         });
 
         // Opt-out provider is skipped by static search but still resolvable by feature_item_by_id.
-        assert!(engine.search_fast("color").is_empty());
+        assert!(engine.search_fast("demo").is_empty());
         let item = engine
-            .feature_item_by_id("feat:builtin.color:color.convert")
+            .feature_item_by_id("feat:builtin.demo:demo.action")
             .unwrap();
         assert_eq!(item.title, "New Title");
     }

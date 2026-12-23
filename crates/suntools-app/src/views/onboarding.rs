@@ -361,7 +361,7 @@ impl Render for OnboardingView {
                                 "ob-dev",
                                 HomePreset::Developer,
                                 "开发者预设",
-                                "JSON、截图、时间戳、加解密、颜色、二维码",
+                                "JSON、截图、时间戳、加解密、cURL、二维码",
                                 &p,
                                 cx,
                             ))
@@ -369,7 +369,7 @@ impl Render for OnboardingView {
                                 "ob-gen",
                                 HomePreset::General,
                                 "通用办公预设",
-                                "截图、时间戳、二维码、颜色、加解密、设置",
+                                "截图、时间戳、二维码、IP 查询、加解密、设置",
                                 &p,
                                 cx,
                             )),

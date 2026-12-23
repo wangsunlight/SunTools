@@ -30,10 +30,11 @@ pub enum LaunchAction {
     Qr = b'q',
     Password = b'p',
     Ip = b'i',
+    Curl = b'r',
 }
 
 impl LaunchAction {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Show,
         Self::Settings,
         Self::Screenshot,
@@ -47,6 +48,7 @@ impl LaunchAction {
         Self::Qr,
         Self::Password,
         Self::Ip,
+        Self::Curl,
     ];
 
     fn decode(byte: u8) -> Option<Self> {
@@ -77,6 +79,7 @@ impl LaunchAction {
             Self::Qr => ToolRoute::Qr,
             Self::Password => ToolRoute::Password,
             Self::Ip => ToolRoute::Ip,
+            Self::Curl => ToolRoute::Curl,
         };
         ActiveTool::from_route(route, &serde_json::Value::Null).map(AppEvent::OpenTool)
     }
@@ -422,6 +425,14 @@ mod tests {
         assert!(matches!(
             launch("--open=ip"),
             Some(AppEvent::OpenTool(ActiveTool::Ip { initial: None }))
+        ));
+        assert!(matches!(
+            launch("--open=curl"),
+            Some(AppEvent::OpenTool(ActiveTool::Curl { initial: None }))
+        ));
+        assert!(matches!(
+            launch("--open=http"),
+            Some(AppEvent::OpenTool(ActiveTool::Curl { initial: None }))
         ));
         assert!(matches!(
             launch("--open=hash"),

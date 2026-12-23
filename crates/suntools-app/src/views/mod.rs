@@ -1,4 +1,5 @@
 pub mod crypto;
+pub mod curl;
 pub mod ip;
 pub mod json;
 pub mod onboarding;
@@ -44,6 +45,9 @@ pub fn build_tool_view(
             .into(),
         ActiveTool::Ip { initial } => cx
             .new(|cx| ip::IpView::new(initial, embedded, window, cx))
+            .into(),
+        ActiveTool::Curl { initial } => cx
+            .new(|cx| curl::CurlView::new(initial, embedded, window, cx))
             .into(),
         ActiveTool::Qr { initial, scan } => cx
             .new(|cx| qr::QrView::open(initial, scan, embedded, window, cx))

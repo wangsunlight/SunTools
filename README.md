@@ -50,12 +50,12 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="./docs/images/search-color.png" alt="颜色转换" /><br />
-      <sub><b>内联颜色转换</b> · HEX / RGB / HSL 互转与 Tailwind 色名匹配</sub>
-    </td>
-    <td align="center" width="50%">
       <img src="./docs/images/search-qr.png" alt="二维码生成" /><br />
       <sub><b>内联二维码生成</b> · 输入即预览，一键复制图片或保存 PNG</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/password.png" alt="密码生成" /><br />
+      <sub><b>密码生成</b> · 自定义长度与字符类型，一键重新生成与复制</sub>
     </td>
   </tr>
   <tr>
@@ -95,7 +95,7 @@
 ### 剪贴板智能识别
 
 - 唤起主窗口或从搜索、工具返回首页时，SunTools 通过系统剪贴板读取当前可粘贴的文本。所有应用都使用同一规则，包括来自密码管理器或带敏感标记的文本。
-- 本地识别 256 KiB 以内的 JSON、10/13 位或带单位的时间戳、日期、JWT、颜色、IP 地址、URL 与算式，匹配时显示操作建议。普通文本不会直接出现在首页。HTTP 和 HTTPS 链接支持内网主机名和中文域名。默认只显示协议、主机和非默认端口，点击「详情」可展开经过脱敏的预览。
+- 本地识别 256 KiB 以内的 JSON、10/13 位或带单位的时间戳、日期、JWT、IP 地址、URL 与算式，匹配时显示操作建议。普通文本不会直接出现在首页。HTTP 和 HTTPS 链接支持内网主机名和中文域名。默认只显示协议、主机和非默认端口，点击「详情」可展开经过脱敏的预览。
 - 静默启动、直接进入设置、截图或独立工具窗口时，不会触发启动器的剪贴板识别。启动器不在后台监听剪贴板，也不保存剪贴板历史。
 
 ### 截图、标注与贴图
@@ -130,7 +130,6 @@
 无需打开完整面板，在主搜索框输入即可获得即时结果：
 
 - **随机生成**：`uuid` / `uuid7` / `nanoid [长度]` / `pwd [长度]`，回车直接复制。
-- **颜色转换**：输入 `#HEX`、`rgb()` 或 `hsl()`，实时互转并匹配最接近的 Tailwind 色名。
 - **[二维码生成](./docs/images/qr-workspace.png)** 在二维码页输入文本或网址，即可预览、复制图片或保存 PNG。在搜索框输入 `qr <内容>` 可快速生成。
 - **[二维码图片解析](./docs/images/qr-scan.png)** 搜索“扫码”或进入“二维码 → 图片解析”。点击“截图识别”，框选二维码，松开鼠标即可查看结果。按 `Esc` 或右键取消会保留上次结果。也可以选择文件、拖入图片或按 `Ctrl/Cmd + V` 粘贴截图。多码图片可用左右箭头切换结果，支持拖选文字或整段复制。
 - **[密码生成](./docs/images/password.png)** 搜索“密码”或从侧栏打开。默认 16 位，支持 6 到 128 位，可分别选择大小写字母、数字和特殊符号，也可排除易混淆字符。调整选项会自动重新生成。离开页面前请复制需要的密码，工具不保存密码历史。
@@ -144,6 +143,12 @@
 - 输入和剪贴板识别均在本地完成。提交查询后，公网 IPv4 默认通过 HTTPS 发送给 [cip.cc](https://www.cip.cc/)，查询失败时自动切换到 [ipwho.is](https://ipwhois.io/documentation)。公网 IPv6 直接通过 ipwho.is 查询。
 - 两个标签页分别展示归属地和运营商。cip.cc 还会显示「数据二」「数据三」，ipwho.is 则提供所属机构和自治系统号（ASN）。切换标签可查询同一公网 IPv4，切回时复用已有结果，编辑地址后清空。归属地仅供参考，部分字段可能缺失。
 - 私有、回环和保留地址仅在本地显示类型。使用统计仅记录工具 ID，查询地址和结果不写入历史记录。
+
+### cURL 请求
+
+- 搜索 `curl`、`http`、`api` 或「请求」打开工具，也可在搜索框直接输入 `curl <命令或 URL>`，或在首页通过剪贴板智能识别导入 `curl` 命令（仅预填表单，绝不自动发送请求）。
+- 支持选择常见 HTTP 方法（`GET` / `POST` / `PUT` / `PATCH` / `DELETE` / `HEAD` / `OPTIONS`）、Query 参数与 URL 同步、自定义请求头、以及 `JSON` / `Text` / `Form` 请求体；支持一键导入剪贴板 `curl` 命令（兼容 Bash 与 Windows CMD DevTools 复制格式）、在 URL 栏直接粘贴 `curl` 自动解析，以及一键复制为 POSIX `curl` 命令。
+- 响应区在发送请求后展开（支持上下拖动调整比例），展示状态码、耗时与体积，支持 JSON/HTML/YAML 语法高亮、JSON 格式化/原文切换、一键折叠、响应头逐项复制与请求中途取消；内嵌模式切换工具或关闭后不缓存请求与响应，仅独立窗口在关闭前保留当前会话，不落盘请求历史或敏感请求头，使用统计仅记录工具 ID。
 
 ### 隐私与诊断
 
@@ -204,7 +209,7 @@
 | 参数 | 说明 |
 | :--- | :--- |
 | `--silent` | 静默启动到系统托盘（开机自启默认附加） |
-| `--open=<tool>` | 直接打开指定工具，支持 `json`、`qr`（`qrcode`）、`password`（`pwd`）、`ip`、`crypto`、`hash`、`cipher`、`jwt`、`timestamp`（`ts`）、`settings`（`prefs`） |
+| `--open=<tool>` | 直接打开指定工具，支持 `json`、`qr`（`qrcode`）、`password`（`pwd`）、`ip`、`curl`（`http`）、`crypto`、`hash`、`cipher`、`jwt`、`timestamp`（`ts`）、`settings`（`prefs`） |
 | `--theme=<mode>` | 临时指定外观主题：`light`、`dark`、`system` |
 | `--screenshot` | 启动并直接进入截图模式 |
 | `--settings` | 启动并打开独立设置窗口 |
