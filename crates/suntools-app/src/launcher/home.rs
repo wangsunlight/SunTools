@@ -219,8 +219,8 @@ impl LauncherView {
                 .gap(px(12.))
                 .child("右键搜索结果即可固定到首页")
                 .child(
-                    apple_filled_btn("restore-home", "恢复默认工具", p)
-                        .on_click(cx.listener(|v, _, w, cx| {
+                    apple_filled_btn("restore-home", "恢复默认工具").on_click(cx.listener(
+                        |v, _, w, cx| {
                             let st = cx.global::<AppState>().clone();
                             let mut cfg = st.config();
                             cfg.pinned_home_items = cfg.home_preset.default_pins();
@@ -232,8 +232,8 @@ impl LauncherView {
                             v.sync_window_size(w, true, cx);
                             v.focus_search(w, cx);
                             cx.notify();
-                        }))
-                        .test_support(),
+                        },
+                    )),
                 )
         } else {
             div()

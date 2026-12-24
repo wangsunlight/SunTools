@@ -108,10 +108,26 @@ impl CryptoView {
             KeyEncoding::Utf8 => 1,
         };
         let klen = cipher_key_len(self.cipher_kind);
+        let key_val = self.cipher_key.read(cx).value();
+        let key_empty = key_val.is_empty();
+        let key_ok = !key_empty && validate_key(&key_val, klen, self.cipher_key_enc).is_ok();
+        let key_progress = if key_empty {
+            None
+        } else {
+            Some(match self.cipher_key_enc {
+                KeyEncoding::Hex => {
+                    let hex_digits = key_val.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+                    format!("{hex_digits}/{} 位", klen * 2)
+                }
+                KeyEncoding::Utf8 => format!("{}/{klen} B", key_val.len()),
+            })
+        };
         let key_label = match self.cipher_key_enc {
             KeyEncoding::Hex => format!("密钥 Key（{klen}B · {} 位 Hex）", klen * 2),
             KeyEncoding::Utf8 => format!("密钥 Key（{klen}B · UTF-8）"),
         };
+        let encrypting_busy = self.transforming && !self.transform_reverse;
+        let decrypting_busy = self.transforming && self.transform_reverse;
         let out_title = cipher_output_title(self.cipher_kind);
         let cbc_notice = cipher_cbc_notice(self.cipher_kind);
         let algos: [(&'static str, &'static str, CipherKind); 4] = [
@@ -167,42 +183,46 @@ impl CryptoView {
                             .gap(px(6.))
                             .occlude()
                             .child(
-                                with_tip(
-                                    apple_primary_btn(
-                                        "do-c-enc",
-                                        if self.transforming {
-                                            "处理中…"
-                                        } else {
-                                            "加密"
-                                        },
-                                        p,
-                                    )
-                                    .when(self.transforming, |b| b.opacity(0.6).cursor_default()),
-                                    if cfg!(target_os = "macos") {
-                                        "加密  ⌘Enter"
+                                apple_primary_btn(
+                                    "do-c-enc",
+                                    if encrypting_busy {
+                                        "处理中…"
                                     } else {
-                                        "加密  Ctrl+Enter"
+                                        "加密"
                                     },
                                 )
+                                .loading(encrypting_busy)
+                                .disabled(decrypting_busy)
+                                .tooltip(if cfg!(target_os = "macos") {
+                                    "加密  ⌘Enter"
+                                } else {
+                                    "加密  Ctrl+Enter"
+                                })
                                 .on_click(cx.listener(|t, _, _, cx| t.transform(false, cx))),
                             )
                             .child(
-                                with_tip(
-                                    apple_filled_btn("do-c-dec", "解密", p),
-                                    if cfg!(target_os = "macos") {
-                                        "解密  ⌘Shift+Enter"
+                                apple_filled_btn(
+                                    "do-c-dec",
+                                    if decrypting_busy {
+                                        "处理中…"
                                     } else {
-                                        "解密  Ctrl+Shift+Enter"
+                                        "解密"
                                     },
                                 )
+                                .loading(decrypting_busy)
+                                .disabled(encrypting_busy)
+                                .tooltip(if cfg!(target_os = "macos") {
+                                    "解密  ⌘Shift+Enter"
+                                } else {
+                                    "解密  Ctrl+Shift+Enter"
+                                })
                                 .on_click(cx.listener(|t, _, _, cx| t.transform(true, cx))),
                             )
                             .child(
-                                with_tip(
-                                    apple_icon_btn("swap-c", LucideIcon::ArrowUpDown, p),
-                                    "互换输入与输出",
-                                )
-                                .on_click(cx.listener(|t, _, w, cx| t.swap_io(w, cx))),
+                                apple_icon_btn("swap-c", LucideIcon::ArrowUpDown)
+                                    .disabled(self.output.is_empty() || self.transforming)
+                                    .tooltip("互换输入与输出")
+                                    .on_click(cx.listener(|t, _, w, cx| t.swap_io(w, cx))),
                             ),
                     ),
             )
@@ -264,22 +284,17 @@ impl CryptoView {
                         el.child(
                             div()
                                 .id("cipher-cbc-notice")
-                                .flex()
-                                .items_center()
-                                .gap(px(SPACE_2))
-                                .px(px(SPACE_3))
-                                .py(px(SPACE_2))
-                                .rounded(px(7.))
-                                .bg(p.brand_soft)
-                                .text_color(p.brand_text)
-                                .text_size(px(TEXT_XS))
+                                .test_support()
                                 .child(
-                                    Icon::new(LucideIcon::Info)
-                                        .size(px(13.))
-                                        .text_color(p.brand_text),
-                                )
-                                .child(div().flex_1().child(notice))
-                                .test_support(),
+                                    Alert::info("cipher-cbc-alert", notice)
+                                        .banner()
+                                        .xsmall()
+                                        .rounded(px(7.))
+                                        .border_0()
+                                        .bg(p.brand_soft)
+                                        .text_color(p.brand_text)
+                                        .text_size(px(TEXT_XS)),
+                                ),
                         )
                     })
                     .child(
@@ -294,40 +309,55 @@ impl CryptoView {
                                     .flex_1()
                                     .min_w_0()
                                     .gap(px(4.))
-                                    .child(section_label(key_label, p))
                                     .child(
-                                        apple_field_shell(p)
-                                            .h(px(32.))
-                                            .px(px(10.))
+                                        div()
                                             .flex()
                                             .items_center()
-                                            .child(
-                                                div().flex_1().min_w_0().child(
-                                                    Input::new(&self.cipher_key)
-                                                        .mask_toggle()
-                                                        .small()
-                                                        .appearance(false),
-                                                ),
-                                            ),
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(section_label(key_label, p))
+                                            .when_some(key_progress, |el, prog| {
+                                                el.child(
+                                                    div()
+                                                        .font_family(font_mono())
+                                                        .text_size(px(TEXT_2XS))
+                                                        .text_color(if key_ok {
+                                                            p.success
+                                                        } else {
+                                                            p.warning
+                                                        })
+                                                        .child(prog),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        apple_input(
+                                            "cipher-key-input",
+                                            &self.cipher_key,
+                                            INPUT_H,
+                                            p,
+                                        )
+                                        .aria_label("对称加密密钥")
+                                        .mask_toggle()
+                                        .w_full(),
                                     ),
                             )
                             .child(
-                                with_tip(
-                                    apple_filled_btn("copy-key", "复制密钥", p).h(px(32.)),
-                                    "一键复制当前密钥（无需取消掩码）",
-                                )
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.copy_key(cx);
-                                })),
+                                apple_filled_btn("copy-key", "复制密钥")
+                                    .h(px(INPUT_H))
+                                    .disabled(key_empty)
+                                    .tooltip("一键复制当前密钥（无需取消掩码）")
+                                    .on_click(cx.listener(|t, _, _, cx| {
+                                        t.copy_key(cx);
+                                    })),
                             )
                             .child(
-                                with_tip(
-                                    apple_filled_btn("gen-key", "随机生成", p).h(px(32.)),
-                                    format!("生成 {klen}B 随机密钥 (Hex)"),
-                                )
-                                .on_click(cx.listener(|t, _, w, cx| {
-                                    t.generate_key(w, cx);
-                                })),
+                                apple_filled_btn("gen-key", "随机生成")
+                                    .h(px(INPUT_H))
+                                    .tooltip(format!("生成 {klen}B 随机密钥 (Hex)"))
+                                    .on_click(cx.listener(|t, _, w, cx| {
+                                        t.generate_key(w, cx);
+                                    })),
                             ),
                     )
                     .when_some(self.inline_err.clone(), |el, e| {

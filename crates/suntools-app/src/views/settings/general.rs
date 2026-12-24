@@ -1,5 +1,6 @@
 use super::*;
 use crate::launcher::{home_item_label, pinnable_tool_items};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab, TabBar};
 use suntools_core::config::{
     MAX_HOME_PINS, MAX_TOOL_HEIGHT, MAX_WINDOW_WIDTH, MIN_TOOL_HEIGHT, MIN_WINDOW_WIDTH,
@@ -94,10 +95,10 @@ impl SettingsView {
                     el.child(Self::inset_divider(p)).child(Self::setting_row(
                         LucideIcon::Lock,
                         "截图需要屏幕录制权限",
-                        apple_ghost_btn("open-perms", "打开系统设置", p)
+                        apple_ghost_btn("open-perms", "打开系统设置")
                             .text_color(p.brand_text)
-                            .on_click(cx.listener(|t, _, _, cx| {
-                                t.run_external_action(
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                Self::run_external_action(
                                     "无法打开系统设置",
                                     suntools_platform::open_screen_recording_settings,
                                     cx,
@@ -167,16 +168,22 @@ impl SettingsView {
                                 .items_center()
                                 .gap(px(SPACE_1))
                                 .child(
-                                    apple_ghost_btn("cancel-clear-launcher-hk", "取消", p)
-                                        .on_click(cx.listener(|t, _, _, cx| {
+                                    apple_ghost_btn("cancel-clear-launcher-hk", "取消").on_click(
+                                        cx.listener(|t, _, _, cx| {
                                             t.confirm_clear_launcher = false;
                                             cx.notify();
-                                        }))
-                                        .test_support(),
+                                        }),
+                                    ),
                                 )
                                 .child(
-                                    apple_filled_btn("do-clear-launcher-hk", "确认清除", p)
-                                        .text_color(p.danger)
+                                    Button::new("do-clear-launcher-hk")
+                                        .danger()
+                                        .xsmall()
+                                        .label("确认清除")
+                                        .h(px(CONTROL_H))
+                                        .px(px(10.))
+                                        .rounded(px(6.))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .on_click(cx.listener(|t, _, _, cx| {
                                             t.confirm_clear_launcher = false;
                                             if t.set_hotkey(HotkeySlot::Launcher, String::new(), cx)
@@ -187,8 +194,7 @@ impl SettingsView {
                                                     cx,
                                                 );
                                             }
-                                        }))
-                                        .test_support(),
+                                        })),
                                 ),
                         ),
                 )
@@ -231,11 +237,8 @@ impl SettingsView {
                 cfg.pinned_home_items.len()
             )
         };
-        let focus_bg = p.brand_soft;
-        let manage_pins = apple_ghost_btn("manage-pins", pins_label, p)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| s.bg(focus_bg))
+        let manage_pins = apple_ghost_btn("manage-pins", pins_label)
+            .aria_expanded(self.pins_expanded)
             .text_color(p.brand_text)
             .on_click(cx.listener(|t, _, w, cx| {
                 t.pins_expanded = !t.pins_expanded;
@@ -243,8 +246,7 @@ impl SettingsView {
                     w.focus(&t.focus_handle, cx);
                 }
                 cx.notify();
-            }))
-            .test_support();
+            }));
 
         let cur_w = cfg
             .default_window_width
@@ -381,14 +383,13 @@ impl SettingsView {
             ))
             .when(!is_default, |el| {
                 el.child(
-                    apple_ghost_btn("reset-home-pins", "恢复预设", p)
+                    apple_ghost_btn("reset-home-pins", "恢复预设")
                         .text_size(px(TEXT_XS))
                         .on_click(cx.listener(|t, _, _, cx| {
                             t.edit(cx, |cfg| {
                                 cfg.pinned_home_items = cfg.home_preset.default_pins();
                             });
-                        }))
-                        .test_support(),
+                        })),
                 )
             });
 
@@ -407,19 +408,17 @@ impl SettingsView {
                         let remove_tip = format!("移除 {label}");
                         let key_rm = key;
                         let up_control: AnyElement = if i > 0 {
-                            with_tip(
-                                apple_icon_btn(("pin-up", i), LucideIcon::ArrowUp, p).size(px(24.)),
-                                "上移",
-                            )
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                t.edit(cx, |cfg| {
-                                    if i > 0 && i < cfg.pinned_home_items.len() {
-                                        cfg.pinned_home_items.swap(i - 1, i);
-                                    }
-                                });
-                            }))
-                            .test_support()
-                            .into_any_element()
+                            apple_icon_btn(("pin-up", i), LucideIcon::ArrowUp)
+                                .size(px(24.))
+                                .tooltip("上移")
+                                .on_click(cx.listener(move |t, _, _, cx| {
+                                    t.edit(cx, |cfg| {
+                                        if i > 0 && i < cfg.pinned_home_items.len() {
+                                            cfg.pinned_home_items.swap(i - 1, i);
+                                        }
+                                    });
+                                }))
+                                .into_any_element()
                         } else {
                             div().w(px(24.)).flex_shrink_0().into_any_element()
                         };
@@ -470,18 +469,15 @@ impl SettingsView {
                                     .gap(px(2.))
                                     .child(up_control)
                                     .child(
-                                        with_tip(
-                                            apple_icon_btn(("pin-rm", i), LucideIcon::X, p)
-                                                .size(px(24.)),
-                                            remove_tip,
-                                        )
-                                        .on_click(cx.listener(move |t, _, _, cx| {
-                                            t.edit(cx, |cfg| {
-                                                cfg.pinned_home_items
-                                                    .retain(|item| item != &key_rm);
-                                            });
-                                        }))
-                                        .test_support(),
+                                        apple_icon_btn(("pin-rm", i), LucideIcon::X)
+                                            .size(px(24.))
+                                            .tooltip(remove_tip)
+                                            .on_click(cx.listener(move |t, _, _, cx| {
+                                                t.edit(cx, |cfg| {
+                                                    cfg.pinned_home_items
+                                                        .retain(|item| item != &key_rm);
+                                                });
+                                            })),
                                     ),
                             )
                     }),
@@ -505,17 +501,20 @@ impl SettingsView {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(move |t, _, _, cx| {
-                                let mut cfg = cx.global::<AppState>().config();
-                                match cfg.pin_home_item(&key_add) {
-                                    Ok(true) => {
-                                        t.save(cfg, cx);
+                            .on_click(cx.listener(
+                                move |t, _, _, cx| {
+                                    let mut cfg = cx.global::<AppState>().config();
+                                    match cfg.pin_home_item(&key_add) {
+                                        Ok(true) => {
+                                            t.save(cfg, cx);
+                                        }
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            t.show_toast(ToastKind::Info, err.to_string(), cx)
+                                        }
                                     }
-                                    Ok(false) => {}
-                                    Err(err) => t.show_toast(ToastKind::Info, err.to_string(), cx),
-                                }
-                            }))
-                            .test_support()
+                                },
+                            ))
                         }),
                     ),
                 )
@@ -548,7 +547,7 @@ impl SettingsView {
             .items_center()
             .justify_center()
             .flex_1()
-            .h(px(30.))
+            .h(px(CONTROL_H))
             .px(px(6.))
             .rounded(px(RADIUS_ITEM - 2.))
             .border_1()
@@ -563,6 +562,12 @@ impl SettingsView {
             .tab_stop(true)
             .focus_visible(move |s| s.border_color(focus_color))
             .on_click(cx.listener(move |t, _, w, cx| t.start_recording(slot, w, cx)))
+            .on_key_down(cx.listener(move |t, ev: &KeyDownEvent, w, cx| {
+                if !recording && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    t.start_recording(slot, w, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .when(recording, |el| {
                 el.on_mouse_down_out(cx.listener(|t, _, _, cx| t.cancel_recording(cx)))
             })
@@ -579,20 +584,18 @@ impl SettingsView {
                     && !hotkeys::hotkeys_conflict(current, default),
                 |el| {
                     el.child(
-                        with_tip(
-                            apple_icon_btn((id, 1usize), LucideIcon::RotateCcw, p),
-                            format!("恢复默认 ({})", AppConfig::display_hotkey(default)),
-                        )
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            t.set_hotkey(slot, default.to_string(), cx);
-                        }))
-                        .test_support(),
+                        apple_icon_btn((id, 1usize), LucideIcon::RotateCcw)
+                            .tooltip(format!("恢复默认 ({})", AppConfig::display_hotkey(default)))
+                            .on_click(cx.listener(move |t, _, _, cx| {
+                                t.set_hotkey(slot, default.to_string(), cx);
+                            })),
                     )
                 },
             )
             .when(!current.is_empty(), |el| {
                 el.child(
-                    with_tip(apple_icon_btn((id, 2usize), LucideIcon::X, p), "清除快捷键")
+                    apple_icon_btn((id, 2usize), LucideIcon::X)
+                        .tooltip("清除快捷键")
                         .on_click(cx.listener(move |t, _, _, cx| {
                             if slot == HotkeySlot::Launcher {
                                 t.cancel_recording(cx);
@@ -601,8 +604,7 @@ impl SettingsView {
                             } else {
                                 t.set_hotkey(slot, String::new(), cx);
                             }
-                        }))
-                        .test_support(),
+                        })),
                 )
             });
         Self::setting_row(icon, slot.title(), control, p)

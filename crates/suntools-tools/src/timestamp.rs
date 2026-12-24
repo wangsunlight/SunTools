@@ -175,7 +175,10 @@ pub fn inline_timestamp(s: &str) -> Option<(TimestampSnapshot, &'static str)> {
 }
 
 pub fn now_snapshot() -> TimestampSnapshot {
-    snapshot_from_utc(Utc::now())
+    let utc = normalize_leap_second(Utc::now());
+    let mut snap = from_unix_seconds(utc.timestamp()).unwrap_or_else(|| snapshot_from_utc(utc));
+    snap.millis = utc.timestamp_millis();
+    snap
 }
 
 /// Formats `target_secs` relative to `now_secs` in concise Chinese (e.g. `3 小时前`, `2 天后`).
@@ -618,5 +621,14 @@ mod tests {
             assert_eq!(relative_time_zh(86_400 * days, 0), "11 个月后");
         }
         assert_eq!(relative_time_zh(0, 86_400 * 365), "1 年前");
+    }
+
+    #[test]
+    fn now_snapshot_formats_whole_seconds_while_keeping_live_millis() {
+        let snap = now_snapshot();
+        assert!(!snap.local_str.contains('.'), "{}", snap.local_str);
+        assert!(!snap.utc_str.contains('.'), "{}", snap.utc_str);
+        assert!(!snap.has_submillis());
+        assert_eq!(snap.millis.div_euclid(1000), snap.seconds);
     }
 }

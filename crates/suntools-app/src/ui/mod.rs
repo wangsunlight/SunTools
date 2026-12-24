@@ -2,12 +2,17 @@ pub mod empty_state;
 mod output;
 pub mod toast;
 
-pub use empty_state::{EmptyState, EmptyStateKind, EmptyStateSize};
+pub use empty_state::{EmptyState, EmptyStateSize};
 pub use output::{preview_line, preview_text, readonly_line, readonly_output};
 pub use toast::{ToastKind, ToastState, render_toast_overlay};
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode as GpuiThemeMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
@@ -42,6 +47,12 @@ pub const DETACHED_TOOL_HEADER_H: f32 = 44.0;
 pub const EMBEDDED_HEADER_PR: f32 = 84.0;
 /// Right padding for embedded tool headers that only float a close button (no detach button).
 pub const EMBEDDED_HEADER_PR_NO_DETACH: f32 = 48.0;
+
+// --- Unified Control Height Scale ---
+/// Primary single-line form inputs and their paired CTA buttons.
+pub const INPUT_H: f32 = 30.0;
+/// Standard buttons, icon buttons, and compact inline inputs.
+pub const CONTROL_H: f32 = 26.0;
 
 // --- Typography (runtime selection of the cleanest installed native UI font) ---
 static FONT_SANS_RESOLVED: OnceLock<SharedString> = OnceLock::new();
@@ -147,11 +158,10 @@ pub struct Palette {
     pub is_dark: bool,
     // Solid neutral shell surface
     pub shell_top: Hsla,
-    // Translucent sidebar & main content stage
+    // Sidebar & main content stage
     pub sidebar: Hsla,
     pub sidebar_active: Hsla,
     pub stage: Hsla,
-    pub stage_opaque: Hsla,
     // Surfaces & cards
     pub surface: Hsla,
     pub surface_raised: Hsla,
@@ -215,7 +225,6 @@ impl Palette {
                 sidebar: rgb(0x101114).into(),
                 sidebar_active: rgb(0x1E2128).into(),
                 stage: rgb(0x141518).into(),
-                stage_opaque: rgb(0x141518).into(),
                 surface: rgb(0x1B1D22).into(),
                 surface_raised: rgb(0x22252C).into(),
                 surface_hover: Hsla::from(rgb(0xFFFFFF)).opacity(0.045),
@@ -264,7 +273,6 @@ impl Palette {
                 sidebar: rgb(0xF6F7F9).into(),
                 sidebar_active: rgb(0xE8EBF0).into(),
                 stage: rgb(0xF9FAFB).into(),
-                stage_opaque: rgb(0xF9FAFB).into(),
                 surface: rgb(0xFFFFFF).into(),
                 surface_raised: rgb(0xFFFFFF).into(),
                 surface_hover: Hsla::from(rgb(0x000000)).opacity(0.035),
@@ -341,25 +349,43 @@ pub fn apply_suntools_theme_with_appearance(
         theme.radius = px(RADIUS_CONTROL);
         theme.radius_lg = px(RADIUS_PANEL);
         theme.shadow = true;
+        // Draw a crisp 1px focus border on the control's own edge instead of an outside halo
+        // that visually inflates focused inputs taller than adjacent buttons.
+        theme.focus_ring = false;
 
+        let neutral_active: Hsla = if is_dark {
+            rgb(0x363B46).into()
+        } else {
+            rgb(0xD8DCE3).into()
+        };
+
+        // `TabBar::segmented()` reads `tokens.background` for the sliding thumb and
+        // light-mode `input_background()` falls back to `background` (`#FFFFFF`).
         theme.colors.background = p.seg_thumb;
         theme.colors.foreground = p.text;
         theme.colors.muted = p.surface_raised;
         theme.colors.muted_foreground = p.text_placeholder;
         theme.colors.secondary = p.fill_secondary;
         theme.colors.secondary_hover = p.fill_secondary_hover;
-        theme.colors.secondary_foreground = p.text;
+        theme.colors.secondary_active = neutral_active;
+        theme.colors.secondary_foreground = p.text_secondary;
         theme.colors.border = p.border;
         theme.colors.input = p.border;
-        theme.colors.ring = p.brand.opacity(0.50);
-        theme.colors.accent = p.surface_active;
+        theme.colors.ring = p.brand;
+        // Used by ghost button hover (dark mode halves opacity) and popup/list item highlight.
+        theme.colors.accent = if is_dark {
+            p.fill_secondary_hover
+        } else {
+            p.fill_secondary
+        };
         theme.colors.accent_foreground = p.text;
         theme.colors.list = Hsla::transparent_black();
         theme.colors.list_hover = p.surface_hover;
         theme.colors.list_active = p.surface_active;
         theme.colors.list_active_border = p.brand_border;
         theme.colors.popover = p.surface_raised;
-        theme.colors.title_bar = p.stage_opaque;
+        theme.colors.popover_foreground = p.text;
+        theme.colors.title_bar = p.stage;
         theme.colors.tab_bar = Hsla::transparent_black();
         theme.colors.tab_bar_segmented = p.seg_track;
         theme.colors.tab_active = p.seg_thumb;
@@ -368,7 +394,9 @@ pub fn apply_suntools_theme_with_appearance(
         theme.colors.success = p.success;
         theme.colors.warning = p.warning;
         theme.colors.danger = p.danger;
+        theme.colors.danger_foreground = rgb(0xFFFFFF).into();
         theme.colors.info = p.brand;
+        theme.colors.progress_bar = p.brand;
         theme.colors.caret = p.brand;
         theme.colors.drag_border = p.brand;
         theme.colors.selection = p.brand.opacity(if is_dark { 0.30 } else { 0.20 });
@@ -399,9 +427,26 @@ pub fn apply_suntools_theme_with_appearance(
         theme.colors.button_primary_hover = pri_hover;
         theme.colors.button_primary_active = pri_active;
         theme.colors.button_primary_foreground = pri_fg;
-        theme.colors.button_hover = p.fill_secondary;
-        theme.colors.button_active = p.fill_secondary_hover;
+        theme.colors.button = p.fill_secondary;
+        theme.colors.button_hover = p.fill_secondary_hover;
+        theme.colors.button_active = neutral_active;
         theme.colors.button_foreground = p.text;
+        theme.colors.button_secondary = p.fill_secondary;
+        theme.colors.button_secondary_hover = p.fill_secondary_hover;
+        theme.colors.button_secondary_active = neutral_active;
+        theme.colors.button_secondary_foreground = p.text;
+        theme.colors.button_danger = p.danger;
+        theme.colors.button_danger_hover = if is_dark {
+            rgb(0xDC2626).into()
+        } else {
+            rgb(0xB91C1C).into()
+        };
+        theme.colors.button_danger_active = if is_dark {
+            rgb(0xB91C1C).into()
+        } else {
+            rgb(0x991B1B).into()
+        };
+        theme.colors.button_danger_foreground = pri_fg;
         theme.colors.switch = if is_dark {
             Hsla::from(rgb(0xFFFFFF)).opacity(0.18)
         } else {
@@ -463,64 +508,52 @@ pub fn apply_suntools_theme_with_appearance(
 }
 
 // ============================================================================
-// Tactile Apple macOS Sequoia UI Primitives (borderless filled, pill, glass)
+// Tactile Apple macOS Sequoia UI Primitives (backed by `gpui-kit` Button & Theme)
 // ============================================================================
 
-/// Clean, flat, tactile primary CTA button.
-pub fn apple_primary_btn(
+/// Single-line styled `Input` with an exact pixel height that aligns with adjacent buttons.
+///
+/// `gpui-component`'s inherent `Input::h` only applies to multi-line editors; single-line
+/// inputs read custom height from `Styled::h` during `refine_style`.
+pub fn apple_input(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+    state: &Entity<InputState>,
+    height: f32,
     p: &Palette,
-) -> Stateful<Div> {
-    let bg = p.brand;
-    let hover = p.brand_hover;
-    let active = p.brand_active;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(px(28.))
-        .px(px(12.))
-        .rounded(px(6.))
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(active))
-        .cursor_pointer()
-        .text_size(px(TEXT_SM))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(0xFFFFFF))
-        .whitespace_nowrap()
-        .child(label.into())
+) -> Input {
+    Styled::h(
+        Input::new(state)
+            .id(id)
+            .small()
+            .bg(p.field_bg)
+            .rounded(px(6.))
+            .text_size(px(TEXT_BASE))
+            .py_0(),
+        px(height),
+    )
 }
 
-/// Crisp bordered secondary button.
-pub fn apple_filled_btn(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    p: &Palette,
-) -> Stateful<Div> {
-    let hover = p.fill_secondary_hover;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(px(28.))
+/// Clean, flat, tactile primary CTA button backed by `gpui-kit`'s `Button`.
+pub fn apple_primary_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .primary()
+        .xsmall()
+        .label(label)
+        .h(px(CONTROL_H))
         .px(px(11.))
         .rounded(px(6.))
-        .bg(p.fill_secondary)
-        .border_1()
-        .border_color(p.border)
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
-        .text_size(px(TEXT_SM))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text)
-        .whitespace_nowrap()
-        .child(label.into())
+}
+
+/// Crisp bordered secondary button backed by `gpui-kit`'s `Button`.
+pub fn apple_filled_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .xsmall()
+        .label(label)
+        .h(px(CONTROL_H))
+        .px(px(10.))
+        .rounded(px(6.))
+        .font_weight(FontWeight::MEDIUM)
 }
 
 /// Compact ghost button with leading icon + short label (clearer than bare ambiguous icons).
@@ -528,39 +561,28 @@ pub fn icon_label_btn(
     id: impl Into<ElementId>,
     icon: LucideIcon,
     label: impl Into<SharedString>,
-    p: &Palette,
-) -> Stateful<Div> {
-    ghost_button(id, p)
-        .child(Icon::new(icon).size(px(13.5)).text_color(p.text_muted))
-        .child(label.into())
-}
-
-/// Quiet borderless ghost toolbar button.
-pub fn apple_ghost_btn(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    p: &Palette,
-) -> Stateful<Div> {
-    ghost_button(id, p).child(label.into())
-}
-
-fn ghost_button(id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
-    let hover = p.fill_secondary;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(5.))
-        .h(px(28.))
-        .px(px(9.))
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(icon)
+        .label(label)
+        .h(px(CONTROL_H))
+        .px(px(8.))
         .rounded(px(6.))
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
-        .text_size(px(TEXT_SM))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text_secondary)
-        .whitespace_nowrap()
+}
+
+/// Quiet borderless ghost toolbar button backed by `gpui-kit`'s `Button`.
+pub fn apple_ghost_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .label(label)
+        .h(px(CONTROL_H))
+        .px(px(8.))
+        .rounded(px(6.))
+        .font_weight(FontWeight::MEDIUM)
 }
 
 /// Attaches a `gpui-component` tooltip to any `Stateful<Div>`.
@@ -569,73 +591,44 @@ pub fn with_tip(el: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Di
     el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
 }
 
-/// Compact 28×28 borderless icon button for headers and toolbars.
-pub fn apple_icon_btn(id: impl Into<ElementId>, icon: LucideIcon, p: &Palette) -> Stateful<Div> {
-    let hover = p.fill_secondary;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
+/// Compact 26×26 borderless icon button for headers and toolbars.
+pub fn apple_icon_btn(id: impl Into<ElementId>, icon: LucideIcon) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(icon)
+        .size(px(CONTROL_H))
         .rounded(px(6.))
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
-        .flex_shrink_0()
-        .child(Icon::new(icon).size(px(15.)).text_color(p.text_secondary))
 }
 
-/// Crisp flat filter / algorithm toggle chip.
+/// Crisp flat filter / algorithm toggle chip backed by `gpui-kit`'s `Button`.
 pub fn apple_pill_chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
     p: &Palette,
-) -> Stateful<Div> {
-    let hover = if active {
-        p.brand_soft
+) -> Button {
+    let btn = if active {
+        Button::new(id)
+            .primary()
+            .outline()
+            .aria_selected(true)
+            .border_color(p.brand_border)
+            .text_color(p.brand_text)
+            .font_weight(FontWeight::MEDIUM)
     } else {
-        p.fill_secondary_hover
+        Button::new(id)
+            .aria_selected(false)
+            .bg(p.fill_tertiary)
+            .text_color(p.text_secondary)
+            .font_weight(FontWeight::NORMAL)
     };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(25.))
+    btn.xsmall()
+        .label(label)
+        .h(px(24.))
         .px(px(10.))
         .rounded(px(6.))
-        .border_1()
-        .border_color(if active { p.brand_border } else { p.border })
-        .bg(if active {
-            p.brand_soft
-        } else {
-            p.fill_tertiary
-        })
-        .hover(move |s| s.bg(hover))
-        .cursor_pointer()
         .text_size(px(TEXT_XS))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if active {
-            p.brand_text
-        } else {
-            p.text_secondary
-        })
-        .whitespace_nowrap()
-        .child(label.into())
-}
-
-/// Clean recessed field wrapper (hosts a borderless `appearance(false)` `Input` or `Textarea`).
-pub fn apple_field_shell(p: &Palette) -> Div {
-    div()
-        .rounded(px(6.))
-        .bg(p.field_bg)
-        .border_1()
-        .border_color(p.border)
 }
 
 /// A drag surface for a frameless window. Windows asks for the non-client hit
@@ -690,9 +683,10 @@ pub fn apple_tool_header_pr(embedded: bool, right_pad: f32, p: &Palette) -> Div 
         .pr(px(if embedded { right_pad } else { SPACE_4 }))
 }
 
-/// Quiet minimalist macOS keycap badge (soft translucent tint, never bulky).
-pub fn kbd_chip(label: impl Into<SharedString>, p: &Palette) -> Div {
-    div()
+/// Quiet minimalist macOS keycap badge backed by `gpui-kit`'s `Kbd`.
+pub fn kbd_chip(label: impl Into<SharedString>, p: &Palette) -> Kbd {
+    Kbd::label(label)
+        .outline()
         .flex()
         .items_center()
         .justify_center()
@@ -701,13 +695,11 @@ pub fn kbd_chip(label: impl Into<SharedString>, p: &Palette) -> Div {
         .px(px(5.5))
         .rounded(px(RADIUS_CHIP))
         .bg(p.keycap_bg)
-        .border_1()
         .border_color(p.keycap_border)
         .text_color(p.text_muted)
         .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)
         .font_family(font_mono())
-        .child(label.into())
 }
 
 /// Soft ambient shadow for floating HUD cards (toast, screenshot toolbar).
@@ -753,37 +745,28 @@ pub fn surface_card(p: &Palette) -> Div {
         .bg(p.surface)
 }
 
-/// Persistent inline error notice placed beside the failing field or panel.
-pub fn inline_error(msg: impl Into<SharedString>, p: &Palette) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(SPACE_2))
-        .px(px(SPACE_3))
-        .py(px(SPACE_2))
+/// Persistent inline error notice backed by `gpui-kit`'s `Alert`.
+pub fn inline_error(msg: impl Into<SharedString>, p: &Palette) -> Alert {
+    let text: SharedString = msg.into();
+    let id = SharedString::from(format!("inline-error:{text}"));
+    Alert::error(id, text)
+        .banner()
+        .xsmall()
         .rounded(px(RADIUS_ITEM))
+        .border_0()
         .bg(p.danger_soft)
         .text_color(p.danger)
         .text_size(px(TEXT_SM))
-        .child(
-            Icon::new(LucideIcon::CircleAlert)
-                .size(px(14.))
-                .flex_shrink_0()
-                .text_color(p.danger),
-        )
-        .child(div().flex_1().min_w_0().child(msg.into()))
 }
 
-/// Compact semantic status badge.
-pub fn status_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
-    div()
-        .flex()
-        .items_center()
+/// Compact semantic status badge backed by `gpui-kit`'s `Tag`.
+pub fn status_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Tag {
+    Tag::custom(bg, fg, Hsla::transparent_black())
+        .xsmall()
+        .rounded(px(5.))
+        .border_0()
         .px(px(7.))
         .py(px(2.))
-        .rounded(px(5.))
-        .bg(bg)
-        .text_color(fg)
         .text_size(px(TEXT_2XS + 0.5))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
@@ -859,5 +842,115 @@ mod tests {
             assert_ne!(p.brand, p.brand_hover);
             assert_ne!(p.brand_hover, p.brand_active);
         }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[test]
+    fn theme_sync_and_unified_buttons_expose_native_semantics() {
+        use super::{
+            apple_filled_btn, apple_ghost_btn, apple_icon_btn, apple_pill_chip, apple_primary_btn,
+            apply_suntools_theme, icon_label_btn, inline_error, kbd_chip, status_badge,
+        };
+        use crate::ui_tests::{app, render};
+        use gpui_kit::assets::IconName as LucideIcon;
+        use gpui_kit::component::Disableable as _;
+        use gpui_kit::component::theme::ActiveTheme as _;
+        use gpui_kit::{Context, IntoElement, ParentElement, Render, Role, Styled, Window, div};
+        use gpui_kit::{px, size, test::TestWindowExt};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use suntools_core::ThemeMode;
+
+        struct ButtonBench {
+            clicks: Arc<AtomicUsize>,
+            blocked: Arc<AtomicUsize>,
+        }
+
+        impl Render for ButtonBench {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let p = Palette::of(cx);
+                let clicks = Arc::clone(&self.clicks);
+                let blocked = Arc::clone(&self.blocked);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(apple_primary_btn("bench-primary", "执行").on_click(
+                                move |_, _, _| {
+                                    clicks.fetch_add(1, Ordering::SeqCst);
+                                },
+                            ))
+                            .child(
+                                apple_filled_btn("bench-disabled", "禁用")
+                                    .disabled(true)
+                                    .on_click(move |_, _, _| {
+                                        blocked.fetch_add(1, Ordering::SeqCst);
+                                    }),
+                            )
+                            .child(apple_ghost_btn("bench-ghost", "次要"))
+                            .child(icon_label_btn("bench-icon-label", LucideIcon::Copy, "复制"))
+                            .child(apple_icon_btn("bench-icon", LucideIcon::Trash).tooltip("清空"))
+                            .child(apple_pill_chip("bench-chip", "已选", true, &p))
+                            .child(status_badge("状态", p.brand_text, p.brand_soft))
+                            .child(kbd_chip("↵", &p)),
+                    )
+                    .child(inline_error("格式无效", &p))
+            }
+        }
+
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let mut app = app();
+        app.update(|cx| {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let dark = apply_suntools_theme(mode, cx);
+                let p = Palette::from_dark(dark);
+                let theme = cx.theme();
+                assert_eq!(theme.button, p.fill_secondary);
+                assert_eq!(theme.button_hover, p.fill_secondary_hover);
+                assert_eq!(theme.button_foreground, p.text);
+                assert_eq!(theme.button_primary, p.brand);
+                assert_eq!(theme.button_danger, p.danger);
+                assert_eq!(theme.secondary_foreground, p.text_secondary);
+                assert_eq!(theme.popover, p.surface_raised);
+                assert_eq!(theme.popover_foreground, p.text);
+                assert_eq!(theme.progress_bar, p.brand);
+                assert!(!theme.focus_ring);
+                assert_eq!(theme.ring, p.brand);
+            }
+        });
+
+        let (_, cx) = render(&mut app, |_, _| ButtonBench {
+            clicks: Arc::clone(&clicks),
+            blocked: Arc::clone(&blocked),
+        });
+        cx.simulate_resize(size(px(640.), px(160.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            for (id, expected_label) in [
+                ("bench-primary", "执行"),
+                ("bench-disabled", "禁用"),
+                ("bench-ghost", "次要"),
+                ("bench-icon-label", "复制"),
+                ("bench-icon", "清空"),
+                ("bench-chip", "已选"),
+            ] {
+                let node = w.find(id);
+                assert_eq!(node.role(), Some(Role::Button), "{id} role");
+                assert_eq!(node.label(), Some(expected_label), "{id} label");
+            }
+            assert_eq!(w.find("bench-chip").selected(), Some(true));
+            assert_eq!(w.find("bench-disabled").disabled(), Some(true));
+            w.click("bench-primary", cx);
+            w.click("bench-disabled", cx);
+        });
+        assert_eq!(clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(blocked.load(Ordering::SeqCst), 0);
     }
 }

@@ -110,20 +110,15 @@ impl ScreenshotOverlayView {
             ("size-m", "中", 9., MarkSize::MEDIUM),
             ("size-l", "大", 13., MarkSize::LARGE),
         ];
-        let control = |id: &'static str, tip: &'static str| {
-            with_tip(
-                div()
-                    .id(id)
-                    .size(px(28.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.surface_active)),
-                tip,
-            )
+        let control = |id: &'static str, tip: &'static str, selected: bool| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .aria_selected(selected)
+                .tooltip(tip)
+                .size(px(28.))
+                .p_0()
+                .rounded(px(4.))
         };
         let palette = div()
             .id("shot-palette")
@@ -144,7 +139,7 @@ impl ScreenshotOverlayView {
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(sizes.into_iter().map(|(id, tip, diameter, size)| {
                 let selected = self.mark_size == size;
-                control(id, tip)
+                control(id, tip, selected)
                     .child(div().size(px(diameter)).rounded_full().bg(if selected {
                         rgb(0x07c160)
                     } else {
@@ -154,19 +149,18 @@ impl ScreenshotOverlayView {
                         view.mark_size = size;
                         cx.notify();
                     }))
-                    .test_support()
             }))
             .child(
-                div()
-                    .flex_shrink_0()
+                Separator::vertical()
                     .w(px(1.))
                     .h(px(18.))
                     .mx(px(6.))
-                    .bg(p.border_strong),
+                    .color(p.border_strong),
             )
             .children(COLORS.into_iter().map(|(id, tip, color)| {
-                control(id, tip)
-                    .when(self.color == color, |el| {
+                let selected = self.color == color;
+                control(id, tip, selected)
+                    .when(selected, |el| {
                         el.bg(rgb(0x41444b)).border_1().border_color(rgb(0x61656c))
                     })
                     .child(
@@ -179,7 +173,6 @@ impl ScreenshotOverlayView {
                         view.color = color;
                         cx.notify();
                     }))
-                    .test_support()
             }))
             .test_support();
 

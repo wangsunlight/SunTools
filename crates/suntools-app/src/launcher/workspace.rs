@@ -1,6 +1,9 @@
 use super::*;
 use crate::icons::icon_accent;
-use suntools_plugin::builtin::{TOOLS, ToolRoute};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::separator::Separator;
+use suntools_plugin::builtin::{self, ToolRoute};
 
 #[derive(Clone, Copy)]
 enum ToolSlot {
@@ -15,7 +18,7 @@ enum ToolSlot {
 }
 
 fn record_route_use(route: ToolRoute, cx: &App) {
-    if let Some(spec) = TOOLS.iter().find(|t| t.route == route) {
+    if let Some(spec) = builtin::by_route(route) {
         cx.global::<AppState>()
             .engine
             .record_use(&spec.feature_id());
@@ -448,56 +451,64 @@ impl LauncherView {
                         accent_name: &'static str,
                         badge: Option<String>| {
             let active = active_key == key;
-            let hover_bg = p.surface_hover;
             let (dark_fg, light_fg) = icon_accent(ItemKind::Tool, Some(accent_name));
             let active_tint = Hsla::from(rgb(if p.is_dark { dark_fg } else { light_fg }));
-            div()
-                .id(id)
-                .test_support()
-                .flex()
-                .items_center()
-                .justify_between()
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .accessibility_label(label)
+                .aria_selected(active)
+                .w_full()
                 .h(px(32.))
                 .px(px(10.))
                 .rounded(px(6.))
-                .bg(if active {
-                    p.sidebar_active
-                } else {
-                    Hsla::transparent_black()
-                })
-                .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                .cursor_pointer()
+                .when(active, |el| el.bg(p.sidebar_active))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .child(Icon::new(icon).size(px(15.)).text_color(if active {
-                            active_tint
-                        } else {
-                            p.text_muted
-                        }))
+                        .justify_between()
                         .child(
                             div()
-                                .text_size(px(TEXT_BASE))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active { p.text } else { p.text_secondary })
-                                .child(label),
-                        ),
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(9.))
+                                .child(
+                                    Icon::new(icon).size(px(15.)).flex_shrink_0().text_color(
+                                        if active { active_tint } else { p.text_muted },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(TEXT_BASE))
+                                        .font_weight(if active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { p.text } else { p.text_secondary })
+                                        .child(label),
+                                ),
+                        )
+                        .when_some(badge, |el, b| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .ml(px(4.))
+                                    .font_family(font_mono())
+                                    .text_size(px(10.))
+                                    .text_color(p.text_placeholder)
+                                    .child(b),
+                            )
+                        }),
                 )
-                .when_some(badge, |el, b| {
-                    el.child(
-                        div()
-                            .font_family(font_mono())
-                            .text_size(px(10.))
-                            .text_color(p.text_placeholder)
-                            .child(b),
-                    )
-                })
         };
 
         let section = |title: &'static str, top_mt: f32| {
@@ -551,49 +562,51 @@ impl LauncherView {
                     // Quick return-to-search jump bar
                     .child(
                         div().px(px(10.)).pb(px(8.)).child(
-                            div()
-                                .id("sb-search-jump")
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .h(px(30.))
+                            Button::new("sb-search-jump")
+                                .xsmall()
+                                .accessibility_label("快速搜索")
+                                .tooltip(format!("返回启动器搜索 ({mod_key})"))
+                                .w_full()
+                                .h(px(28.))
                                 .px(px(9.))
                                 .rounded(px(6.))
                                 .bg(p.field_bg)
-                                .border_1()
                                 .border_color(p.border)
-                                .hover({
-                                    let h = p.fill_secondary;
-                                    move |s| s.bg(h)
-                                })
-                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, w, cx| {
                                     this.close_tool(w, cx);
                                     this.search_input.update(cx, |s, cx| s.select_all(w, cx));
                                 }))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.))
+                                        .justify_between()
                                         .child(
-                                            Icon::new(LucideIcon::Search)
-                                                .size(px(13.))
-                                                .text_color(p.text_muted),
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    Icon::new(LucideIcon::Search)
+                                                        .size(px(13.))
+                                                        .text_color(p.text_muted),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(TEXT_XS))
+                                                        .text_color(p.text_muted)
+                                                        .child("快速搜索"),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(TEXT_XS))
-                                                .text_color(p.text_muted)
-                                                .child("快速搜索"),
+                                                .font_family(font_mono())
+                                                .text_size(px(10.))
+                                                .text_color(p.text_placeholder)
+                                                .child(mod_key),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(font_mono())
-                                        .text_size(px(10.))
-                                        .text_color(p.text_placeholder)
-                                        .child(mod_key),
                                 ),
                         ),
                     )
@@ -827,7 +840,7 @@ impl LauncherView {
                     .child(
                         div()
                             .absolute()
-                            .top(px(12.))
+                            .top(px(13.))
                             .right(px(12.))
                             .flex()
                             .items_center()
@@ -835,35 +848,30 @@ impl LauncherView {
                             .occlude()
                             .when(!is_settings, |el| {
                                 el.child(
-                                    div().w(px(1.)).h(px(16.)).mr(px(4.)).bg(p.border_subtle),
+                                    Separator::vertical()
+                                        .w(px(1.))
+                                        .h(px(16.))
+                                        .mr(px(4.))
+                                        .color(p.border_subtle),
                                 )
                                 .child(
-                                    with_tip(
-                                        apple_icon_btn(
-                                            "stage-detach",
-                                            LucideIcon::ExternalLink,
-                                            p,
-                                        ),
-                                        if cfg!(target_os = "macos") {
+                                    apple_icon_btn("stage-detach", LucideIcon::ExternalLink)
+                                        .tooltip(if cfg!(target_os = "macos") {
                                             "独立窗口打开  ⌘⇧O"
                                         } else {
                                             "独立窗口打开  Ctrl+Shift+O"
-                                        },
-                                    )
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.detach_active_tool(w, cx);
-                                    })),
+                                        })
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.detach_active_tool(w, cx);
+                                        })),
                                 )
                             })
                             .child(
-                                with_tip(
-                                    apple_icon_btn("stage-hide", LucideIcon::X, p),
-                                    "隐藏窗口并保留草稿，按 Esc 返回启动器",
-                                )
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.hide_self(false, false, w, cx);
-                                }))
-                                .test_support(),
+                                apple_icon_btn("stage-hide", LucideIcon::X)
+                                    .tooltip("隐藏窗口并保留草稿，按 Esc 返回启动器")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.hide_self(false, false, w, cx);
+                                    })),
                             ),
                     ),
             )

@@ -2,13 +2,14 @@ use crate::hotkeys;
 use crate::icons::render_app_logo_tile;
 use crate::state::AppState;
 use crate::ui::{
-    Palette, RADIUS_ITEM, SPACE_2, SPACE_3, TEXT_2XS, TEXT_BASE, TEXT_MD, TEXT_SM, TEXT_XS,
+    INPUT_H, Palette, RADIUS_ITEM, SPACE_2, SPACE_3, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS,
     apple_pill_chip, apple_primary_btn, font_mono, inline_error, kbd_chip, status_badge,
     surface_card,
 };
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use suntools_core::{AppConfig, HomePreset};
@@ -246,6 +247,7 @@ impl Render for OnboardingView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .gap(px(8.))
                             .child(
                                 div()
@@ -268,6 +270,7 @@ impl Render for OnboardingView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap(px(4.))
                                     .children(launcher_alts.into_iter().enumerate().map(|(i, alt)| {
                                         let active =
@@ -282,7 +285,6 @@ impl Render for OnboardingView {
                                         .on_click(cx.listener(move |t, _, _, cx| {
                                             t.pick_launcher_hotkey(alt, cx);
                                         }))
-                                        .test_support()
                                     })),
                             ),
                     )
@@ -291,6 +293,7 @@ impl Render for OnboardingView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
                             .gap(px(8.))
                             .child(
                                 div()
@@ -313,6 +316,7 @@ impl Render for OnboardingView {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap(px(4.))
                                     .children(shot_alts.into_iter().enumerate().map(|(i, alt)| {
                                         let active =
@@ -327,7 +331,6 @@ impl Render for OnboardingView {
                                         .on_click(cx.listener(move |t, _, _, cx| {
                                             t.pick_screenshot_hotkey(alt, cx);
                                         }))
-                                        .test_support()
                                     })),
                             ),
                     )
@@ -436,12 +439,12 @@ impl Render for OnboardingView {
                             ),
                     )
                     .child(
-                        apple_primary_btn("ob-done", "开始使用", &p)
-                            .px(px(20.))
-                            .h(px(34.))
-                            .text_size(px(TEXT_MD - 0.5))
-                            .on_click(cx.listener(|t, _, _, cx| t.apply_and_finish(cx)))
-                            .test_support(),
+                        apple_primary_btn("ob-done", "开始使用")
+                            .disabled(self.hotkey_conflict.is_some())
+                            .px(px(18.))
+                            .h(px(INPUT_H))
+                            .text_size(px(TEXT_BASE))
+                            .on_click(cx.listener(|t, _, _, cx| t.apply_and_finish(cx))),
                     ),
             )
     }
@@ -458,13 +461,22 @@ impl OnboardingView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.preset == preset;
+        let hover_border = p.border_strong;
+        let hover_bg = p.surface_hover;
+        let focus_border = p.brand;
         div()
             .id(id)
+            .role(Role::RadioButton)
+            .aria_label(title)
+            .aria_selected(active)
+            .focusable()
+            .tab_stop(true)
             .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(3.))
-            .p(px(10.))
+            .gap(px(4.))
+            .p(px(11.))
             .rounded(px(RADIUS_ITEM - 1.))
             .border_1()
             .border_color(if active { p.brand_border } else { p.border })
@@ -474,21 +486,49 @@ impl OnboardingView {
                 p.field_bg
             })
             .cursor_pointer()
+            .when(!active, |el| {
+                el.hover(move |s| s.border_color(hover_border).bg(hover_bg))
+            })
+            .focus_visible(move |s| s.border_color(focus_border))
             .on_click(cx.listener(move |t, _, _, cx| {
                 t.preset = preset;
                 cx.notify();
             }))
+            .on_key_down(cx.listener(move |t, ev: &KeyDownEvent, _, cx| {
+                let k = ev.keystroke.key.as_str();
+                if k == "space" || k == "enter" {
+                    t.preset = preset;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
-                    .text_size(px(TEXT_BASE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text)
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BASE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(title),
+                    )
+                    .when(active, |el| {
+                        el.child(
+                            Icon::new(LucideIcon::Check)
+                                .size(px(14.))
+                                .text_color(p.brand_text),
+                        )
+                    }),
             )
             .child(
                 div()
                     .text_size(px(TEXT_2XS + 0.5))
+                    .line_height(px(16.))
                     .text_color(p.text_muted)
+                    .whitespace_normal()
                     .child(desc),
             )
             .test_support()
@@ -614,6 +654,33 @@ mod tests {
             // Pick an alternative screenshot hotkey -> screenshot startup warning clears too.
             w.click(("ob-s", 1usize), cx);
             assert!(view.read(cx).visible_hotkey_warnings(cx).is_empty());
+        });
+    }
+
+    #[test]
+    fn preset_cards_render_full_wrapped_height_and_switch_selection() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |_, cx| OnboardingView::new(cx));
+        cx.simulate_resize(size(px(680.), px(640.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let dev = w.find("ob-dev");
+            let general = w.find("ob-gen");
+            assert!(dev.visible() && general.visible());
+            assert_eq!(dev.role(), Some(gpui_kit::Role::RadioButton));
+            assert_eq!(general.role(), Some(gpui_kit::Role::RadioButton));
+            assert!(
+                dev.bounds().size.height >= px(52.),
+                "preset card collapsed: {:?}",
+                dev.bounds()
+            );
+            assert!(
+                general.bounds().right() <= px(680.),
+                "preset card overflowed viewport: {:?}",
+                general.bounds()
+            );
+            w.click("ob-gen", cx);
+            assert_eq!(view.read(cx).preset, super::HomePreset::General);
         });
     }
 }

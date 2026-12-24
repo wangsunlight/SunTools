@@ -216,11 +216,11 @@ impl LauncherView {
         self.launch_gen = self.launch_gen.wrapping_add(1);
         let generation = self.launch_gen;
         let engine = cx.global::<AppState>().engine.clone();
-        let item_id = item.id.clone();
-        let plugin_id = item.plugin_id.clone();
+        let item_id = item.id;
+        let plugin_id = item.plugin_id;
         let caller_plugin_id = plugin_id.clone();
-        let feature_code = item.feature_code.clone();
-        let payload = item.payload.clone();
+        let feature_code = item.feature_code;
+        let payload = item.payload;
         let pending = spawn_shell_action(move || {
             engine
                 .execute_plugin(&plugin_id, &feature_code, &payload)
@@ -680,7 +680,7 @@ mod tests {
         let item_id = cx.update(|w, cx| {
             let engine = cx.global::<AppState>().engine.clone();
             let item = engine.search_fast("json").items.remove(0);
-            let id = item.id.clone();
+            let id = item.id;
             let calls_first = calls.clone();
             let calls_second = calls.clone();
             view.update(cx, |v, cx| {

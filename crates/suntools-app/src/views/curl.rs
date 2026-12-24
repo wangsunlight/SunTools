@@ -2,22 +2,26 @@
 use crate::state::copy_text_to_clipboard;
 use crate::state::format_bytes;
 use crate::ui::{
-    Palette, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind, ToastState,
-    apple_field_shell, apple_filled_btn, apple_ghost_btn, apple_icon_btn, apple_pill_chip,
-    apple_primary_btn, apple_tool_header, floating_shadow, font_mono, icon_label_btn, inline_error,
-    readonly_line, render_toast_overlay, status_badge, surface_card, tool_header_h, with_tip,
+    CONTROL_H, INPUT_H, Palette, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS,
+    ToastKind, ToastState, apple_filled_btn, apple_ghost_btn, apple_icon_btn, apple_input,
+    apple_pill_chip, apple_primary_btn, apple_tool_header, floating_shadow, font_mono,
+    icon_label_btn, inline_error, readonly_line, render_toast_overlay, status_badge, surface_card,
 };
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
-    Editor, EditorState, FoldRange, Input, InputEvent, InputState, Paste, Rope,
+    Editor, EditorState, FoldRange, InputEvent, InputState, Paste, Rope,
 };
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ElementExt as _, Icon, Sizable as _};
+use gpui_kit::component::{
+    Disableable as _, Icon, ResizableState, Sizable as _, resizable_panel, v_resizable,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::Cell;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use suntools_plugin::json::format_json;
@@ -35,14 +39,7 @@ const MAX_SOFT_WRAP_BYTES: usize = 256 * 1024;
 const MAX_SOFT_WRAP_LINE_BYTES: usize = 4096;
 const SPLIT_MIN_REQ_H: f32 = 108.0;
 const SPLIT_MIN_RES_H: f32 = 120.0;
-const SPLIT_HANDLE_H: f32 = 7.0;
 const METHOD_SELECT_WIDTH: f32 = 104.0;
-
-struct SplitDrag {
-    start_mouse_y: f32,
-    start_req_h: f32,
-    notified_for_frame: bool,
-}
 
 fn rope_is_blank(rope: &Rope) -> bool {
     rope.chunks().all(|c| c.trim().is_empty())
@@ -298,9 +295,7 @@ pub struct CurlView {
     body_mode: BodyMode,
     body_draft: String,
     body_editor: Option<Entity<EditorState>>,
-    split_req_h: f32,
-    split_container_h: Rc<Cell<f32>>,
-    split_drag: Option<SplitDrag>,
+    split_state: Entity<ResizableState>,
     import_warnings: Vec<String>,
     session: Entity<CurlSession>,
     response_pretty: bool,
@@ -480,7 +475,6 @@ impl CurlView {
                 InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
                     this.send_request(cx);
                 }
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         );
@@ -506,9 +500,7 @@ impl CurlView {
             body_mode: req.body_mode,
             body_draft,
             body_editor,
-            split_req_h: if embedded { 168.0 } else { 240.0 },
-            split_container_h: Rc::new(Cell::new(0.0)),
-            split_drag: None,
+            split_state: cx.new(|_| ResizableState::default()),
             import_warnings,
             session,
             response_pretty,
@@ -1148,11 +1140,9 @@ impl CurlView {
                             KvKind::Form => "curl-empty-add-form",
                         },
                         "添加一行",
-                        p,
                     )
                     .h(px(26.))
-                    .on_click(cx.listener(move |v, _, w, cx| v.add_kv_row(kind, w, cx)))
-                    .test_support(),
+                    .on_click(cx.listener(move |v, _, w, cx| v.add_kv_row(kind, w, cx))),
                 );
         }
 
@@ -1175,77 +1165,42 @@ impl CurlView {
                         Some(
                             div()
                                 .w_full()
-                                .h(px(34.))
+                                .h(px(32.))
                                 .px(px(SPACE_2))
                                 .py(px(3.))
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
-                                    div()
-                                        .id(("curl-kv-en", row_id))
-                                        .test_support()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(16.))
-                                        .rounded(px(4.))
-                                        .flex_shrink_0()
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(if enabled {
-                                            p.brand
-                                        } else {
-                                            p.border_strong
-                                        })
-                                        .bg(if enabled { p.brand } else { p.field_bg })
-                                        .when(enabled, |el| {
-                                            el.child(
-                                                Icon::new(LucideIcon::Check)
-                                                    .size(px(11.))
-                                                    .text_color(rgb(0xFFFFFF)),
-                                            )
-                                        })
+                                    Checkbox::new(("curl-kv-en", row_id))
+                                        .checked(enabled)
+                                        .accessibility_label("启用")
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             v.toggle_kv_row(kind, row_id, w, cx);
                                         })),
                                 )
                                 .child(
-                                    apple_field_shell(&p)
+                                    apple_input(("curl-kv-key", row_id), &row.key, CONTROL_H, &p)
+                                        .xsmall()
                                         .flex_1()
                                         .min_w_0()
-                                        .h(px(28.))
-                                        .px(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .when(!enabled, |el| el.opacity(0.55))
-                                        .child(
-                                            Input::new(&row.key)
-                                                .xsmall()
-                                                .appearance(false)
-                                                .font_family(font_mono()),
-                                        ),
+                                        .px(px(8.))
+                                        .font_family(font_mono())
+                                        .when(!enabled, |el| el.opacity(0.55)),
                                 )
                                 .child(
-                                    apple_field_shell(&p)
+                                    apple_input(("curl-kv-val", row_id), &row.value, CONTROL_H, &p)
+                                        .xsmall()
                                         .flex_1()
                                         .min_w_0()
-                                        .h(px(28.))
-                                        .px(px(6.))
-                                        .flex()
-                                        .items_center()
-                                        .when(!enabled, |el| el.opacity(0.55))
-                                        .child(
-                                            Input::new(&row.value)
-                                                .xsmall()
-                                                .appearance(false)
-                                                .font_family(font_mono()),
-                                        ),
+                                        .px(px(8.))
+                                        .font_family(font_mono())
+                                        .when(!enabled, |el| el.opacity(0.55)),
                                 )
                                 .child(
-                                    apple_icon_btn(("curl-kv-del", row_id), LucideIcon::X, &p)
-                                        .size(px(26.))
-                                        .test_support()
+                                    apple_icon_btn(("curl-kv-del", row_id), LucideIcon::X)
+                                        .size(px(CONTROL_H))
+                                        .accessibility_label("删除行")
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             v.remove_kv_row(kind, row_id, w, cx);
                                         })),
@@ -1305,16 +1260,14 @@ impl CurlView {
 
         let right_actions = match self.req_tab {
             RequestTab::Params => div().flex().items_center().child(
-                icon_label_btn("curl-add-param", LucideIcon::Plus, "添加", p)
+                icon_label_btn("curl-add-param", LucideIcon::Plus, "添加")
                     .h(px(24.))
-                    .on_click(cx.listener(|v, _, w, cx| v.add_kv_row(KvKind::Params, w, cx)))
-                    .test_support(),
+                    .on_click(cx.listener(|v, _, w, cx| v.add_kv_row(KvKind::Params, w, cx))),
             ),
             RequestTab::Headers => div().flex().items_center().child(
-                icon_label_btn("curl-add-header", LucideIcon::Plus, "添加", p)
+                icon_label_btn("curl-add-header", LucideIcon::Plus, "添加")
                     .h(px(24.))
-                    .on_click(cx.listener(|v, _, w, cx| v.add_kv_row(KvKind::Headers, w, cx)))
-                    .test_support(),
+                    .on_click(cx.listener(|v, _, w, cx| v.add_kv_row(KvKind::Headers, w, cx))),
             ),
             RequestTab::Body => {
                 let mut bar = div().flex().items_center().gap(px(4.));
@@ -1326,25 +1279,33 @@ impl CurlView {
                             self.body_mode == mode,
                             p,
                         )
-                        .h(px(22.))
+                        .h(px(24.))
                         .px(px(8.))
-                        .on_click(cx.listener(move |v, _, w, cx| v.switch_body_mode(mode, w, cx)))
-                        .test_support(),
+                        .on_click(cx.listener(move |v, _, w, cx| v.switch_body_mode(mode, w, cx))),
                     );
                 }
                 if self.body_mode == BodyMode::Json {
+                    let body_blank = self
+                        .body_editor
+                        .as_ref()
+                        .is_none_or(|e| rope_is_blank(e.read(cx).text()));
+                    let mod_key = if cfg!(target_os = "macos") {
+                        "⌘"
+                    } else {
+                        "Ctrl"
+                    };
                     bar = bar.child(
-                        apple_ghost_btn("curl-fmt-body", "格式化", p)
+                        apple_ghost_btn("curl-fmt-body", "格式化")
                             .h(px(24.))
-                            .on_click(cx.listener(|v, _, w, cx| v.format_body_json(w, cx)))
-                            .test_support(),
+                            .disabled(body_blank)
+                            .tooltip(format!("格式化 JSON 请求体 ({mod_key}+Shift+F)"))
+                            .on_click(cx.listener(|v, _, w, cx| v.format_body_json(w, cx))),
                     );
                 } else if self.body_mode == BodyMode::FormUrlEncoded {
                     bar = bar.child(
-                        icon_label_btn("curl-add-form", LucideIcon::Plus, "添加", p)
+                        icon_label_btn("curl-add-form", LucideIcon::Plus, "添加")
                             .h(px(24.))
-                            .on_click(cx.listener(|v, _, w, cx| v.add_kv_row(KvKind::Form, w, cx)))
-                            .test_support(),
+                            .on_click(cx.listener(|v, _, w, cx| v.add_kv_row(KvKind::Form, w, cx))),
                     );
                 }
                 bar
@@ -1406,8 +1367,10 @@ impl CurlView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
                         .gap(px(SPACE_2))
-                        .h(px(34.))
+                        .min_h(px(34.))
+                        .py(px(4.))
                         .px(px(SPACE_3))
                         .flex_shrink_0()
                         .border_b_1()
@@ -1476,8 +1439,9 @@ impl CurlView {
                                         .child(field),
                                 )
                                 .child(
-                                    apple_icon_btn(("curl-res-hdr-cp", i), LucideIcon::Copy, &p)
+                                    apple_icon_btn(("curl-res-hdr-cp", i), LucideIcon::Copy)
                                         .size(px(24.))
+                                        .tooltip("复制响应头")
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             let val = field_for_copy.read(cx).text().to_string();
                                             view.copy_text(&val, "已复制响应头", cx);
@@ -1587,27 +1551,24 @@ impl CurlView {
             if has_pretty_json && self.res_tab == ResponseTab::Body {
                 if self.response_pretty {
                     meta_bar = meta_bar.child(
-                        with_tip(
-                            apple_pill_chip(
-                                "curl-fold-toggle",
-                                if self.response_folded {
-                                    "展开"
-                                } else {
-                                    "折叠"
-                                },
-                                self.response_folded,
-                                p,
-                            )
-                            .h(px(22.))
-                            .px(px(8.))
-                            .on_click(cx.listener(|v, _, _, cx| v.toggle_response_fold(cx))),
+                        apple_pill_chip(
+                            "curl-fold-toggle",
                             if self.response_folded {
-                                "一键展开全部 JSON 节点"
+                                "展开"
                             } else {
-                                "一键折叠 JSON 嵌套节点（点击行号旁箭头可逐项展开）"
+                                "折叠"
                             },
+                            self.response_folded,
+                            p,
                         )
-                        .test_support(),
+                        .h(px(24.))
+                        .px(px(8.))
+                        .tooltip(if self.response_folded {
+                            "一键展开全部 JSON 节点"
+                        } else {
+                            "一键折叠 JSON 嵌套节点（点击行号旁箭头可逐项展开）"
+                        })
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_response_fold(cx))),
                     );
                 }
                 meta_bar = meta_bar.child(
@@ -1621,18 +1582,17 @@ impl CurlView {
                         self.response_pretty,
                         p,
                     )
-                    .h(px(22.))
+                    .h(px(24.))
                     .px(px(8.))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.response_pretty = !v.response_pretty;
                         v.response_folded = false;
                         cx.notify();
-                    }))
-                    .test_support(),
+                    })),
                 );
             }
             meta_bar = meta_bar.child(
-                icon_label_btn("curl-copy-res", LucideIcon::Copy, "复制", p)
+                icon_label_btn("curl-copy-res", LucideIcon::Copy, "复制")
                     .h(px(24.))
                     .on_click(cx.listener(|v, _, _, cx| {
                         let copied = match &v.session.read(cx).status {
@@ -1662,8 +1622,7 @@ impl CurlView {
                         if let Some(text) = copied {
                             v.copy_text(&text, "已复制响应内容", cx);
                         }
-                    }))
-                    .test_support(),
+                    })),
             );
         }
 
@@ -1743,8 +1702,10 @@ impl CurlView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .flex_wrap()
                         .gap(px(SPACE_2))
-                        .h(px(34.))
+                        .min_h(px(34.))
+                        .py(px(4.))
                         .px(px(SPACE_3))
                         .flex_shrink_0()
                         .border_b_1()
@@ -1756,132 +1717,104 @@ impl CurlView {
         )
     }
 
-    fn clamp_split_h(&self, raw_h: f32) -> f32 {
-        let container_h = self.split_container_h.get();
-        let max_h = if container_h > SPLIT_MIN_REQ_H + SPLIT_MIN_RES_H + SPLIT_HANDLE_H {
-            container_h - SPLIT_MIN_RES_H - SPLIT_HANDLE_H
-        } else if container_h > 0.0 {
-            SPLIT_MIN_REQ_H
-        } else {
-            raw_h.max(SPLIT_MIN_REQ_H)
-        };
-        raw_h.round().clamp(SPLIT_MIN_REQ_H, max_h)
-    }
+    fn render_method_popover(&self, p: &Palette, cx: &mut Context<Self>) -> Popover {
+        let view = cx.entity().downgrade();
+        let current = self.method;
+        let p_menu = *p;
+        let method_trigger = Button::new("curl-method-btn")
+            .xsmall()
+            .dropdown_caret(true)
+            .accessibility_label("HTTP 方法")
+            .w(px(METHOD_SELECT_WIDTH))
+            .h(px(INPUT_H))
+            .px(px(10.))
+            .rounded(px(6.))
+            .bg(p.surface)
+            .border_color(if self.method_menu_open {
+                p.brand
+            } else {
+                p.border
+            })
+            .font_family(font_mono())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(method_color(current, p))
+            .label(current.as_str());
 
-    fn start_split_drag(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        let start_req_h = self.clamp_split_h(self.split_req_h);
-        self.split_req_h = start_req_h;
-        self.split_drag = Some(SplitDrag {
-            start_mouse_y: f32::from(ev.position.y),
-            start_req_h,
-            notified_for_frame: true,
-        });
-        cx.stop_propagation();
-        cx.notify();
-    }
-
-    fn on_split_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if self.split_drag.is_none() {
-            return;
-        }
-        if ev.pressed_button != Some(MouseButton::Left) {
-            self.finish_split_drag(cx);
-            return;
-        }
-        let (start_req_h, start_mouse_y) = {
-            let drag = self.split_drag.as_ref().unwrap();
-            (drag.start_req_h, drag.start_mouse_y)
-        };
-        let next_h = self.clamp_split_h(start_req_h + (f32::from(ev.position.y) - start_mouse_y));
-        if (next_h - self.split_req_h).abs() < 1.0 {
-            return;
-        }
-        self.split_req_h = next_h;
-        let drag = self.split_drag.as_mut().unwrap();
-        if !drag.notified_for_frame {
-            drag.notified_for_frame = true;
-            cx.notify();
-        }
-    }
-
-    fn finish_split_drag(&mut self, cx: &mut Context<Self>) {
-        if self.split_drag.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn render_method_menu(&self, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let top_offset = tool_header_h(self.embedded) + SPACE_3 + 40.0;
-        let hover_bg = p.surface_hover;
-        div()
-            .id("curl-method-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|v, _, _, cx| {
-                    v.method_menu_open = false;
-                    cx.stop_propagation();
+        Popover::new("curl-method-popover")
+            .anchor(Anchor::TopLeft)
+            .offset(px(4.))
+            .appearance(false)
+            .open(self.method_menu_open)
+            .on_open_change(cx.listener(|v, open: &bool, _, cx| {
+                if v.method_menu_open != *open {
+                    v.method_menu_open = *open;
                     cx.notify();
-                }),
-            )
-            .child(
+                }
+            }))
+            .trigger(method_trigger)
+            .content(move |_, _, cx| {
+                let popover_entity = cx.entity().downgrade();
                 div()
                     .id("curl-method-menu")
                     .test_support()
-                    .absolute()
-                    .top(px(top_offset))
-                    .left(px(SPACE_4))
                     .w(px(METHOD_SELECT_WIDTH))
                     .p(px(4.))
                     .rounded(px(8.))
-                    .bg(p.surface_raised)
+                    .bg(p_menu.surface_raised)
                     .border_1()
-                    .border_color(p.border_strong)
-                    .shadow(floating_shadow(p))
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .border_color(p_menu.border_strong)
+                    .shadow(floating_shadow(&p_menu))
                     .children(HttpMethod::ALL.into_iter().map(|m| {
-                        let active = self.method == m;
-                        div()
-                            .id(("curl-method-opt", m as usize))
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .h(px(28.))
+                        let active = current == m;
+                        let view = view.clone();
+                        let popover_entity = popover_entity.clone();
+                        Button::new(("curl-method-opt", m as usize))
+                            .ghost()
+                            .xsmall()
+                            .role(Role::MenuItem)
+                            .accessibility_label(m.as_str())
+                            .aria_selected(active)
+                            .w_full()
+                            .h(px(CONTROL_H))
                             .px(px(8.))
                             .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if active {
-                                p.row_selected_bg
-                            } else {
-                                Hsla::transparent_black()
+                            .when(active, |el| el.bg(p_menu.row_selected_bg))
+                            .on_click(move |_, window, cx| {
+                                if let Some(v) = view.upgrade() {
+                                    v.update(cx, |v, cx| {
+                                        v.method = m;
+                                        v.method_menu_open = false;
+                                        cx.notify();
+                                    });
+                                }
+                                if let Some(pop) = popover_entity.upgrade() {
+                                    pop.update(cx, |state, cx| state.dismiss(window, cx));
+                                }
                             })
-                            .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.method = m;
-                                v.method_menu_open = false;
-                                cx.notify();
-                            }))
                             .child(
                                 div()
-                                    .font_family(font_mono())
-                                    .text_size(px(TEXT_XS))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(method_color(m, p))
-                                    .child(m.as_str()),
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(font_mono())
+                                            .text_size(px(TEXT_XS))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(method_color(m, &p_menu))
+                                            .child(m.as_str()),
+                                    )
+                                    .when(active, |el| {
+                                        el.child(
+                                            Icon::new(LucideIcon::Check)
+                                                .size(px(12.))
+                                                .text_color(p_menu.brand_text),
+                                        )
+                                    }),
                             )
-                            .when(active, |el| {
-                                el.child(
-                                    Icon::new(LucideIcon::Check)
-                                        .size(px(12.))
-                                        .text_color(p.brand_text),
-                                )
-                            })
-                    })),
-            )
+                    }))
+            })
     }
 }
 
@@ -1903,194 +1836,77 @@ impl Render for CurlView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let loading = self.session.read(cx).is_loading();
-        let url_focused = self.url_input.read(cx).focus_handle(cx).is_focused(window);
+        let url_blank = rope_is_blank(self.url_input.read(cx).text());
+        let is_clean = self.method == HttpMethod::Get
+            && url_blank
+            && self.params.is_empty()
+            && self.headers.is_empty()
+            && self.form_fields.is_empty()
+            && self.body_mode == BodyMode::None
+            && self.body_draft.is_empty()
+            && self.import_warnings.is_empty()
+            && matches!(self.session.read(cx).status, RequestStatus::Idle);
         let mod_key = if cfg!(target_os = "macos") {
             "⌘"
         } else {
             "Ctrl"
         };
 
-        let method_btn = div()
-            .id("curl-method-btn")
-            .test_support()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w(px(METHOD_SELECT_WIDTH))
-            .h(px(36.))
-            .px(px(10.))
-            .flex_shrink_0()
-            .rounded(px(6.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(if self.method_menu_open {
-                p.brand
-            } else {
-                p.border
-            })
-            .hover({
-                let h = p.fill_secondary;
-                move |s| s.bg(h)
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.method_menu_open = !v.method_menu_open;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .font_family(font_mono())
-                    .text_size(px(TEXT_XS))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(method_color(self.method, &p))
-                    .child(self.method.as_str()),
-            )
-            .child(
-                Icon::new(LucideIcon::ChevronDown)
-                    .size(px(13.))
-                    .text_color(p.text_muted),
-            );
+        let method_btn = self.render_method_popover(&p, cx);
 
-        let url_field = apple_field_shell(&p)
-            .flex()
+        let url_field = apple_input("curl-url-input", &self.url_input, INPUT_H, &p)
+            .aria_label("请求 URL")
+            .cleanable(true)
             .flex_1()
             .min_w_0()
-            .items_center()
-            .h(px(36.))
-            .px(px(10.))
-            .when(url_focused, |el| el.border_color(p.brand))
-            .child(
-                Input::new(&self.url_input)
-                    .aria_label("请求 URL")
-                    .small()
-                    .appearance(false)
-                    .cleanable(true)
-                    .font_family(font_mono()),
-            );
+            .font_family(font_mono());
 
         let send_btn: AnyElement = if loading {
-            div()
-                .id("curl-cancel")
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.))
-                .w(px(86.))
-                .h(px(36.))
-                .flex_shrink_0()
+            Button::new("curl-cancel")
+                .danger()
+                .outline()
+                .xsmall()
+                .icon(LucideIcon::Square)
+                .label("取消")
+                .w(px(80.))
+                .h(px(INPUT_H))
                 .rounded(px(6.))
-                .bg(p.danger_soft)
-                .border_1()
-                .border_color(p.danger.opacity(0.4))
-                .cursor_pointer()
-                .text_size(px(TEXT_SM))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.danger)
                 .on_click(cx.listener(|v, _, _, cx| v.cancel_request(cx)))
-                .child(
-                    Icon::new(LucideIcon::Square)
-                        .size(px(12.))
-                        .text_color(p.danger),
-                )
-                .child("取消")
-                .test_support()
                 .into_any_element()
         } else {
-            with_tip(
-                apple_primary_btn("curl-send", "发送", &p)
-                    .w(px(86.))
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|v, _, _, cx| v.send_request(cx))),
-                format!("发送请求 ({mod_key}+Enter)"),
-            )
-            .test_support()
-            .into_any_element()
+            apple_primary_btn("curl-send", "发送")
+                .w(px(80.))
+                .h(px(INPUT_H))
+                .tooltip(format!("发送请求 ({mod_key}+Enter)"))
+                .on_click(cx.listener(|v, _, _, cx| v.send_request(cx)))
+                .into_any_element()
         };
 
         let show_response = !matches!(self.session.read(cx).status, RequestStatus::Idle);
-        if let Some(drag) = self.split_drag.as_mut() {
-            drag.notified_for_frame = false;
-        }
-        let dragging_split = self.split_drag.is_some();
         let request_card = self.render_request_card(&p, cx);
         let split_card = if show_response {
             let response_card = self.render_response_card(&p, window, cx);
-            let req_h = self.clamp_split_h(self.split_req_h);
-            let container_h = Rc::clone(&self.split_container_h);
-            let divider_line = if dragging_split { p.brand } else { p.border };
-            let pill_bg = if dragging_split {
-                p.brand
-            } else {
-                p.text_muted
-            };
-            let handle_hover = p.surface_hover;
+            let default_req_h = if self.embedded { 168.0 } else { 240.0 };
             surface_card(&p)
                 .p_0()
                 .overflow_hidden()
                 .flex_1()
                 .min_h_0()
-                .on_prepaint(move |bounds, _, _| {
-                    container_h.set(f32::from(bounds.size.height));
-                })
                 .child(
-                    div()
-                        .w_full()
-                        .h(px(req_h))
-                        .min_h(px(SPLIT_MIN_REQ_H))
-                        .flex_shrink(1.0)
-                        .overflow_hidden()
-                        .child(request_card),
-                )
-                .child(
-                    div()
-                        .id("curl-split-handle")
-                        .test_support()
-                        .group("curl-split-handle")
-                        .relative()
-                        .w_full()
-                        .h(px(SPLIT_HANDLE_H))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_row_resize()
-                        .when(!dragging_split, |el| el.hover(move |s| s.bg(handle_hover)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                this.start_split_drag(ev, cx);
-                            }),
+                    v_resizable("curl-split")
+                        .with_state(&self.split_state)
+                        .child(
+                            resizable_panel()
+                                .size(px(default_req_h))
+                                .size_range(px(SPLIT_MIN_REQ_H)..Pixels::MAX)
+                                .child(div().size_full().overflow_hidden().child(request_card)),
                         )
                         .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .h(px(1.))
-                                .bg(divider_line),
-                        )
-                        .child(
-                            div()
-                                .h(px(3.))
-                                .w(px(if dragging_split { 48. } else { 32. }))
-                                .rounded_full()
-                                .bg(pill_bg)
-                                .opacity(if dragging_split { 0.9 } else { 0.28 })
-                                .when(!dragging_split, |el| {
-                                    el.group_hover("curl-split-handle", |s| {
-                                        s.w(px(40.)).opacity(0.65)
-                                    })
-                                }),
+                            resizable_panel()
+                                .size_range(px(SPLIT_MIN_RES_H)..Pixels::MAX)
+                                .child(div().size_full().overflow_hidden().child(response_card)),
                         ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex_1()
-                        .min_h(px(SPLIT_MIN_RES_H))
-                        .overflow_hidden()
-                        .child(response_card),
                 )
         } else {
             self.ensure_response_fields(window, cx);
@@ -2102,46 +1918,11 @@ impl Render for CurlView {
                 .child(request_card)
         };
 
-        let split_view = cx.entity().downgrade();
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .when(show_response, |el| {
-                // Window-wide listeners keep drag tracking smooth even if the pointer moves
-                // outside CurlView or over the occluding drag-capture overlay.
-                let view = split_view;
-                el.child(div().absolute().size_0().child(canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _| {
-                        let view_move = view.clone();
-                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
-                            if !phase.bubble() {
-                                return;
-                            }
-                            if let Some(entity) = view_move.upgrade() {
-                                if entity.read(cx).split_drag.is_none() {
-                                    return;
-                                }
-                                entity.update(cx, |this, cx| this.on_split_mouse_move(ev, cx));
-                            }
-                        });
-                        let view_up = view.clone();
-                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
-                            if !phase.bubble() || ev.button != MouseButton::Left {
-                                return;
-                            }
-                            if let Some(entity) = view_up.upgrade() {
-                                if entity.read(cx).split_drag.is_none() {
-                                    return;
-                                }
-                                entity.update(cx, |this, cx| this.finish_split_drag(cx));
-                            }
-                        });
-                    },
-                )))
-            })
             .capture_action(cx.listener(|this, _: &Paste, window, cx| {
                 let url = this.url_input.read(cx);
                 if url.is_composing() || !url.focus_handle(cx).is_focused(window) {
@@ -2159,7 +1940,7 @@ impl Render for CurlView {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.is_composing(cx) {
                     return;
                 }
@@ -2174,6 +1955,15 @@ impl Render for CurlView {
                     if !this.session.read(cx).is_loading() {
                         this.send_request(cx);
                     }
+                    cx.stop_propagation();
+                } else if ev.keystroke.modifiers.secondary(cx)
+                    && ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.alt
+                    && key.eq_ignore_ascii_case("f")
+                    && this.req_tab == RequestTab::Body
+                    && this.body_mode == BodyMode::Json
+                {
+                    this.format_body_json(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -2193,35 +1983,27 @@ impl Render for CurlView {
                             .gap(px(4.))
                             .occlude()
                             .child(
-                                with_tip(
-                                    icon_label_btn(
-                                        "curl-import",
-                                        LucideIcon::ClipboardPaste,
-                                        "导入 cURL",
-                                        &p,
-                                    ),
-                                    "从剪贴板解析 curl 命令并填充表单",
+                                icon_label_btn(
+                                    "curl-import",
+                                    LucideIcon::ClipboardPaste,
+                                    "导入 cURL",
                                 )
-                                .test_support()
+                                .tooltip("从剪贴板解析 curl 命令并填充表单")
                                 .on_click(
                                     cx.listener(|v, _, w, cx| v.import_from_clipboard(w, cx)),
                                 ),
                             )
                             .child(
-                                with_tip(
-                                    icon_label_btn("curl-copy", LucideIcon::Copy, "复制 cURL", &p),
-                                    "将当前请求导出为 curl 命令",
-                                )
-                                .test_support()
-                                .on_click(cx.listener(|v, _, _, cx| v.copy_as_curl(cx))),
+                                icon_label_btn("curl-copy", LucideIcon::Copy, "复制 cURL")
+                                    .disabled(url_blank)
+                                    .tooltip("将当前请求导出为 curl 命令")
+                                    .on_click(cx.listener(|v, _, _, cx| v.copy_as_curl(cx))),
                             )
                             .child(
-                                with_tip(
-                                    apple_icon_btn("curl-reset", LucideIcon::Trash, &p),
-                                    "重置请求",
-                                )
-                                .test_support()
-                                .on_click(cx.listener(|v, _, w, cx| v.reset_all(w, cx))),
+                                apple_icon_btn("curl-reset", LucideIcon::Trash)
+                                    .disabled(is_clean)
+                                    .tooltip("重置请求")
+                                    .on_click(cx.listener(|v, _, w, cx| v.reset_all(w, cx))),
                             ),
                     ),
             )
@@ -2247,55 +2029,23 @@ impl Render for CurlView {
                     .when(!self.import_warnings.is_empty(), |el| {
                         let summary = self.import_warnings.join("；");
                         el.child(
-                            div()
-                                .id("curl-import-warn")
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(SPACE_2))
-                                .px(px(SPACE_3))
-                                .py(px(5.))
+                            Alert::warning("curl-import-warn", summary)
+                                .banner()
+                                .xsmall()
                                 .flex_shrink_0()
                                 .rounded(px(6.))
+                                .border_0()
                                 .bg(p.warning_soft)
-                                .text_size(px(TEXT_2XS + 0.5))
                                 .text_color(p.warning)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(summary),
-                                )
-                                .child(
-                                    apple_icon_btn("curl-warn-close", LucideIcon::X, &p)
-                                        .size(px(20.))
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.import_warnings.clear();
-                                            cx.notify();
-                                        })),
-                                ),
+                                .text_size(px(TEXT_2XS + 0.5))
+                                .on_close(cx.listener(|v, _, _, cx| {
+                                    v.import_warnings.clear();
+                                    cx.notify();
+                                })),
                         )
                     })
                     .child(split_card),
             )
-            .when(dragging_split, |el| {
-                // Lock the vertical resize cursor and block hit-testing on underlying
-                // Editors/Inputs/TabBars while dragging.
-                el.child(
-                    div()
-                        .id("curl-split-drag-capture")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .cursor_row_resize(),
-                )
-            })
-            .when(self.method_menu_open, |el| {
-                el.child(self.render_method_menu(&p, cx))
-            })
             .when_some(self.toast.active(), |el, t| {
                 el.child(render_toast_overlay(t, 58.0, &p))
             })
@@ -2612,7 +2362,7 @@ mod tests {
             w.render_frame(cx);
             let req = w.find("curl-req-pane").bounds();
             let res = w.find("curl-res-pane").bounds();
-            let handle = w.find("curl-split-handle").bounds();
+            let handle = w.find(("resizable-handle", 0usize)).bounds();
             assert!(req.size.height < full_req_height - px(150.));
             (req.size.height, res.size.height, handle.center())
         });
@@ -2796,10 +2546,70 @@ mod tests {
         cx.update(|w, cx| {
             w.render_frame(cx);
             assert!(view.read(cx).method_menu_open);
+            assert_eq!(
+                w.find("curl-method-btn").role(),
+                Some(gpui_kit::Role::Button)
+            );
             w.click(("curl-method-opt", HttpMethod::Post as usize), cx);
             w.render_frame(cx);
             assert!(!view.read(cx).method_menu_open);
             assert_eq!(view.read(cx).method, HttpMethod::Post);
+        });
+        // Escape dismisses an open method popover.
+        cx.simulate_click(btn_bounds.center(), Default::default());
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(view.read(cx).method_menu_open);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(!view.read(cx).method_menu_open);
+            assert!(w.try_find("curl-method-menu").is_none());
+        });
+    }
+
+    #[test]
+    fn import_warning_alert_dismisses_and_json_body_shortcut_formats() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| {
+            let session = cx.new(|_| CurlSession::new(mock_ok_exec));
+            CurlView::build(
+                CurlRequest {
+                    method: HttpMethod::Post,
+                    url: "https://api.example.com/v1/items".into(),
+                    body_mode: BodyMode::Json,
+                    body: r#"{"a":1,"b":2}"#.into(),
+                    ..Default::default()
+                },
+                vec!["忽略了不支持的参数 --compressed".into()],
+                RequestTab::Body,
+                ResponseTab::Body,
+                true,
+                session,
+                true,
+                w,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(752.), px(540.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let close_btn = w.within("curl-import-warn").find("close");
+            assert!(close_btn.visible() && close_btn.bounds().size.height > px(12.));
+            w.within("curl-import-warn").click("close", cx);
+            w.render_frame(cx);
+            assert!(view.read(cx).import_warnings.is_empty());
+            assert!(w.try_find("close").is_none());
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-f"
+        } else {
+            "ctrl-shift-f"
+        });
+        cx.update(|_, cx| {
+            let body = view.read(cx).current_body_text(cx);
+            assert!(body.contains('\n'), "expected formatted JSON body: {body}");
         });
     }
 }

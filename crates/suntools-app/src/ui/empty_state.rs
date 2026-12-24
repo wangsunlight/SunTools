@@ -3,14 +3,11 @@ use crate::ui::{
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum EmptyStateKind {
-    FirstUse,
-    NoResults,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EmptyStateSize {
@@ -25,7 +22,6 @@ pub enum EmptyStateSize {
 /// - State-based title, optional 1-line description (Page only), up to 2 verb buttons
 /// - Structure: icon -> title -> description -> actions
 pub struct EmptyState {
-    kind: EmptyStateKind,
     size: EmptyStateSize,
     icon: LucideIcon,
     title: SharedString,
@@ -34,14 +30,8 @@ pub struct EmptyState {
 }
 
 impl EmptyState {
-    pub fn new(
-        kind: EmptyStateKind,
-        size: EmptyStateSize,
-        icon: LucideIcon,
-        title: impl Into<SharedString>,
-    ) -> Self {
+    pub fn new(size: EmptyStateSize, icon: LucideIcon, title: impl Into<SharedString>) -> Self {
         Self {
-            kind,
             size,
             icon,
             title: title.into(),
@@ -62,13 +52,9 @@ impl EmptyState {
         self
     }
 
-    pub fn render(self, p: &Palette) -> Div {
-        // Empty states are never alarming: both kinds use the quiet slate tile (Tip 022).
-        let (icon_fg, icon_bg) = match self.kind {
-            EmptyStateKind::FirstUse | EmptyStateKind::NoResults => {
-                (p.quiet_slate, p.quiet_slate_soft)
-            }
-        };
+    pub fn render(self, p: &Palette) -> AnyElement {
+        // Empty states are never alarming: always use the quiet slate tile (Tip 022).
+        let (icon_fg, icon_bg) = (p.quiet_slate, p.quiet_slate_soft);
 
         match self.size {
             EmptyStateSize::Row => div()
@@ -96,64 +82,56 @@ impl EmptyState {
                             .gap(px(SPACE_2))
                             .children(self.actions),
                     )
-                }),
+                })
+                .into_any_element(),
 
-            EmptyStateSize::Page => div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .px(px(SPACE_4))
-                .pb(px(32.))
-                .gap(px(SPACE_3))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(48.))
-                        .rounded(px(RADIUS_PANEL))
-                        .bg(icon_bg)
-                        .border_1()
-                        .border_color(icon_fg.opacity(0.20))
-                        .child(Icon::new(self.icon).size(px(22.)).text_color(icon_fg)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(SPACE_1))
-                        .max_w(px(300.))
-                        .child(
-                            div()
-                                .text_size(px(TEXT_MD))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .text_center()
-                                .child(self.title),
-                        )
-                        .when_some(self.description, |el, desc| {
-                            el.child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .text_color(p.text_muted)
-                                    .text_center()
-                                    .child(desc),
-                            )
-                        }),
-                )
-                .when(!self.actions.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_2))
-                            .mt(px(SPACE_1))
-                            .children(self.actions),
+            EmptyStateSize::Page => {
+                let mut header = EmptyHeader::new()
+                    .max_w(px(300.))
+                    .gap(px(SPACE_1))
+                    .media(
+                        EmptyMedia::new()
+                            .with_variant(EmptyMediaVariant::Icon)
+                            .size(px(48.))
+                            .rounded(px(RADIUS_PANEL))
+                            .bg(icon_bg)
+                            .border_1()
+                            .border_color(icon_fg.opacity(0.20))
+                            .child(Icon::new(self.icon).size(px(22.)).text_color(icon_fg)),
                     )
-                }),
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(px(TEXT_MD))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(self.title),
+                    );
+                if let Some(desc) = self.description {
+                    header = header.description(
+                        EmptyDescription::new()
+                            .text_size(px(TEXT_SM))
+                            .text_color(p.text_muted)
+                            .child(desc),
+                    );
+                }
+                Empty::new()
+                    .size_full()
+                    .px(px(SPACE_4))
+                    .pb(px(32.))
+                    .gap(px(SPACE_3))
+                    .header(header)
+                    .when(!self.actions.is_empty(), |el| {
+                        el.content(
+                            EmptyContent::new()
+                                .flex_row()
+                                .justify_center()
+                                .gap(px(SPACE_2))
+                                .mt(px(SPACE_1))
+                                .children(self.actions),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
     }
 }

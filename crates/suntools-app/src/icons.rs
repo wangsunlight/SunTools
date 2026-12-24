@@ -7,7 +7,7 @@ use suntools_plugin::ItemKind;
 
 pub(crate) const SMALL_ICON_PNG: &[u8] = include_bytes!("../../../assets/tray.png");
 
-pub fn resolve_icon(name: Option<&str>) -> LucideIcon {
+fn resolve_icon(name: Option<&str>) -> LucideIcon {
     match name.unwrap_or("sparkles") {
         "braces" => LucideIcon::Braces,
         "scissors" => LucideIcon::Scissors,
@@ -57,7 +57,7 @@ pub fn icon_accent(kind: ItemKind, icon_name: Option<&str>) -> (u32, u32) {
 }
 
 /// Renders a crisp flat-tinted icon badge (no glossy gradients or muddy drop shadows).
-pub fn render_tinted_badge(size_px: f32, accent_hex: u32, icon: LucideIcon, is_dark: bool) -> Div {
+fn render_tinted_badge(size_px: f32, accent_hex: u32, icon: LucideIcon, is_dark: bool) -> Div {
     let radius = (size_px * 0.24).clamp(5.0, 10.0).round();
     let icon_sz = (size_px * 0.50).round();
     let tint: Hsla = rgb(accent_hex).into();

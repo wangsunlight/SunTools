@@ -324,10 +324,6 @@ pub fn by_cli_name(name: &str) -> Option<&'static ToolSpec> {
         .find(|t| t.cli_names.iter().any(|alias| *alias == lower))
 }
 
-pub fn by_ipc_byte(byte: u8) -> Option<&'static ToolSpec> {
-    TOOLS.iter().find(|t| t.ipc_byte == Some(byte))
-}
-
 pub fn pinned(key: &str) -> Option<&'static ToolSpec> {
     let short = key.strip_prefix("tool:")?;
     TOOLS.iter().find(|t| t.key == short)

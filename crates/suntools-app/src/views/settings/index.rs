@@ -50,6 +50,7 @@ impl SettingsView {
                     .child(with_tip(
                         div()
                             .id(("app-root", i))
+                            .flex_1()
                             .min_w_0()
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -60,13 +61,11 @@ impl SettingsView {
                         path,
                     ))
                     .child(
-                        with_tip(
-                            apple_icon_btn(("rm-appdir", i), LucideIcon::X, p),
-                            "从搜索范围移除",
-                        )
-                        .on_click(cx.listener(move |t, _, _, cx| {
-                            t.edit(cx, |cfg| cfg.extra_app_dirs.retain(|item| item != &dir));
-                        })),
+                        apple_icon_btn(("rm-appdir", i), LucideIcon::X)
+                            .tooltip("从搜索范围移除")
+                            .on_click(cx.listener(move |t, _, _, cx| {
+                                t.edit(cx, |cfg| cfg.extra_app_dirs.retain(|item| item != &dir));
+                            })),
                     )
             }))
     }
@@ -83,20 +82,17 @@ impl SettingsView {
             .items_center()
             .gap(px(SPACE_2))
             .child(
-                apple_ghost_btn("rescan-apps", "重新扫描", p)
-                    .on_click(cx.listener(
-                        |t, _, _, cx| match cx.global::<AppState>().rescan_apps() {
-                            Ok(()) => t.show_toast(ToastKind::Info, "正在扫描应用", cx),
-                            Err(err) => t.show_toast(ToastKind::Error, err, cx),
-                        },
-                    ))
-                    .test_support(),
+                apple_ghost_btn("rescan-apps", "重新扫描").on_click(cx.listener(|t, _, _, cx| {
+                    match cx.global::<AppState>().rescan_apps() {
+                        Ok(()) => t.show_toast(ToastKind::Info, "正在扫描应用", cx),
+                        Err(err) => t.show_toast(ToastKind::Error, err, cx),
+                    }
+                })),
             )
             .child(
-                apple_filled_btn("add-app-dir", "添加应用目录", p)
-                    .when(self.picking, |el| el.opacity(0.6).cursor_default())
-                    .on_click(cx.listener(|t, _, w, cx| t.pick_app_folder(w, cx)))
-                    .test_support(),
+                apple_filled_btn("add-app-dir", "添加应用目录")
+                    .loading(self.picking)
+                    .on_click(cx.listener(|t, _, w, cx| t.pick_app_folder(w, cx))),
             );
         surface_card(p)
             .px(px(14.))
@@ -126,20 +122,20 @@ impl SettingsView {
             .gap(px(SPACE_1))
             .children(folders.into_iter().map(|(id, label, dir)| {
                 let path = dir.to_string_lossy().to_string();
-                with_tip(apple_ghost_btn(id, label, p), path.clone())
-                    .on_click(cx.listener(move |t, _, _, cx| {
+                apple_ghost_btn(id, label)
+                    .tooltip(path.clone())
+                    .on_click(cx.listener(move |_, _, _, cx| {
                         let path = path.clone();
-                        t.run_external_action(
+                        Self::run_external_action(
                             "无法打开目录",
                             move || suntools_platform::open_target(&path),
                             cx,
                         );
                     }))
-                    .test_support()
             }))
             .child(
-                apple_ghost_btn("copy-diag", "复制诊断信息", p)
-                    .on_click(cx.listener(|t, _, _, cx| {
+                apple_ghost_btn("copy-diag", "复制诊断信息").on_click(cx.listener(
+                    |t, _, _, cx| {
                         let summary = cx.global::<AppState>().diagnostics_summary();
                         match copy_text_to_clipboard(&summary) {
                             Ok(()) => t.show_toast(ToastKind::Success, "已复制诊断信息", cx),
@@ -147,8 +143,8 @@ impl SettingsView {
                                 t.show_toast(ToastKind::Error, format!("复制失败：{err}"), cx)
                             }
                         }
-                    }))
-                    .test_support(),
+                    },
+                )),
             );
         Self::setting_row(LucideIcon::Info, "诊断", controls, p).flex_wrap()
     }

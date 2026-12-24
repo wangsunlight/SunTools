@@ -7,15 +7,17 @@ use crate::state::{
     AppEvent, AppState, copy_text_to_clipboard, run_embedded_dialog, spawn_shell_action,
 };
 use crate::ui::{
-    EMBEDDED_HEADER_PR_NO_DETACH, Palette, RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    TEXT_BASE, TEXT_MD, TEXT_XS, ToastKind, ToastState, apple_filled_btn, apple_ghost_btn,
+    CONTROL_H, EMBEDDED_HEADER_PR_NO_DETACH, Palette, RADIUS_ITEM, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, TEXT_BASE, TEXT_MD, TEXT_XS, ToastKind, ToastState, apple_filled_btn, apple_ghost_btn,
     apple_icon_btn, apple_pill_chip, apple_tool_header_pr, font_mono, font_sans, inline_error,
     render_toast_overlay, section_label, status_badge, surface_card, with_tip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use suntools_core::{AppConfig, HomePreset, ThemeMode};
@@ -94,7 +96,6 @@ impl SettingsView {
     }
 
     fn run_external_action(
-        &self,
         failure: &'static str,
         action: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
         cx: &mut Context<Self>,
@@ -184,20 +185,16 @@ impl SettingsView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let dec = apple_icon_btn((id, 0usize), LucideIcon::Minus, p)
-            .size(px(26.))
-            .when(can_dec, |el| {
-                el.on_click(cx.listener(move |t, _, _, cx| on_dec(t, cx)))
-            })
-            .when(!can_dec, |el| el.opacity(0.38).cursor_default())
-            .test_support();
-        let inc = apple_icon_btn((id, 1usize), LucideIcon::Plus, p)
-            .size(px(26.))
-            .when(can_inc, |el| {
-                el.on_click(cx.listener(move |t, _, _, cx| on_inc(t, cx)))
-            })
-            .when(!can_inc, |el| el.opacity(0.38).cursor_default())
-            .test_support();
+        let dec = apple_icon_btn((id, 0usize), LucideIcon::Minus)
+            .size(px(CONTROL_H))
+            .tooltip("减小")
+            .disabled(!can_dec)
+            .on_click(cx.listener(move |t, _, _, cx| on_dec(t, cx)));
+        let inc = apple_icon_btn((id, 1usize), LucideIcon::Plus)
+            .size(px(CONTROL_H))
+            .tooltip("增大")
+            .disabled(!can_inc)
+            .on_click(cx.listener(move |t, _, _, cx| on_inc(t, cx)));
         div()
             .flex()
             .items_center()
@@ -206,7 +203,7 @@ impl SettingsView {
             .child(
                 div()
                     .min_w(px(64.))
-                    .h(px(26.))
+                    .h(px(CONTROL_H))
                     .px(px(SPACE_2))
                     .flex()
                     .items_center()
@@ -249,8 +246,11 @@ impl SettingsView {
             .child(control)
     }
 
-    fn inset_divider(p: &Palette) -> Div {
-        div().h(px(1.)).ml(px(36.)).bg(p.border_subtle)
+    fn inset_divider(p: &Palette) -> Separator {
+        Separator::horizontal()
+            .h(px(1.))
+            .ml(px(36.))
+            .color(p.border_subtle)
     }
 }
 
@@ -272,12 +272,13 @@ impl Render for SettingsView {
             .gap(px(SPACE_4))
             .when_some(cfg.recovery_notice.clone(), |el, notice| {
                 el.child(
-                    div()
-                        .bg(p.warning_soft)
-                        .text_color(p.warning)
-                        .p(px(10.))
+                    Alert::warning("settings-recovery-notice", notice)
+                        .banner()
+                        .xsmall()
                         .rounded(px(8.))
-                        .child(notice),
+                        .border_0()
+                        .bg(p.warning_soft)
+                        .text_color(p.warning),
                 )
             })
             .child(self.general_section(&cfg, &p, cx))
@@ -349,15 +350,14 @@ impl Render for SettingsView {
                             .visible_badge(cfg.skipped_version.as_deref()),
                         |el, label| {
                             el.child(
-                                apple_ghost_btn("settings-update", label, &p)
+                                apple_ghost_btn("settings-update", label)
                                     .occlude()
                                     .text_color(p.brand_text)
                                     .on_click(
                                         cx.listener(|view, _, _, cx| {
                                             view.reveal_update_section(cx)
                                         }),
-                                    )
-                                    .test_support(),
+                                    ),
                             )
                         },
                     ),

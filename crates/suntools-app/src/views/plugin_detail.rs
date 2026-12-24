@@ -4,9 +4,10 @@
 use crate::state::copy_text_to_clipboard;
 use crate::ui::{
     Palette, RADIUS_ITEM, SPACE_3, SPACE_4, TEXT_MD, TEXT_SM, ToastKind, ToastState,
-    apple_filled_btn, apple_tool_header, font_mono, readonly_output, render_toast_overlay,
+    apple_tool_header, font_mono, icon_label_btn, readonly_output, render_toast_overlay,
 };
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -69,6 +70,7 @@ impl Render for PluginDetailView {
             .copy_text
             .clone()
             .unwrap_or_else(|| self.content.clone());
+        let copy_empty = copy_payload.is_empty();
         div()
             .id("plugin-detail-view")
             .track_focus(&self.focus_handle)
@@ -80,6 +82,8 @@ impl Render for PluginDetailView {
                 apple_tool_header(self.embedded, &p)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(TEXT_MD))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
@@ -87,7 +91,8 @@ impl Render for PluginDetailView {
                             .child(self.title.clone()),
                     )
                     .child(
-                        apple_filled_btn("plugin-detail-copy", "复制结果", &p)
+                        icon_label_btn("plugin-detail-copy", LucideIcon::Copy, "复制结果")
+                            .disabled(copy_empty)
                             .occlude()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| match copy_text_to_clipboard(&copy_payload) {
@@ -104,8 +109,7 @@ impl Render for PluginDetailView {
                                         |v| &mut v.toast,
                                     ),
                                 },
-                            ))
-                            .test_support(),
+                            )),
                     ),
             )
             .child(

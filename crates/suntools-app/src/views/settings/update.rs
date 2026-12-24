@@ -5,8 +5,8 @@ use crate::updater::{
     CURRENT_VERSION, InstallPreparation, RELEASES_PAGE_URL, UpdateStatus, open_https_url,
     prepare_installer_launch,
 };
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
-use std::time::Duration;
 
 impl SettingsView {
     pub(super) fn update_section(
@@ -36,10 +36,9 @@ impl SettingsView {
                     .child(Self::releases_link_btn(
                         "btn-releases",
                         RELEASES_PAGE_URL,
-                        p,
                         cx,
                     ))
-                    .child(Self::check_update_btn("btn-check-update", "检查更新", p)),
+                    .child(Self::check_update_btn("btn-check-update", "检查更新")),
                 None,
             ),
             UpdateStatus::Checking => (
@@ -60,10 +59,9 @@ impl SettingsView {
                     .child(Self::releases_link_btn(
                         "btn-releases",
                         RELEASES_PAGE_URL,
-                        p,
                         cx,
                     ))
-                    .child(Self::check_update_btn("btn-check-update", "重新检查", p)),
+                    .child(Self::check_update_btn("btn-check-update", "重新检查")),
                 None,
             ),
             UpdateStatus::Available(info) => {
@@ -89,32 +87,29 @@ impl SettingsView {
                     skipped_handled_inline = true;
                     row_controls = row_controls
                         .child(status_badge("已跳过", p.text_muted, p.fill_secondary))
-                        .child(
-                            apple_ghost_btn("btn-unskip-update", "取消跳过", p)
-                                .on_click(cx.listener(|t, _, _, cx| {
-                                    t.edit(cx, |cfg| cfg.skipped_version = None);
-                                }))
-                                .test_support(),
-                        );
+                        .child(apple_ghost_btn("btn-unskip-update", "取消跳过").on_click(
+                            cx.listener(|t, _, _, cx| {
+                                t.edit(cx, |cfg| cfg.skipped_version = None);
+                            }),
+                        ));
                 } else {
-                    row_controls = row_controls.child(
-                        apple_ghost_btn("btn-skip-update", "跳过", p)
-                            .on_click(cx.listener(move |t, _, _, cx| {
+                    row_controls =
+                        row_controls.child(apple_ghost_btn("btn-skip-update", "跳过").on_click(
+                            cx.listener(move |t, _, _, cx| {
                                 let v = skip_ver.clone();
                                 t.edit(cx, |cfg| cfg.skipped_version = Some(v));
-                            }))
-                            .test_support(),
-                    );
+                            }),
+                        ));
                 }
                 row_controls = row_controls
-                    .child(Self::recheck_update_btn("btn-recheck-update", p))
-                    .child(Self::releases_link_btn("btn-releases", &html_url, p, cx));
+                    .child(Self::recheck_update_btn("btn-recheck-update"))
+                    .child(Self::releases_link_btn("btn-releases", &html_url, cx));
                 if info.checksums_url.is_none() {
                     summary.push_str(" · 缺少校验文件，已停用应用内下载");
                 } else if info.asset.is_some() {
                     row_controls = row_controls.child(
-                        apple_primary_btn("btn-download-update", "下载更新", p)
-                            .on_click(cx.listener(move |t, _, _, cx| {
+                        apple_primary_btn("btn-download-update", "下载更新").on_click(cx.listener(
+                            move |t, _, _, cx| {
                                 if cx.global::<AppState>().config().skipped_version.as_deref()
                                     == Some(info_dl.version.as_str())
                                 {
@@ -124,22 +119,22 @@ impl SettingsView {
                                 let dir = st.paths.cache_dir.join("updates");
                                 st.updater
                                     .download(info_dl.clone(), dir, st.events_tx.clone());
-                            }))
-                            .test_support(),
+                            },
+                        )),
                     );
                 } else {
                     let dl_page = info.html_url.clone();
                     row_controls = row_controls.child(
-                        apple_primary_btn("btn-open-download", "前往下载", p).on_click(
-                            cx.listener(move |t, _, _, cx| {
+                        apple_primary_btn("btn-open-download", "前往下载").on_click(cx.listener(
+                            move |_, _, _, cx| {
                                 let dl_page = dl_page.clone();
-                                t.run_external_action(
+                                Self::run_external_action(
                                     "无法打开链接",
                                     move || open_https_url(&dl_page),
                                     cx,
                                 );
-                            }),
-                        ),
+                            },
+                        )),
                     );
                 }
 
@@ -193,54 +188,25 @@ impl SettingsView {
                     .gap(px(SPACE_2))
                     .when(total == 0, |el| el.child(Spinner::new().xsmall()))
                     .child(
-                        apple_ghost_btn("btn-cancel-update", "取消", p).on_click(|_, _, cx| {
+                        apple_ghost_btn("btn-cancel-update", "取消").on_click(|_, _, cx| {
                             cx.global::<AppState>().updater.cancel_download();
                         }),
                     );
-                let bar = if total > 0 {
-                    let ratio = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                    div()
-                        .ml(px(36.))
-                        .mb(px(SPACE_2))
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(p.fill_secondary)
-                        .overflow_hidden()
-                        .child(div().h_full().w(relative(ratio)).rounded_full().bg(p.brand))
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("update-progress-indeterminate")
-                        .relative()
-                        .ml(px(36.))
-                        .mb(px(SPACE_2))
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(p.fill_secondary)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .w(relative(0.32))
-                                .rounded_full()
-                                .bg(p.brand)
-                                .with_animation(
-                                    "update-indeterminate",
-                                    Animation::new(Duration::from_millis(1200))
-                                        .repeat()
-                                        .with_easing(|t| {
-                                            let phase =
-                                                if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-                                            ease_in_out(phase)
-                                        }),
-                                    |el, delta| el.left(relative(delta * 0.68)),
-                                ),
-                        )
-                        .test_support()
-                        .into_any_element()
-                };
+                let bar = div()
+                    .ml(px(36.))
+                    .mb(px(SPACE_2))
+                    .child(if total > 0 {
+                        Progress::new("update-progress")
+                            .xsmall()
+                            .accessibility_label("下载进度")
+                            .value(pct as f32)
+                    } else {
+                        Progress::new("update-progress-indeterminate")
+                            .xsmall()
+                            .accessibility_label("正在下载")
+                            .loading(true)
+                    })
+                    .into_any_element();
                 (summary, controls, Some(bar))
             }
             UpdateStatus::Verifying { info } => (
@@ -273,43 +239,35 @@ impl SettingsView {
                 };
                 let reveal_path = path.clone();
                 let install_path = path;
-                let controls = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(SPACE_1))
-                    .child(Self::recheck_update_btn("btn-recheck-update", p))
-                    .child(
-                        apple_ghost_btn("btn-reveal-update", "打开目录", p).on_click(cx.listener(
-                            move |t, _, _, cx| {
+                let controls =
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .child(Self::recheck_update_btn("btn-recheck-update"))
+                        .child(apple_ghost_btn("btn-reveal-update", "打开目录").on_click(
+                            cx.listener(move |_, _, _, cx| {
                                 let reveal_path = reveal_path.clone();
-                                t.run_external_action(
+                                Self::run_external_action(
                                     "无法打开目录",
                                     move || suntools_platform::reveal_in_file_manager(&reveal_path),
                                     cx,
                                 );
-                            },
-                        )),
-                    )
-                    .child(
-                        apple_primary_btn("btn-install-update", primary_label, p)
-                            .when(launching, |el| {
-                                el.opacity(0.6)
-                                    .cursor_default()
-                                    .child(Spinner::new().xsmall())
-                            })
-                            .when(!launching, |el| {
-                                el.on_click(cx.listener(move |t, _, _, cx| {
+                            }),
+                        ))
+                        .child(
+                            apple_primary_btn("btn-install-update", primary_label)
+                                .loading(launching)
+                                .on_click(cx.listener(move |t, _, _, cx| {
                                     t.install_update(
                                         install_path.clone(),
                                         expected_sha256.clone(),
                                         is_zip,
                                         cx,
                                     );
-                                }))
-                            })
-                            .test_support(),
-                    );
+                                })),
+                        );
                 (
                     format!("v{} 已下载并校验完成", info.version),
                     controls,
@@ -325,10 +283,9 @@ impl SettingsView {
                     .child(Self::releases_link_btn(
                         "btn-releases",
                         RELEASES_PAGE_URL,
-                        p,
                         cx,
                     ))
-                    .child(Self::check_update_btn("btn-check-update", "重试", p)),
+                    .child(Self::check_update_btn("btn-check-update", "重试")),
                 Some(
                     inline_error(err, p)
                         .ml(px(36.))
@@ -359,26 +316,25 @@ impl SettingsView {
             )
             .child(controls);
 
-        let skipped_row = (!skipped_handled_inline)
-            .then(|| cfg.skipped_version.clone())
-            .flatten()
-            .map(|ver| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_2))
-                    .ml(px(36.))
-                    .py(px(6.))
-                    .child(section_label(format!("已跳过版本 v{ver}"), p))
-                    .child(
-                        apple_ghost_btn("btn-unskip-update", "取消跳过", p)
-                            .on_click(cx.listener(|t, _, _, cx| {
+        let skipped_row =
+            (!skipped_handled_inline)
+                .then(|| cfg.skipped_version.clone())
+                .flatten()
+                .map(|ver| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_2))
+                        .ml(px(36.))
+                        .py(px(6.))
+                        .child(section_label(format!("已跳过版本 v{ver}"), p))
+                        .child(apple_ghost_btn("btn-unskip-update", "取消跳过").on_click(
+                            cx.listener(|t, _, _, cx| {
                                 t.edit(cx, |cfg| cfg.skipped_version = None);
-                            }))
-                            .test_support(),
-                    )
-            });
+                            }),
+                        ))
+                });
 
         let card = surface_card(p)
             .px(px(14.))
@@ -410,22 +366,18 @@ impl SettingsView {
             .child(card)
     }
 
-    fn check_update_btn(id: &'static str, label: &'static str, p: &Palette) -> impl IntoElement {
-        apple_filled_btn(id, label, p)
-            .on_click(|_, _, cx| {
-                let st = cx.global::<AppState>().clone();
-                st.updater.check(st.events_tx.clone(), false);
-            })
-            .test_support()
+    fn check_update_btn(id: &'static str, label: &'static str) -> impl IntoElement {
+        apple_filled_btn(id, label).on_click(|_, _, cx| {
+            let st = cx.global::<AppState>().clone();
+            st.updater.check(st.events_tx.clone(), false);
+        })
     }
 
-    fn recheck_update_btn(id: &'static str, p: &Palette) -> impl IntoElement {
-        apple_ghost_btn(id, "重新检查", p)
-            .on_click(|_, _, cx| {
-                let st = cx.global::<AppState>().clone();
-                st.updater.check(st.events_tx.clone(), false);
-            })
-            .test_support()
+    fn recheck_update_btn(id: &'static str) -> impl IntoElement {
+        apple_ghost_btn(id, "重新检查").on_click(|_, _, cx| {
+            let st = cx.global::<AppState>().clone();
+            st.updater.check(st.events_tx.clone(), false);
+        })
     }
 
     fn install_update(
@@ -482,16 +434,11 @@ impl SettingsView {
         .detach();
     }
 
-    fn releases_link_btn(
-        id: &'static str,
-        url: &str,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn releases_link_btn(id: &'static str, url: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let target = url.to_string();
-        apple_ghost_btn(id, "发布页", p).on_click(cx.listener(move |t, _, _, cx| {
+        apple_ghost_btn(id, "发布页").on_click(cx.listener(move |_, _, _, cx| {
             let target = target.clone();
-            t.run_external_action("无法打开链接", move || open_https_url(&target), cx);
+            Self::run_external_action("无法打开链接", move || open_https_url(&target), cx);
         }))
     }
 }

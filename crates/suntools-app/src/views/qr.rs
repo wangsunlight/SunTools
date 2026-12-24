@@ -10,8 +10,9 @@ use crate::ui::{
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{InputEvent, Paste, Textarea, TextareaState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::RgbaImage;
@@ -274,11 +275,18 @@ impl QrView {
                 .items_center()
                 .justify_center()
                 .gap(px(14.))
-                .child(
+                .child(if self.generation.is_some() {
+                    Spinner::new().into_any_element()
+                } else {
                     Icon::new(LucideIcon::QrCode)
                         .size(px(56.))
-                        .text_color(p.text_placeholder),
-                )
+                        .text_color(if self.error.is_some() {
+                            p.danger
+                        } else {
+                            p.text_placeholder
+                        })
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .text_center()
@@ -332,10 +340,9 @@ impl QrView {
                     .items_center()
                     .gap(px(10.))
                     .child(
-                        apple_primary_btn("qr-copy-image", "复制图片", p)
-                            .when(!ready, |b| b.opacity(0.45).cursor_default())
-                            .on_click(cx.listener(|v, _, _, cx| v.copy(cx)))
-                            .test_support(),
+                        apple_primary_btn("qr-copy-image", "复制图片")
+                            .disabled(!ready)
+                            .on_click(cx.listener(|v, _, _, cx| v.copy(cx))),
                     )
                     .child(
                         apple_filled_btn(
@@ -345,11 +352,10 @@ impl QrView {
                             } else {
                                 "保存 PNG"
                             },
-                            p,
                         )
-                        .when(!ready || self.saving, |b| b.opacity(0.45).cursor_default())
-                        .on_click(cx.listener(|v, _, w, cx| v.save(w, cx)))
-                        .test_support(),
+                        .disabled(!ready)
+                        .loading(self.saving)
+                        .on_click(cx.listener(|v, _, w, cx| v.save(w, cx))),
                     ),
             );
         div()
@@ -369,6 +375,11 @@ impl QrView {
 impl Render for QrView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        let clear_disabled = if self.scanning {
+            matches!(self.scanner.state, scan::ScanState::Empty)
+        } else {
+            self.input.read(cx).value().is_empty()
+        };
         let body = if self.scanning {
             self.scanner_body(&p, window, cx)
         } else {
@@ -388,11 +399,18 @@ impl Render for QrView {
                 }
             }))
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| {
-                if v.scanning
-                    && ev.keystroke.modifiers.secondary(cx)
-                    && ev.keystroke.key.eq_ignore_ascii_case("v")
-                {
+                if !v.scanning {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                if ev.keystroke.modifiers.secondary(cx) && key.eq_ignore_ascii_case("v") {
                     v.try_paste_image(w, cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.modifiers == Modifiers::default()
+                    && !v.scanner.is_output_focused(w, cx)
+                    && matches!(key, "left" | "right")
+                {
+                    v.switch_code(key == "right", w, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -436,20 +454,21 @@ impl Render for QrView {
                                     } else {
                                         "粘贴"
                                     },
-                                    &p,
                                 )
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    if v.scanning {
-                                        v.try_paste_image(w, cx);
-                                    } else if !v.is_composing(cx) {
-                                        v.focus_input(w, cx);
-                                        w.dispatch_action(Box::new(Paste), cx);
-                                    }
-                                }))
-                                .test_support(),
+                                .on_click(cx.listener(
+                                    |v, _, w, cx| {
+                                        if v.scanning {
+                                            v.try_paste_image(w, cx);
+                                        } else if !v.is_composing(cx) {
+                                            v.focus_input(w, cx);
+                                            w.dispatch_action(Box::new(Paste), cx);
+                                        }
+                                    },
+                                )),
                             )
                             .child(
-                                icon_label_btn("qr-clear", LucideIcon::Trash, "清空", &p)
+                                icon_label_btn("qr-clear", LucideIcon::Trash, "清空")
+                                    .disabled(clear_disabled)
                                     .on_click(cx.listener(|v, _, w, cx| {
                                         if v.scanning {
                                             v.restore_scan(scan::ScanState::Empty, w, cx);
@@ -457,8 +476,7 @@ impl Render for QrView {
                                             v.set_text(String::new(), w, cx);
                                         }
                                         v.focus_input(w, cx);
-                                    }))
-                                    .test_support(),
+                                    })),
                             ),
                     ),
             )

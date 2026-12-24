@@ -36,8 +36,8 @@ pub(crate) fn normalize_icns_filename(raw: &str) -> Option<String> {
     }
 }
 
-fn png_block_nominal_dim(tag: &[u8; 4]) -> Option<u32> {
-    match tag {
+fn png_block_nominal_dim(tag: [u8; 4]) -> Option<u32> {
+    match &tag {
         b"ic11" => Some(32),
         b"ic12" => Some(64),
         b"ic07" => Some(128),
@@ -91,7 +91,7 @@ pub(crate) fn select_best_icns_png(data: &[u8]) -> Option<&[u8]> {
         let payload = &data[offset + 8..end];
         offset = end;
 
-        let Some(nominal_dim) = png_block_nominal_dim(&tag) else {
+        let Some(nominal_dim) = png_block_nominal_dim(tag) else {
             continue;
         };
         if !payload.starts_with(PNG_MAGIC) {

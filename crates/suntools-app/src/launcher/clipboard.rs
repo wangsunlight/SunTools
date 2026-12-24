@@ -246,13 +246,18 @@ impl LauncherView {
                 );
             detail = detail.child(preview);
         } else {
-            title = title.whitespace_nowrap().child(s.title.clone());
+            title = title
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(s.title.clone());
             detail = detail.child(preview);
         }
         let primary_button = if is_sel {
-            apple_primary_btn("clip-pri", s.primary_label, p)
+            apple_primary_btn("clip-pri", s.primary_label)
         } else {
-            apple_filled_btn("clip-pri", s.primary_label, p).text_color(p.brand_text)
+            apple_filled_btn("clip-pri", s.primary_label).text_color(p.brand_text)
         };
         let fingerprint = s.source_fingerprint;
         let secondary = s.secondary.as_ref();
@@ -329,20 +334,20 @@ impl LauncherView {
                                 } else {
                                     "详情"
                                 },
-                                p,
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if this.current_suggestion(fingerprint) {
-                                    this.show_link_details = !this.show_link_details;
-                                    cx.notify();
-                                }
-                            }))
-                            .test_support(),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.current_suggestion(fingerprint) {
+                                        this.show_link_details = !this.show_link_details;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
                         )
                     })
                     .when_some(sec_label.zip(secondary), |el, (lbl, _)| {
-                        el.child(apple_filled_btn("clip-sec", lbl, p).on_click(cx.listener(
+                        el.child(apple_filled_btn("clip-sec", lbl).on_click(cx.listener(
                             move |this, _, w, cx| {
                                 cx.stop_propagation();
                                 this.run_clipboard_action(fingerprint, true, w, cx);
@@ -354,7 +359,8 @@ impl LauncherView {
                         this.run_clipboard_action(fingerprint, false, w, cx);
                     })))
                     .child(
-                        with_tip(apple_icon_btn("clip-dismiss", LucideIcon::X, p), "忽略")
+                        apple_icon_btn("clip-dismiss", LucideIcon::X)
+                            .tooltip("忽略")
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
                                 if this.current_suggestion(fingerprint) {

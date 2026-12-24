@@ -15,6 +15,9 @@ impl CryptoView {
             EncodingKind::Hex => 3,
             EncodingKind::Html => 4,
         };
+        let input_empty = self.input.read(cx).value().is_empty();
+        let encoding_busy = self.transforming && !self.transform_reverse;
+        let decoding_busy = self.transforming && self.transform_reverse;
 
         div()
             .flex()
@@ -67,42 +70,46 @@ impl CryptoView {
                             .gap(px(6.))
                             .occlude()
                             .child(
-                                with_tip(
-                                    apple_primary_btn(
-                                        "do-enc",
-                                        if self.transforming {
-                                            "处理中…"
-                                        } else {
-                                            "编码"
-                                        },
-                                        p,
-                                    )
-                                    .when(self.transforming, |b| b.opacity(0.6).cursor_default()),
-                                    if cfg!(target_os = "macos") {
-                                        "编码  ⌘Enter"
+                                apple_primary_btn(
+                                    "do-enc",
+                                    if encoding_busy {
+                                        "处理中…"
                                     } else {
-                                        "编码  Ctrl+Enter"
+                                        "编码"
                                     },
                                 )
+                                .loading(encoding_busy)
+                                .disabled(input_empty || decoding_busy)
+                                .tooltip(if cfg!(target_os = "macos") {
+                                    "编码  ⌘Enter"
+                                } else {
+                                    "编码  Ctrl+Enter"
+                                })
                                 .on_click(cx.listener(|t, _, _, cx| t.transform(false, cx))),
                             )
                             .child(
-                                with_tip(
-                                    apple_filled_btn("do-dec", "解码", p),
-                                    if cfg!(target_os = "macos") {
-                                        "解码  ⌘Shift+Enter"
+                                apple_filled_btn(
+                                    "do-dec",
+                                    if decoding_busy {
+                                        "处理中…"
                                     } else {
-                                        "解码  Ctrl+Shift+Enter"
+                                        "解码"
                                     },
                                 )
+                                .loading(decoding_busy)
+                                .disabled(input_empty || encoding_busy)
+                                .tooltip(if cfg!(target_os = "macos") {
+                                    "解码  ⌘Shift+Enter"
+                                } else {
+                                    "解码  Ctrl+Shift+Enter"
+                                })
                                 .on_click(cx.listener(|t, _, _, cx| t.transform(true, cx))),
                             )
                             .child(
-                                with_tip(
-                                    apple_icon_btn("swap-enc", LucideIcon::ArrowUpDown, p),
-                                    "互换输入与输出",
-                                )
-                                .on_click(cx.listener(|t, _, w, cx| t.swap_io(w, cx))),
+                                apple_icon_btn("swap-enc", LucideIcon::ArrowUpDown)
+                                    .disabled(self.output.is_empty() || self.transforming)
+                                    .tooltip("互换输入与输出")
+                                    .on_click(cx.listener(|t, _, w, cx| t.swap_io(w, cx))),
                             ),
                     ),
             )

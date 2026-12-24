@@ -1,6 +1,6 @@
 use super::*;
 use crate::state::{QrCaptureResult, copy_text_to_clipboard, run_native_deferred};
-use crate::ui::{apple_icon_btn, readonly_output, with_tip};
+use crate::ui::{apple_icon_btn, readonly_output};
 use image::{ImageFormat, ImageReader};
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
@@ -48,6 +48,12 @@ impl Scanner {
             capturing: false,
             output: None,
         }
+    }
+
+    pub(super) fn is_output_focused(&self, w: &Window, cx: &App) -> bool {
+        self.output
+            .as_ref()
+            .is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(w))
     }
 }
 
@@ -226,6 +232,7 @@ impl QrView {
         cx: &mut Context<Self>,
     ) {
         self.scanner.capturing = true;
+        cx.notify();
         let embedded = self.embedded;
         cx.spawn_in(w, async move |view, cx| {
             let result = rx.recv().await;
@@ -258,6 +265,7 @@ impl QrView {
             return;
         }
         self.scanner.picking = true;
+        cx.notify();
         run_embedded_dialog(
             self.embedded,
             w,
@@ -341,9 +349,10 @@ impl QrView {
             .flex_wrap()
             .gap(px(10.))
             .child(
-                apple_primary_btn("qr-capture", "截图识别", p)
-                    .on_click(cx.listener(|v, _, w, cx| v.capture_screen(w, cx)))
-                    .test_support(),
+                apple_primary_btn("qr-capture", "截图识别")
+                    .loading(self.scanner.capturing)
+                    .disabled(self.scanner.picking)
+                    .on_click(cx.listener(|v, _, w, cx| v.capture_screen(w, cx))),
             )
             .child(
                 apple_filled_btn(
@@ -353,10 +362,10 @@ impl QrView {
                     } else {
                         "选择图片"
                     },
-                    p,
                 )
-                .on_click(cx.listener(|v, _, w, cx| v.pick_image(w, cx)))
-                .test_support(),
+                .loading(self.scanner.picking)
+                .disabled(self.scanner.capturing)
+                .on_click(cx.listener(|v, _, w, cx| v.pick_image(w, cx))),
             );
         let ScanState::Ready {
             image,
@@ -364,6 +373,7 @@ impl QrView {
             index,
         } = &self.scanner.state
         else {
+            let loading = matches!(self.scanner.state, ScanState::Loading(_));
             let (title, error) = match self.scanner.state {
                 ScanState::Loading(_) => ("正在解析图片…", false),
                 ScanState::Failed(message) => (message, true),
@@ -385,15 +395,22 @@ impl QrView {
                         div()
                             .size(px(66.))
                             .rounded(px(16.))
-                            .bg(p.brand_soft)
+                            .bg(if error { p.danger_soft } else { p.brand_soft })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                Icon::new(LucideIcon::ScanLine)
-                                    .size(px(34.))
-                                    .text_color(p.brand_text),
-                            ),
+                            .child(if loading {
+                                Spinner::new().into_any_element()
+                            } else {
+                                Icon::new(if error {
+                                    LucideIcon::TriangleAlert
+                                } else {
+                                    LucideIcon::ScanLine
+                                })
+                                .size(px(34.))
+                                .text_color(if error { p.danger } else { p.brand_text })
+                                .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -458,14 +475,11 @@ impl QrView {
                                 .items_center()
                                 .gap(px(4.))
                                 .child(
-                                    with_tip(
-                                        apple_icon_btn("qr-prev", LucideIcon::ChevronLeft, p),
-                                        "上一个",
-                                    )
-                                    .on_click(
-                                        cx.listener(|v, _, w, cx| v.switch_code(false, w, cx)),
-                                    )
-                                    .test_support(),
+                                    apple_icon_btn("qr-prev", LucideIcon::ChevronLeft)
+                                        .tooltip("上一个")
+                                        .on_click(
+                                            cx.listener(|v, _, w, cx| v.switch_code(false, w, cx)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -474,12 +488,11 @@ impl QrView {
                                         .child(format!("{} / {}", index + 1, codes.len())),
                                 )
                                 .child(
-                                    with_tip(
-                                        apple_icon_btn("qr-next", LucideIcon::ChevronRight, p),
-                                        "下一个",
-                                    )
-                                    .on_click(cx.listener(|v, _, w, cx| v.switch_code(true, w, cx)))
-                                    .test_support(),
+                                    apple_icon_btn("qr-next", LucideIcon::ChevronRight)
+                                        .tooltip("下一个")
+                                        .on_click(
+                                            cx.listener(|v, _, w, cx| v.switch_code(true, w, cx)),
+                                        ),
                                 ),
                         )
                     }),
@@ -497,9 +510,8 @@ impl QrView {
                 )
                 .child(
                     div().flex().justify_end().p(px(14.)).child(
-                        apple_primary_btn("qr-copy-text", "复制内容", p)
-                            .on_click(cx.listener(|v, _, _, cx| v.copy_result(cx)))
-                            .test_support(),
+                        apple_primary_btn("qr-copy-text", "复制内容")
+                            .on_click(cx.listener(|v, _, _, cx| v.copy_result(cx))),
                     ),
                 )
             })
@@ -685,7 +697,7 @@ mod tests {
         cx.simulate_resize(size(px(750.), px(540.)));
         cx.update(|w, cx| view.update(cx, |v, cx| v.scan_paths(&paths, w, cx)));
         cx.run_until_parked();
-        cx.update(|w, cx| {
+        let first = cx.update(|w, cx| {
             w.render_frame(cx);
             let get = |cx: &gpui_kit::App| {
                 view.read(cx)
@@ -699,9 +711,24 @@ mod tests {
             };
             let first = get(cx);
             w.click("qr-next", cx);
-            let mut results = [first, get(cx)];
+            let mut results = [first.clone(), get(cx)];
             results.sort();
             assert_eq!(results, ["one", "two"]);
+            w.render_frame(cx);
+            first
+        });
+        cx.simulate_keystrokes("left");
+        cx.update(|w, cx| {
+            let current = view
+                .read(cx)
+                .scanner
+                .output
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .value()
+                .to_string();
+            assert_eq!(current, first);
             view.update(cx, |v, cx| {
                 v.scan_paths(&paths, w, cx);
                 v.restore_scan(ScanState::Empty, w, cx);

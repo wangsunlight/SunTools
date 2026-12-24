@@ -1,6 +1,8 @@
 use super::*;
-use crate::ui::{preview_line, preview_text};
+use crate::ui::{CONTROL_H, TEXT_SM, preview_line, preview_text};
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
 
 impl LauncherView {
     pub(crate) fn apps_refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -200,20 +202,15 @@ impl LauncherView {
                     (format!("没有匹配「{q_display}」的结果"), "清空搜索")
                 };
             return div().flex_1().min_h_0().child(
-                EmptyState::new(
-                    EmptyStateKind::NoResults,
-                    EmptyStateSize::Row,
-                    LucideIcon::Search,
-                    empty_title,
-                )
-                .action(
-                    apple_pill_chip("clear-search", action_label, false, p).on_click(cx.listener(
-                        |this, _, w, cx| {
-                            this.clear_query(w, cx);
-                        },
-                    )),
-                )
-                .render(p),
+                EmptyState::new(EmptyStateSize::Row, LucideIcon::Search, empty_title)
+                    .action(
+                        apple_pill_chip("clear-search", action_label, false, p).on_click(
+                            cx.listener(|this, _, w, cx| {
+                                this.clear_query(w, cx);
+                            }),
+                        ),
+                    )
+                    .render(p),
             );
         }
 
@@ -378,58 +375,65 @@ impl LauncherView {
                 .result
                 .as_ref()
         });
-        let preview =
-            if let Some(Ok(code)) = qr_rendered {
-                let qr_save = Arc::clone(&code.pixels);
-                let qr_img = Arc::clone(&code.image);
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .size_full()
-                    .px(px(20.))
-                    .gap(px(10.))
-                    .child(status_badge("二维码预览", p.brand_text, p.brand_soft))
-                    .child(
-                        div()
-                            .p(px(10.))
-                            .rounded(px(10.))
-                            .bg(rgb(0xFFFFFF))
-                            .border_1()
-                            .border_color(p.border)
-                            .child(img(qr_img).size(px(176.)).object_fit(ObjectFit::Contain)),
-                    )
-                    .child(
-                        div()
-                            .id("qr-preview-text")
-                            .test_support()
-                            .w_full()
-                            .min_w_0()
-                            .child(
-                                preview_text("二维码内容", qr_text.unwrap_or(""), 2, window, cx)
-                                    .small()
-                                    .font_family(font_mono())
-                                    .text_size(px(TEXT_2XS))
-                                    .text_color(p.text_muted),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                apple_primary_btn("qr-cp", "复制图片", p).on_click(cx.listener(
-                                    move |t, _, w, cx| {
-                                        if t.result_version == version && t.selected == selected {
-                                            t.execute_index(selected, w, cx);
-                                        }
-                                    },
-                                )),
+        let preview = if let Some(Ok(code)) = qr_rendered {
+            let qr_save = Arc::clone(&code.pixels);
+            let qr_img = Arc::clone(&code.image);
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(20.))
+                .gap(px(10.))
+                .child(status_badge("二维码预览", p.brand_text, p.brand_soft))
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(10.))
+                        .bg(rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(img(qr_img).size(px(176.)).object_fit(ObjectFit::Contain)),
+                )
+                .child(
+                    div()
+                        .id("qr-preview-text")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            preview_text("二维码内容", qr_text.unwrap_or(""), 2, window, cx)
+                                .small()
+                                .font_family(font_mono())
+                                .text_size(px(TEXT_2XS))
+                                .text_color(p.text_muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(apple_primary_btn("qr-cp", "复制图片").on_click(cx.listener(
+                            move |t, _, w, cx| {
+                                if t.result_version == version && t.selected == selected {
+                                    t.execute_index(selected, w, cx);
+                                }
+                            },
+                        )))
+                        .child(
+                            apple_filled_btn(
+                                "qr-save",
+                                if self.saving_qr {
+                                    "保存中…"
+                                } else {
+                                    "保存 PNG"
+                                },
                             )
-                            .child(apple_filled_btn("qr-save", "保存 PNG", p).on_click(
-                                cx.listener(move |t, _, w, cx| {
+                            .loading(self.saving_qr)
+                            .on_click(cx.listener(
+                                move |t, _, w, cx| {
                                     if t.result_version != version
                                         || t.selected != selected
                                         || t.saving_qr
@@ -437,6 +441,7 @@ impl LauncherView {
                                         return;
                                     }
                                     t.saving_qr = true;
+                                    cx.notify();
                                     let pixels = qr_save.clone();
                                     run_embedded_dialog(
                                         true,
@@ -468,176 +473,199 @@ impl LauncherView {
                                             }
                                         },
                                     );
-                                }),
+                                },
                             )),
-                    )
-            } else if qr_text.is_some() {
-                let message = match qr_rendered {
-                    Some(Err(error)) => error.clone(),
-                    _ => "正在生成二维码…".into(),
-                };
-                div()
+                        ),
+                )
+        } else if qr_text.is_some() {
+            match qr_rendered {
+                Some(Err(error)) => div()
                     .flex()
                     .size_full()
                     .items_center()
                     .justify_center()
-                    .text_color(p.text_muted)
-                    .child(message)
-            } else if selected_item.kind == ItemKind::Inline {
-                let inline = selected_item.title.as_str();
-                let length = inline.chars().count();
-                let result = div().id("inline-output").test_support().w_full().min_w_0();
-                let result = if length <= 24 && !inline.contains(['\n', '\r']) {
-                    let big_size = if length <= 14 { 28.0 } else { 16.5 };
-                    result.child(
-                        preview_line("inline-value", "即时结果", inline, window, cx)
-                            .text_center()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(big_size))
-                            .h(px(big_size * 1.5))
-                            .text_color(p.text),
-                    )
-                } else {
-                    result.child(
-                        preview_text("即时结果", inline, 4, window, cx)
-                            .font_family(font_mono())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(14.5))
-                            .text_color(p.text),
-                    )
-                };
-                let caption = selected_item
-                    .subtitle
-                    .clone()
-                    .unwrap_or_else(|| selected_item.title.clone());
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .size_full()
                     .px(px(20.))
-                    .gap(px(10.))
-                    .child(status_badge(
-                        kind_label(selected_item.kind),
-                        p.brand_text,
-                        p.brand_soft,
-                    ))
-                    .child(result)
-                    .child(
-                        div()
-                            .text_size(px(TEXT_XS))
-                            .text_color(p.text_muted)
-                            .text_center()
-                            .child(caption),
-                    )
-                    .child(
-                        apple_primary_btn("prev-copy", "复制结果", p)
-                            .mt(px(4.))
-                            .px(px(16.))
-                            .on_click(cx.listener(move |t, _, w, cx| {
-                                if t.result_version == version {
-                                    t.execute_index(selected, w, cx);
-                                }
-                            })),
-                    )
-            } else {
-                let btn_lbl = if is_confirm {
-                    "再次确认执行"
-                } else if selected_item.plugin_id == "builtin.ip"
-                    && selected_item.kind == ItemKind::SmartTool
-                {
-                    "查询"
-                } else if selected_item.plugin_id == "builtin.curl"
-                    && selected_item.kind == ItemKind::SmartTool
-                {
-                    "打开并预填"
-                } else if selected_item.kind == ItemKind::System {
-                    "执行命令"
-                } else {
-                    "打开"
-                };
-                div()
+                    .text_center()
+                    .text_size(px(TEXT_SM))
+                    .text_color(p.danger)
+                    .child(error.clone()),
+                _ => div()
                     .flex()
                     .flex_col()
+                    .size_full()
                     .items_center()
                     .justify_center()
-                    .size_full()
-                    .px(px(22.))
                     .gap(px(8.))
-                    .child(render_item_badge_with_path(
-                        52.,
-                        selected_item.kind,
-                        selected_item.icon.as_deref(),
-                        selected_item.icon_path.as_ref(),
-                        p.is_dark,
-                    ))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .text_size(px(TEXT_MD + 0.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .text_center()
-                            .max_w_full()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(selected_item.title.clone()),
-                    )
-                    .child(status_badge(
-                        kind_label(selected_item.kind),
-                        p.text_muted,
-                        p.fill_tertiary,
-                    ))
-                    .when_some(
-                        selected_item.display_subtitle().map(str::to_owned),
-                        |el, sub| {
-                            el.child(with_tip(
-                                div()
-                                    .id("selected-subtitle")
-                                    .mt(px(2.))
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(p.text_muted)
-                                    .text_center()
-                                    .max_w_full()
-                                    .max_h(px(85.))
-                                    .overflow_y_scroll()
-                                    .child(sub.clone()),
-                                sub,
-                            ))
-                        },
-                    )
-                    .when(is_confirm, |el| {
-                        el.child(status_badge(
-                            "危险操作 · 5 秒内再按 ↵ 确认",
-                            p.danger,
-                            p.danger_soft,
-                        ))
-                    })
-                    .child(
-                        apple_primary_btn("prev-open", btn_lbl, p)
-                            .mt(px(6.))
-                            .px(px(18.))
-                            .on_click(cx.listener(move |t, ev: &ClickEvent, w, cx| {
-                                if t.result_version != version || t.selected != selected {
-                                    return;
-                                }
-                                if is_confirm {
-                                    if ev.click_count() == 1
-                                        && !ev.is_keyboard()
-                                        && t.pending_confirm
-                                            .as_ref()
-                                            .is_some_and(|p| p.id == t.results[selected].id)
-                                    {
-                                        t.confirm_selected(w, cx);
-                                    }
-                                } else {
-                                    t.execute_index(selected, w, cx);
-                                }
-                            })),
-                    )
+                    .text_size(px(TEXT_SM))
+                    .text_color(p.text_muted)
+                    .child(Spinner::new().small())
+                    .child("正在生成二维码…"),
+            }
+        } else if selected_item.kind == ItemKind::Inline {
+            let inline = selected_item.title.as_str();
+            let length = inline.chars().count();
+            let result = div().id("inline-output").test_support().w_full().min_w_0();
+            let result = if length <= 24 && !inline.contains(['\n', '\r']) {
+                let big_size = if length <= 14 { 28.0 } else { 16.5 };
+                result.child(Styled::h(
+                    preview_line("inline-value", "即时结果", inline, window, cx)
+                        .text_center()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(big_size))
+                        .text_color(p.text),
+                    px(big_size * 1.5),
+                ))
+            } else {
+                result.child(
+                    preview_text("即时结果", inline, 4, window, cx)
+                        .font_family(font_mono())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.5))
+                        .text_color(p.text),
+                )
             };
+            let caption = selected_item
+                .subtitle
+                .clone()
+                .unwrap_or_else(|| selected_item.title.clone());
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(20.))
+                .gap(px(10.))
+                .child(status_badge(
+                    kind_label(selected_item.kind),
+                    p.brand_text,
+                    p.brand_soft,
+                ))
+                .child(result)
+                .child(
+                    div()
+                        .text_size(px(TEXT_XS))
+                        .text_color(p.text_muted)
+                        .text_center()
+                        .child(caption),
+                )
+                .child(
+                    apple_primary_btn("prev-copy", "复制结果")
+                        .mt(px(4.))
+                        .px(px(16.))
+                        .on_click(cx.listener(move |t, _, w, cx| {
+                            if t.result_version == version {
+                                t.execute_index(selected, w, cx);
+                            }
+                        })),
+                )
+        } else {
+            let btn_lbl = if is_confirm {
+                "再次确认执行"
+            } else if selected_item.plugin_id == "builtin.ip"
+                && selected_item.kind == ItemKind::SmartTool
+            {
+                "查询"
+            } else if selected_item.plugin_id == "builtin.curl"
+                && selected_item.kind == ItemKind::SmartTool
+            {
+                "打开并预填"
+            } else if selected_item.kind == ItemKind::System {
+                "执行命令"
+            } else {
+                "打开"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .px(px(22.))
+                .gap(px(8.))
+                .child(render_item_badge_with_path(
+                    52.,
+                    selected_item.kind,
+                    selected_item.icon.as_deref(),
+                    selected_item.icon_path.as_ref(),
+                    p.is_dark,
+                ))
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(TEXT_MD + 0.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .text_center()
+                        .max_w_full()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(selected_item.title.clone()),
+                )
+                .child(status_badge(
+                    kind_label(selected_item.kind),
+                    p.text_muted,
+                    p.fill_tertiary,
+                ))
+                .when_some(
+                    selected_item.display_subtitle().map(str::to_owned),
+                    |el, sub| {
+                        el.child(with_tip(
+                            div()
+                                .id("selected-subtitle")
+                                .mt(px(2.))
+                                .text_size(px(TEXT_XS))
+                                .text_color(p.text_muted)
+                                .text_center()
+                                .max_w_full()
+                                .max_h(px(85.))
+                                .overflow_y_scroll()
+                                .child(sub.clone()),
+                            sub,
+                        ))
+                    },
+                )
+                .when(is_confirm, |el| {
+                    el.child(status_badge(
+                        "危险操作 · 5 秒内再按 ↵ 确认",
+                        p.danger,
+                        p.danger_soft,
+                    ))
+                })
+                .child(
+                    if is_confirm {
+                        Button::new("prev-open")
+                            .danger()
+                            .xsmall()
+                            .label(btn_lbl)
+                            .h(px(CONTROL_H))
+                            .rounded(px(6.))
+                            .font_weight(FontWeight::MEDIUM)
+                    } else {
+                        apple_primary_btn("prev-open", btn_lbl)
+                    }
+                    .mt(px(6.))
+                    .px(px(18.))
+                    .on_click(cx.listener(move |t, ev: &ClickEvent, w, cx| {
+                        if t.result_version != version || t.selected != selected {
+                            return;
+                        }
+                        if is_confirm {
+                            if ev.click_count() == 1
+                                && !ev.is_keyboard()
+                                && t.pending_confirm
+                                    .as_ref()
+                                    .is_some_and(|p| p.id == t.results[selected].id)
+                            {
+                                t.confirm_selected(w, cx);
+                            }
+                        } else {
+                            t.execute_index(selected, w, cx);
+                        }
+                    })),
+                )
+        };
 
         div()
             .flex()

@@ -2,10 +2,12 @@ use crate::state::{copy_text_to_clipboard, format_bytes};
 use crate::ui::{
     Palette, SPACE_3, TEXT_2XS, TEXT_MD, ToastKind, ToastState, apple_filled_btn, apple_ghost_btn,
     apple_icon_btn, apple_primary_btn, apple_tool_header, font_mono, icon_label_btn, inline_error,
-    render_toast_overlay, with_tip,
+    render_toast_overlay,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Paste, Rope, RopeExt};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Paste, Position, Rope, RopeExt};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use suntools_plugin::json::{JsonErrorInfo, auto_format, format_json, minify_json, validate_json};
@@ -364,6 +366,18 @@ impl JsonView {
         }
     }
 
+    fn jump_to_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(err) = self.error.as_ref() else {
+            return;
+        };
+        let pos = Position::new(
+            err.line.saturating_sub(1) as u32,
+            err.column.saturating_sub(1) as u32,
+        );
+        self.editor
+            .update(cx, |s, cx| s.set_cursor_position(pos, window, cx));
+    }
+
     fn set_content(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
         self.transform = None;
         self.update_text_stats(&next);
@@ -428,6 +442,13 @@ impl Render for JsonView {
                 {
                     this.apply_transform("格式化", |s| format_json(s, 2), window, cx);
                     cx.stop_propagation();
+                } else if ev.keystroke.modifiers.secondary(cx)
+                    && ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.alt
+                    && key.eq_ignore_ascii_case("m")
+                {
+                    this.apply_transform("压缩", minify_json, window, cx);
+                    cx.stop_propagation();
                 }
             }))
             // Single crisp 52px toolbar
@@ -448,26 +469,26 @@ impl Render for JsonView {
                                     .child("JSON"),
                             )
                             .child(
-                                with_tip(
-                                    apple_primary_btn("fmt", "格式化", &p),
-                                    format!("2 空格格式化 ({mod_key}+Enter)"),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, w, cx| {
+                                apple_primary_btn("fmt", "格式化")
+                                    .disabled(is_empty)
+                                    .tooltip(format!("2 空格格式化 ({mod_key}+Enter)"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
                                         this.apply_transform(
                                             "格式化",
                                             |s| format_json(s, 2),
                                             w,
                                             cx,
                                         );
-                                    },
-                                )),
+                                    })),
                             )
-                            .child(apple_filled_btn("min", "压缩", &p).on_click(cx.listener(
-                                |this, _, w, cx| {
-                                    this.apply_transform("压缩", minify_json, w, cx);
-                                },
-                            ))),
+                            .child(
+                                apple_filled_btn("min", "压缩")
+                                    .disabled(is_empty)
+                                    .tooltip(format!("压缩为单行 ({mod_key}+Shift+M)"))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.apply_transform("压缩", minify_json, w, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -476,34 +497,30 @@ impl Render for JsonView {
                             .gap(px(2.))
                             .occlude()
                             .when(is_empty, |el| {
-                                el.child(apple_ghost_btn("sample", "示例", &p).on_click(
-                                    cx.listener(|this, _, w, cx| {
-                                        this.set_content(SAMPLE_JSON.to_string(), w, cx);
-                                    }),
-                                ))
+                                el.child(
+                                    apple_ghost_btn("sample", "示例")
+                                        .tooltip("填入示例 JSON")
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.set_content(SAMPLE_JSON.to_string(), w, cx);
+                                        })),
+                                )
                             })
                             .child(
-                                with_tip(
-                                    icon_label_btn(
-                                        "paste",
-                                        LucideIcon::ClipboardPaste,
-                                        "粘贴",
-                                        &p,
-                                    ),
-                                    "粘贴到光标或选区并自动格式化",
-                                )
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    if this.is_composing(cx) {
-                                        return;
-                                    }
-                                    this.focus_editor(w, cx);
-                                    w.dispatch_action(Box::new(Paste), cx);
-                                }))
-                                .test_support(),
+                                icon_label_btn("paste", LucideIcon::ClipboardPaste, "粘贴")
+                                    .tooltip("粘贴到光标或选区并自动格式化")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if this.is_composing(cx) {
+                                            return;
+                                        }
+                                        this.focus_editor(w, cx);
+                                        w.dispatch_action(Box::new(Paste), cx);
+                                    })),
                             )
                             .child(
-                                icon_label_btn("copy", LucideIcon::Copy, "复制", &p).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                icon_label_btn("copy", LucideIcon::Copy, "复制")
+                                    .disabled(is_empty)
+                                    .tooltip("复制全部 JSON")
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         let val = this.editor.read(cx).value().to_string();
                                         if val.is_empty() {
                                             this.show_toast(ToastKind::Info, "内容为空", cx);
@@ -521,11 +538,12 @@ impl Render for JsonView {
                                                 );
                                             }
                                         }
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                with_tip(apple_icon_btn("clear", LucideIcon::Trash, &p), "清空")
+                                apple_icon_btn("clear", LucideIcon::Trash)
+                                    .disabled(is_empty)
+                                    .tooltip("清空")
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         this.set_content(String::new(), w, cx);
                                     })),
@@ -536,14 +554,31 @@ impl Render for JsonView {
             .when_some(self.error.as_ref(), |el, err| {
                 el.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .px(px(SPACE_3))
                         .pt(px(8.))
                         .pb(px(2.))
                         .bg(editor_bg)
-                        .child(inline_error(
-                            format!("第 {} 行第 {} 列：{}", err.line, err.column, err.message),
-                            &p,
-                        )),
+                        .child(
+                            div().flex_1().min_w_0().child(inline_error(
+                                format!(
+                                    "第 {} 行第 {} 列：{}",
+                                    err.line, err.column, err.message
+                                ),
+                                &p,
+                            )),
+                        )
+                        .child(
+                            apple_ghost_btn("json-jump-err", "定位")
+                                .h(px(26.))
+                                .text_color(p.danger)
+                                .tooltip("将光标跳转到语法错误位置")
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.jump_to_error(w, cx);
+                                })),
+                        ),
                 )
             })
             // Full-width single-pane JSON editor
@@ -574,13 +609,21 @@ impl Render for JsonView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(div().size(px(6.)).rounded_full().bg(if is_empty {
-                                p.text_placeholder
-                            } else if self.error.is_some() {
-                                p.danger
+                            .child(if self.checking {
+                                Spinner::new().xsmall().into_any_element()
                             } else {
-                                p.success
-                            }))
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if is_empty {
+                                        p.text_placeholder
+                                    } else if self.error.is_some() {
+                                        p.danger
+                                    } else {
+                                        p.success
+                                    })
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .text_color(if self.error.is_some() {
@@ -888,5 +931,32 @@ mod interaction_tests {
                 "sample={sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn minify_shortcut_and_jump_to_error_position_editor() {
+        use gpui_kit::{px, size, test::TestWindowExt};
+        let mut app = app();
+        let pretty = "{\n  \"a\": 1,\n  \"b\": 2\n}";
+        let (view, cx) = render(&mut app, |w, cx| {
+            super::JsonView::from_text(pretty.into(), false, true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(590.)));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-m"
+        } else {
+            "ctrl-shift-m"
+        });
+        cx.update(|_, cx| assert_eq!(view.read(cx).current_text(cx), r#"{"a":1,"b":2}"#));
+
+        let broken = "{\n  \"a\": 1,\n  \"b\": ]\n}";
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| v.set_content(broken.into(), w, cx));
+            w.render_frame(cx);
+            assert!(w.find("json-jump-err").visible());
+            w.click("json-jump-err", cx);
+            let offset = view.read(cx).editor.read(cx).selected_range().start;
+            assert_eq!(offset, broken.find(']').unwrap());
+        });
     }
 }

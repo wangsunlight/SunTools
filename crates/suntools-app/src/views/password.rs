@@ -1,14 +1,14 @@
 use crate::state::copy_text_to_clipboard;
 use crate::ui::{
-    Palette, TEXT_BASE, TEXT_MD, TEXT_SM, ToastKind, ToastState, apple_field_shell,
-    apple_ghost_btn, apple_icon_btn, apple_pill_chip, apple_primary_btn, apple_tool_header,
-    font_mono, icon_label_btn, readonly_output, render_toast_overlay, section_label, surface_card,
-    with_tip,
+    CONTROL_H, Palette, TEXT_BASE, TEXT_MD, TEXT_SM, ToastKind, ToastState, apple_ghost_btn,
+    apple_icon_btn, apple_input, apple_pill_chip, apple_primary_btn, apple_tool_header, font_mono,
+    icon_label_btn, readonly_output, render_toast_overlay, section_label, status_badge,
+    surface_card,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use suntools_tools::password::{MAX_LENGTH, MIN_LENGTH, PasswordOptions};
@@ -52,15 +52,29 @@ impl PasswordView {
                 .default_value(options.length.to_string())
                 .validate(|s, _| s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit()))
         });
-        let subscription = cx.subscribe_in(&length, window, |v, _, event: &InputEvent, w, cx| {
-            if matches!(event, InputEvent::Change) {
-                if let Some(n) = v.valid_length(cx) {
-                    v.change_length(n, w, cx);
-                } else {
-                    cx.notify();
+        let subscription = cx.subscribe_in(
+            &length,
+            window,
+            |v, state, event: &InputEvent, w, cx| match event {
+                InputEvent::Change => {
+                    if let Some(n) = v.valid_length(cx) {
+                        v.change_length(n, w, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
-            }
-        });
+                InputEvent::Blur => {
+                    if v.valid_length(cx).is_none() {
+                        v.commit_length_input(w, cx);
+                    }
+                }
+                InputEvent::PressEnter { .. } if !state.read(cx).is_composing() => {
+                    v.commit_length_input(w, cx);
+                    w.focus(&v.focus, cx);
+                }
+                _ => {}
+            },
+        );
         Self {
             embedded,
             focus,
@@ -102,6 +116,18 @@ impl PasswordView {
             .parse::<usize>()
             .ok()
             .filter(|n| (MIN_LENGTH..=MAX_LENGTH).contains(n))
+    }
+
+    fn commit_length_input(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .length
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .map(|n| n.clamp(MIN_LENGTH, MAX_LENGTH))
+            .unwrap_or(self.options.length);
+        self.change_length(target, w, cx);
     }
 
     fn change_length(&mut self, n: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -177,35 +203,30 @@ impl PasswordView {
                             self.valid_length(cx) == Some(n),
                             p,
                         )
+                        .h(px(CONTROL_H))
                         .on_click(cx.listener(move |v, _, w, cx| v.change_length(n, w, cx)))
-                        .test_support()
                     }))
                     .child(
-                        apple_icon_btn("pw-minus", LucideIcon::Minus, p)
-                            .when(length == MIN_LENGTH, |b| b.opacity(0.4))
+                        apple_icon_btn("pw-minus", LucideIcon::Minus)
+                            .tooltip("减少长度")
+                            .disabled(length == MIN_LENGTH)
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.change_length(v.options.length.saturating_sub(1), w, cx)
-                            }))
-                            .test_support(),
+                            })),
                     )
                     .child(
-                        apple_field_shell(p)
-                            .w(px(58.))
-                            .font_family(font_mono())
-                            .child(
-                                Input::new(&self.length)
-                                    .aria_label("密码长度")
-                                    .small()
-                                    .appearance(false),
-                            ),
+                        apple_input("pw-length-input", &self.length, CONTROL_H, p)
+                            .aria_label("密码长度")
+                            .w(px(64.))
+                            .font_family(font_mono()),
                     )
                     .child(
-                        apple_icon_btn("pw-plus", LucideIcon::Plus, p)
-                            .when(length == MAX_LENGTH, |b| b.opacity(0.4))
+                        apple_icon_btn("pw-plus", LucideIcon::Plus)
+                            .tooltip("增加长度")
+                            .disabled(length == MAX_LENGTH)
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.change_length(v.options.length + 1, w, cx)
-                            }))
-                            .test_support(),
+                            })),
                     ),
             )
     }
@@ -264,6 +285,22 @@ impl Render for PasswordView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let valid = self.valid_length(cx).is_some();
+        let is_default = self.options == PasswordOptions::default() && valid;
+        let mod_key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl"
+        };
+        let entropy = self.options.entropy_bits().round() as u32;
+        let (strength_lbl, strength_fg, strength_bg) = if entropy < 40 {
+            ("弱", p.danger, p.danger_soft)
+        } else if entropy < 64 {
+            ("中", p.warning, p.warning_soft)
+        } else if entropy < 96 {
+            ("强", p.brand_text, p.brand_soft)
+        } else {
+            ("极强", p.success, p.success_soft)
+        };
         let result = surface_card(&p)
             .gap(px(12.))
             .child(
@@ -271,58 +308,71 @@ impl Render for PasswordView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(section_label("随机密码", &p))
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(section_label("随机密码", &p))
+                            .when(valid && entropy > 0, |el| {
+                                el.child(status_badge(
+                                    format!("{strength_lbl} · {entropy} bit"),
+                                    strength_fg,
+                                    strength_bg,
+                                ))
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                with_tip(
-                                    apple_icon_btn(
-                                        "pw-conceal",
-                                        if self.concealed {
-                                            LucideIcon::Eye
-                                        } else {
-                                            LucideIcon::EyeOff
-                                        },
-                                        &p,
-                                    ),
+                                apple_icon_btn(
+                                    "pw-conceal",
                                     if self.concealed {
-                                        "显示密码"
+                                        LucideIcon::Eye
                                     } else {
-                                        "隐藏密码"
+                                        LucideIcon::EyeOff
                                     },
                                 )
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    w.focus(&v.focus, cx);
-                                    v.concealed = !v.concealed;
-                                    cx.notify();
-                                }))
-                                .test_support(),
+                                .tooltip(if self.concealed {
+                                    "显示密码"
+                                } else {
+                                    "隐藏密码"
+                                })
+                                .on_click(cx.listener(
+                                    |v, _, w, cx| {
+                                        w.focus(&v.focus, cx);
+                                        v.concealed = !v.concealed;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
-                                icon_label_btn("pw-refresh", LucideIcon::RotateCw, "重新生成", &p)
-                                    .when(!valid, |b| b.opacity(0.45).cursor_default())
-                                    .when(valid, |b| {
-                                        b.on_click(
-                                            cx.listener(|v, _, w, cx| {
-                                                v.regenerate(v.options, w, cx)
-                                            }),
-                                        )
-                                    })
-                                    .test_support(),
+                                icon_label_btn("pw-refresh", LucideIcon::RotateCw, "重新生成")
+                                    .disabled(!valid)
+                                    .tooltip(format!("重新生成 ({mod_key}+R)"))
+                                    .on_click(
+                                        cx.listener(|v, _, w, cx| v.regenerate(v.options, w, cx)),
+                                    ),
                             )
                             .child(
-                                apple_primary_btn("pw-copy", "复制密码", &p)
-                                    .when(!valid, |b| b.opacity(0.45).cursor_default())
-                                    .on_click(cx.listener(|v, _, _, cx| v.copy(cx)))
-                                    .test_support(),
+                                apple_primary_btn("pw-copy", "复制密码")
+                                    .disabled(!valid)
+                                    .tooltip(format!("复制密码 ({mod_key}+C)"))
+                                    .on_click(cx.listener(|v, _, _, cx| v.copy(cx))),
                             ),
                     ),
             )
             .child(
-                apple_field_shell(&p)
+                div()
+                    .rounded(px(6.))
+                    .bg(p.field_bg)
+                    .border_1()
+                    .border_color(p.border)
                     .min_h(px(56.))
                     .flex()
                     .flex_col()
@@ -399,6 +449,28 @@ impl Render for PasswordView {
             .size_full()
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| {
+                if v.is_composing(cx)
+                    || v.length.read(cx).focus_handle(cx).is_focused(w)
+                    || v.output.read(cx).focus_handle(cx).is_focused(w)
+                {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                let mods = ev.keystroke.modifiers;
+                if mods.secondary(cx) && !mods.shift && !mods.alt {
+                    if key.eq_ignore_ascii_case("c") {
+                        v.copy(cx);
+                        cx.stop_propagation();
+                    } else if key.eq_ignore_ascii_case("r") {
+                        v.regenerate(v.options, w, cx);
+                        cx.stop_propagation();
+                    }
+                } else if key == "enter" && mods == Modifiers::default() {
+                    v.regenerate(v.options, w, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 apple_tool_header(self.embedded, &p)
                     .child(
@@ -409,7 +481,8 @@ impl Render for PasswordView {
                             .child("密码生成"),
                     )
                     .child(
-                        apple_ghost_btn("pw-reset", "恢复默认", &p)
+                        apple_ghost_btn("pw-reset", "恢复默认")
+                            .disabled(is_default)
                             .occlude()
                             .on_click(cx.listener(|v, _, w, cx| {
                                 let options = PasswordOptions::default();
@@ -417,8 +490,7 @@ impl Render for PasswordView {
                                     s.set_value(options.length.to_string(), w, cx)
                                 });
                                 v.regenerate(options, w, cx);
-                            }))
-                            .test_support(),
+                            })),
                     ),
             )
             .child(
@@ -546,5 +618,38 @@ mod tests {
             assert_eq!(v.options.length, 128);
             assert!(v.output.read(cx).value() == value);
         });
+    }
+
+    #[test]
+    fn length_enter_clamps_invalid_input_and_shortcut_regenerates() {
+        let mut app = app();
+        let (view, cx) = render(&mut app, |w, cx| PasswordView::new(true, w, cx));
+        cx.simulate_resize(size(px(752.), px(540.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            view.read(cx).length.clone().update(cx, |s, cx| {
+                s.focus(w, cx);
+                s.set_selected_range(0..2, cx);
+            });
+        });
+        cx.simulate_input("2");
+        cx.update(|_, cx| assert!(view.read(cx).valid_length(cx).is_none()));
+        cx.simulate_keystrokes("enter");
+        let before = cx.update(|w, cx| {
+            w.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.options.length, suntools_tools::password::MIN_LENGTH);
+            assert_eq!(
+                v.length.read(cx).value().as_str(),
+                suntools_tools::password::MIN_LENGTH.to_string()
+            );
+            v.output.entity_id()
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        });
+        cx.update(|_, cx| assert_ne!(view.read(cx).output.entity_id(), before));
     }
 }

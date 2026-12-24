@@ -11,19 +11,19 @@ use crate::state::{
     copy_text_to_clipboard, read_text_from_clipboard, run_embedded_dialog, spawn_shell_action,
 };
 use crate::ui::{
-    EmptyState, EmptyStateKind, EmptyStateSize, Palette, RADIUS_PANEL, SPACE_2, SPACE_3, SPACE_4,
-    SPACE_5, TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind, ToastState, apple_field_shell,
-    apple_filled_btn, apple_ghost_btn, apple_icon_btn, apple_pill_chip, apple_primary_btn,
-    apple_tool_header, font_mono, inline_error, readonly_output, render_toast_overlay,
-    section_label, status_badge, surface_card, with_tip,
+    EmptyState, EmptyStateSize, INPUT_H, Palette, RADIUS_PANEL, SPACE_2, SPACE_3, SPACE_4, SPACE_5,
+    TEXT_2XS, TEXT_MD, TEXT_SM, TEXT_XS, ToastKind, ToastState, apple_filled_btn, apple_ghost_btn,
+    apple_icon_btn, apple_input, apple_pill_chip, apple_primary_btn, apple_tool_header, font_mono,
+    inline_error, readonly_output, render_toast_overlay, section_label, status_badge, surface_card,
+    with_tip,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::Icon;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hash_state::HashState;
@@ -49,6 +49,7 @@ pub struct CryptoView {
     hash_cancel: Option<Arc<AtomicBool>>,
     transform_task: Option<Task<()>>,
     transforming: bool,
+    transform_reverse: bool,
     picking_file: bool,
     expected_hash: Entity<InputState>,
     cipher_kind: CipherKind,
@@ -174,6 +175,7 @@ impl CryptoView {
             hash_cancel: None,
             transform_task: None,
             transforming: false,
+            transform_reverse: false,
             picking_file: false,
             expected_hash,
             cipher_kind: CipherKind::Aes128Gcm,
@@ -223,6 +225,7 @@ impl CryptoView {
     pub(super) fn cancel_transform_task(&mut self) {
         self.transform_task = None;
         self.transforming = false;
+        self.transform_reverse = false;
     }
 
     pub fn detach(&self, cx: &App) -> super::ToolBuilder {
@@ -306,7 +309,7 @@ impl CryptoView {
         cx.notify();
     }
 
-    fn paste_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_into_input(window: &mut Window, cx: &mut Context<Self>) {
         let pending = spawn_shell_action(read_text_from_clipboard);
         cx.spawn_in(window, async move |this, cx| {
             let res = pending.await;
@@ -417,6 +420,7 @@ impl CryptoView {
         if self.input.read(cx).value().len() > ASYNC_CRYPTO_BYTES {
             self.inline_err = None;
             self.transforming = true;
+            self.transform_reverse = reverse;
             self.transform_task = Some(crate::views::background(
                 cx,
                 false,
@@ -424,6 +428,7 @@ impl CryptoView {
                 |this, result, cx| {
                     this.transform_task = None;
                     this.transforming = false;
+                    this.transform_reverse = false;
                     this.apply_transform_result(result, cx);
                 },
             ));
@@ -470,6 +475,8 @@ impl CryptoView {
     }
 
     fn render_input_card(&self, title: &'static str, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let char_count = self.input.read(cx).value().chars().count();
+        let input_empty = char_count == 0;
         surface_card(p)
             .p_0()
             .flex_1()
@@ -484,26 +491,42 @@ impl CryptoView {
                     .pr(px(8.))
                     .border_b_1()
                     .border_color(p.border_subtle)
-                    .child(section_label(title, p))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(section_label(title, p))
+                            .when(!input_empty, |el| {
+                                el.child(
+                                    div()
+                                        .font_family(font_mono())
+                                        .text_size(px(TEXT_2XS))
+                                        .text_color(p.text_placeholder)
+                                        .child(format!("{char_count} 字符")),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(2.))
                             .child(
-                                apple_ghost_btn("paste-in", "粘贴", p)
+                                apple_ghost_btn("paste-in", "粘贴")
                                     .h(px(24.))
                                     .px(px(8.))
                                     .text_size(px(TEXT_XS))
-                                    .on_click(cx.listener(|t, _, w, cx| {
-                                        t.paste_into_input(w, cx);
+                                    .on_click(cx.listener(|_, _, w, cx| {
+                                        Self::paste_into_input(w, cx);
                                     })),
                             )
                             .child(
-                                apple_ghost_btn("clr-in", "清空", p)
+                                apple_ghost_btn("clr-in", "清空")
                                     .h(px(24.))
                                     .px(px(8.))
                                     .text_size(px(TEXT_XS))
+                                    .disabled(input_empty)
                                     .on_click(cx.listener(|t, _, w, cx| {
                                         t.clear_input(w, cx);
                                     })),
@@ -527,6 +550,8 @@ impl CryptoView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let out_chars = self.output.chars().count();
+        let output_empty = self.output.is_empty();
         // Keep the selection across redraws, but never reuse a previous result's editor history.
         let field = self.output_field.get_or_insert_with(|| {
             cx.new(|cx| {
@@ -549,12 +574,30 @@ impl CryptoView {
                     .pr(px(8.))
                     .border_b_1()
                     .border_color(p.border_subtle)
-                    .child(section_label(title, p))
                     .child(
-                        apple_ghost_btn("cp-out", "复制", p)
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(section_label(title, p))
+                            .when(!output_empty, |el| {
+                                el.child(
+                                    div()
+                                        .font_family(font_mono())
+                                        .text_size(px(TEXT_2XS))
+                                        .text_color(p.text_placeholder)
+                                        .whitespace_nowrap()
+                                        .child(format!("{out_chars} 字符")),
+                                )
+                            }),
+                    )
+                    .child(
+                        apple_ghost_btn("cp-out", "复制")
                             .h(px(24.))
                             .px(px(8.))
                             .text_size(px(TEXT_XS))
+                            .disabled(output_empty)
                             .on_click(cx.listener(|t, _, _, cx| {
                                 t.copy_with_toast("结果", &t.output.clone(), cx);
                             })),
@@ -584,7 +627,7 @@ impl Render for CryptoView {
             0 => self.render_encoding_view(&p, window, cx),
             1 => self.render_hash_view(&p, window, cx),
             2 => self.render_cipher_view(&p, window, cx),
-            _ => self.render_jwt_view(&p, cx),
+            _ => self.render_jwt_view(&p, window, cx),
         };
         div()
             .relative()

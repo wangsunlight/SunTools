@@ -15,6 +15,7 @@ use crate::window_manager;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -915,8 +916,13 @@ impl Render for ScreenshotOverlayView {
                             .into()
                         }
                     });
-                let divider = || div().flex_shrink_0().w(px(1.)).h(px(22.))
-                    .mx(px(gap.min(3.))).bg(dark_p.border);
+                let divider = || {
+                    Separator::vertical()
+                        .w(px(1.))
+                        .h(px(22.))
+                        .mx(px(gap.min(3.)))
+                        .color(dark_p.border)
+                };
                 let above = selection.is_some_and(|r| pos.y < px(r.y));
                 el.child(anchored().anchor(Anchor::TopRight).position(pos)
                     .snap_to_window_with_margin(px(OVERLAY_EDGE_PAD))
@@ -1056,6 +1062,7 @@ impl Render for ScreenshotOverlayView {
                                         .xsmall()
                                         .ghost()
                                         .icon(LucideIcon::X)
+                                        .tooltip("关闭 (Esc)")
                                         .on_click(cx.listener(|t, _, w, cx| t.close_scan_popup(w, cx))),
                                 ),
                         )

@@ -1,14 +1,15 @@
 use crate::state::copy_text_to_clipboard;
 use crate::ui::{
-    EmptyState, EmptyStateKind, EmptyStateSize, Palette, SPACE_2, SPACE_3, SPACE_4, SPACE_5,
-    TEXT_BASE, TEXT_MD, TEXT_SM, ToastKind, ToastState, apple_field_shell, apple_icon_btn,
+    EmptyState, EmptyStateSize, INPUT_H, Palette, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_BASE,
+    TEXT_MD, TEXT_SM, ToastKind, ToastState, apple_filled_btn, apple_icon_btn, apple_input,
     apple_primary_btn, apple_tool_header, icon_label_btn, inline_error, preview_line,
-    render_toast_overlay, surface_card, with_tip,
+    render_toast_overlay, surface_card,
 };
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::net::IpAddr;
@@ -241,7 +242,6 @@ impl IpView {
                     view.toast.clear();
                 }
                 InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => view.submit(cx),
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         );
@@ -319,11 +319,9 @@ impl IpView {
                             .child(field),
                     )
                     .child(
-                        with_tip(
-                            apple_icon_btn(("ip-copy", i), LucideIcon::Copy, p),
-                            format!("复制{label}"),
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| view.copy(&value, cx))),
+                        apple_icon_btn(("ip-copy", i), LucideIcon::Copy)
+                            .tooltip(format!("复制{label}"))
+                            .on_click(cx.listener(move |view, _, _, cx| view.copy(&value, cx))),
                     ),
             );
         }
@@ -339,6 +337,8 @@ impl Render for IpView {
         let loading = matches!(queries.current(), Lookup::Loading { .. });
         let local = queries.local();
         let ipv6 = queries.ip.is_some_and(|ip| ip.to_canonical().is_ipv6());
+        let has_parsed_ip = queries.ip.is_some();
+        let input_empty = self.input.read(cx).value().trim().is_empty();
         let hint = if local {
             "内网和保留地址仅在本地识别。"
         } else if ipv6 {
@@ -350,7 +350,6 @@ impl Render for IpView {
         } else {
             "公网 IP 将发送至 ipwho.is，内网和保留地址仅在本地识别。"
         };
-        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let tabs = TabBar::new("ip-source-tabs")
             .segmented()
             .xsmall()
@@ -384,25 +383,47 @@ impl Render for IpView {
         );
         let body = match self.lookup.read(cx).current() {
             Lookup::Idle => EmptyState::new(
-                EmptyStateKind::FirstUse,
                 EmptyStateSize::Page,
                 LucideIcon::Globe,
                 "查询归属地和运营商",
             )
             .description("输入 IP 地址后按 Enter 查询，例如 8.8.8.8。")
             .render(&p),
-            Lookup::Loading { .. } => EmptyState::new(
-                EmptyStateKind::FirstUse,
-                EmptyStateSize::Page,
-                LucideIcon::Globe,
-                format!("正在通过 {} 查询…", source.name()),
-            )
-            .render(&p),
-            Lookup::Failed(message) => inline_error(*message, &p),
+            Lookup::Loading { .. } => div()
+                .id("ip-loading")
+                .flex()
+                .flex_col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(SPACE_3))
+                .pb(px(32.))
+                .child(Spinner::new())
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.text_secondary)
+                        .child(format!("正在通过 {} 查询…", source.name())),
+                )
+                .into_any_element(),
+            Lookup::Failed(message) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(SPACE_3))
+                .child(inline_error(*message, &p))
+                .when(has_parsed_ip, |el| {
+                    el.child(
+                        apple_filled_btn("ip-retry", "重试")
+                            .icon(LucideIcon::RotateCw)
+                            .on_click(cx.listener(|v, _, _, cx| v.submit(cx))),
+                    )
+                })
+                .into_any_element(),
             Lookup::Ready { rows, .. } => {
                 let rows = rows.clone();
                 header = header.child(
-                    icon_label_btn("ip-copy-all", LucideIcon::Copy, "复制全部", &p)
+                    icon_label_btn("ip-copy-all", LucideIcon::Copy, "复制全部")
                         .occlude()
                         .on_click(cx.listener(|view, _, _, cx| {
                             if let Lookup::Ready { rows, .. } = view.lookup.read(cx).current() {
@@ -415,43 +436,33 @@ impl Render for IpView {
                             }
                         })),
                 );
-                div().child(Self::results(&rows, &p, window, cx)).child(
-                    div()
-                        .mt(px(SPACE_3))
-                        .text_size(px(TEXT_SM))
-                        .text_color(p.text_secondary)
-                        .child(if local {
-                            "此地址没有公网归属地。".to_owned()
-                        } else {
-                            format!("数据来自 {}，归属地仅供参考。", source.name())
-                        }),
-                )
+                div()
+                    .child(Self::results(&rows, &p, window, cx))
+                    .child(
+                        div()
+                            .mt(px(SPACE_3))
+                            .text_size(px(TEXT_SM))
+                            .text_color(p.text_secondary)
+                            .child(if local {
+                                "此地址没有公网归属地。".to_owned()
+                            } else {
+                                format!("数据来自 {}，归属地仅供参考。", source.name())
+                            }),
+                    )
+                    .into_any_element()
             }
         };
-        let input = apple_field_shell(&p)
-            .flex()
+        let input = apple_input("ip-input", &self.input, INPUT_H, &p)
+            .aria_label("IP 地址")
+            .cleanable(true)
             .flex_1()
-            .min_w_0()
-            .items_center()
-            .h(px(36.))
-            .px(px(SPACE_3))
-            .when(focused, |el| el.border_color(p.brand))
-            .child(
-                Input::new(&self.input)
-                    .aria_label("IP 地址")
-                    .small()
-                    .appearance(false)
-                    .cleanable(true),
-            );
-        let button = apple_primary_btn("ip-submit", if loading { "查询中…" } else { "查询" }, &p)
-            .test_support()
-            .h(px(36.))
-            .w(px(84.))
-            .flex_shrink_0()
-            .when(loading, |el| el.opacity(0.55).cursor_default())
-            .when(!loading, |el| {
-                el.on_click(cx.listener(|v, _, _, cx| v.submit(cx)))
-            });
+            .min_w_0();
+        let button = apple_primary_btn("ip-submit", if loading { "查询中…" } else { "查询" })
+            .h(px(INPUT_H))
+            .w(px(80.))
+            .disabled(input_empty && !loading)
+            .loading(loading)
+            .on_click(cx.listener(|v, _, _, cx| v.submit(cx)));
         div()
             .relative()
             .flex()

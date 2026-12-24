@@ -30,6 +30,31 @@ impl Default for PasswordOptions {
 }
 
 impl PasswordOptions {
+    /// Number of unique candidate characters selected by the active options.
+    pub fn alphabet_size(&self) -> usize {
+        let groups = [
+            (self.lowercase, "abcdefghijklmnopqrstuvwxyz"),
+            (self.uppercase, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            (self.digits, "0123456789"),
+            (self.symbols, SYMBOLS),
+        ];
+        groups
+            .into_iter()
+            .filter(|(enabled, _)| *enabled)
+            .flat_map(|(_, chars)| chars.chars())
+            .filter(|&ch| !self.exclude_similar || !SIMILAR.contains(ch))
+            .count()
+    }
+
+    /// Estimated Shannon entropy in bits (`length * log2(alphabet_size)`).
+    pub fn entropy_bits(&self) -> f64 {
+        let n = self.alphabet_size();
+        if n <= 1 {
+            return 0.0;
+        }
+        (self.length.clamp(MIN_LENGTH, MAX_LENGTH) as f64) * (n as f64).log2()
+    }
+
     /// Draw from the selected alphabet, rejecting candidates missing a required
     /// class. This gives each valid string of the requested length equal weight.
     pub fn generate(&self) -> Option<String> {
@@ -131,5 +156,27 @@ mod tests {
                 assert_eq!(text.chars().any(|c| SYMBOLS.contains(c)), options.symbols);
             }
         }
+    }
+
+    #[test]
+    fn entropy_bits_tracks_alphabet_and_length() {
+        let none = PasswordOptions {
+            lowercase: false,
+            uppercase: false,
+            digits: false,
+            symbols: false,
+            ..Default::default()
+        };
+        assert_eq!(none.alphabet_size(), 0);
+        assert_eq!(none.entropy_bits(), 0.0);
+
+        let full = PasswordOptions::default();
+        let no_similar = PasswordOptions {
+            exclude_similar: true,
+            ..full
+        };
+        assert!(full.alphabet_size() > no_similar.alphabet_size());
+        assert!(full.entropy_bits() > no_similar.entropy_bits());
+        assert!(full.entropy_bits() > 96.0);
     }
 }

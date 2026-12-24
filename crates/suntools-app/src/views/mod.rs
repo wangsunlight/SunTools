@@ -115,7 +115,7 @@ impl Render for DetachedToolShell {
             .track_focus(&self.focus_handle)
             .size_full()
             .font_family(crate::ui::font_sans())
-            .bg(p.stage_opaque)
+            .bg(p.stage)
             .text_color(p.text)
             .on_mouse_down(
                 MouseButton::Left,
@@ -210,5 +210,131 @@ mod tests {
             "ctrl-w"
         });
         assert!(app.windows().is_empty());
+    }
+
+    #[test]
+    fn inputs_and_adjacent_buttons_align_in_height() {
+        use crate::ui::{CONTROL_H, INPUT_H};
+        use gpui_kit::{Bounds, Pixels, px, size, test::TestWindowExt};
+
+        fn assert_aligned(label: &str, a: Bounds<Pixels>, b: Bounds<Pixels>, expected_h: Pixels) {
+            assert_eq!(a.size.height, expected_h, "{label}: lhs height {a:?}");
+            assert_eq!(b.size.height, expected_h, "{label}: rhs height {b:?}");
+            assert_eq!(a.top(), b.top(), "{label}: top mismatch {a:?} vs {b:?}");
+            assert_eq!(
+                a.bottom(),
+                b.bottom(),
+                "{label}: bottom mismatch {a:?} vs {b:?}"
+            );
+        }
+
+        let mut app = app();
+
+        // 1. IP view (INPUT_H input + INPUT_H submit button)
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::ip::IpView::new(Some("127.0.0.1".into()), true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(540.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_aligned(
+                "IP",
+                w.find("ip-input").bounds(),
+                w.find("ip-submit").bounds(),
+                px(INPUT_H),
+            );
+        });
+
+        // 2. cURL view (INPUT_H URL bar + CONTROL_H KV row)
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::curl::CurlView::new(
+                Some("https://api.example.com/v1/items?a=1".into()),
+                true,
+                w,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(752.), px(540.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let method = w.find("curl-method-btn").bounds();
+            let url = w.find("curl-url-input").bounds();
+            let send = w.find("curl-send").bounds();
+            assert_aligned("cURL method-url", method, url, px(INPUT_H));
+            assert_aligned("cURL url-send", url, send, px(INPUT_H));
+
+            let kv_k = w.find(("curl-kv-key", 1u64)).bounds();
+            let kv_v = w.find(("curl-kv-val", 1u64)).bounds();
+            let kv_del = w.find(("curl-kv-del", 1u64)).bounds();
+            assert_aligned("cURL KV key-val", kv_k, kv_v, px(CONTROL_H));
+            assert_aligned("cURL KV val-del", kv_v, kv_del, px(CONTROL_H));
+        });
+
+        // 3. Password view (CONTROL_H chips, - / + buttons, and length input)
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::password::PasswordView::new(true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(540.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let chip = w.find(("pw-size", 16usize)).bounds();
+            let minus = w.find("pw-minus").bounds();
+            let len = w.find("pw-length-input").bounds();
+            let plus = w.find("pw-plus").bounds();
+            assert_aligned("Password chip-minus", chip, minus, px(CONTROL_H));
+            assert_aligned("Password minus-input", minus, len, px(CONTROL_H));
+            assert_aligned("Password input-plus", len, plus, px(CONTROL_H));
+        });
+
+        // 4. Crypto Cipher (INPUT_H key input + copy/gen buttons) & Hash (INPUT_H expected input)
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::crypto::CryptoView::new(2, None, None, true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(590.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let key_in = w.find("cipher-key-input").bounds();
+            let cp = w.find("copy-key").bounds();
+            let gen_btn = w.find("gen-key").bounds();
+            assert_aligned("Cipher key-copy", key_in, cp, px(INPUT_H));
+            assert_aligned("Cipher copy-gen", cp, gen_btn, px(INPUT_H));
+        });
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::crypto::CryptoView::new(1, None, None, true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(590.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(
+                w.find("hash-expected-input").bounds().size.height,
+                px(INPUT_H)
+            );
+        });
+
+        // 5. Timestamp view (INPUT_H input + 40px hero clock)
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::timestamp::TimestampView::new(Some("1700000000".into()), true, w, cx)
+        });
+        cx.simulate_resize(size(px(752.), px(640.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("ts-input").bounds().size.height, px(INPUT_H));
+            assert_eq!(w.find("ts-clock-text").bounds().size.height, px(40.));
+        });
+
+        // 6. Settings view (CONTROL_H hotkey recorder + CONTROL_H clear button)
+        let (_, cx) = render(&mut app, |w, cx| {
+            super::settings::SettingsView::new(true, w, cx)
+        });
+        cx.simulate_resize(size(px(700.), px(560.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert_aligned(
+                "Settings hotkey",
+                w.find("hk-launcher").bounds(),
+                w.find(("hk-launcher", 2usize)).bounds(),
+                px(CONTROL_H),
+            );
+        });
     }
 }

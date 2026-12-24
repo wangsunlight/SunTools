@@ -87,12 +87,12 @@ impl CryptoView {
             .child(section_label(label, p))
             .when_some(field.cloned(), |bar, source| {
                 bar.child(
-                    with_tip(apple_icon_btn(id, LucideIcon::Copy, p), "复制整段")
+                    apple_icon_btn(id, LucideIcon::Copy)
+                        .tooltip("复制整段")
                         .on_click(cx.listener(move |t, _, _, cx| {
                             let text = source.read(cx).value();
                             t.copy_with_toast(title, &text, cx);
-                        }))
-                        .test_support(),
+                        })),
                 )
             });
         let content = div()
@@ -116,7 +116,14 @@ impl CryptoView {
     }
 
     #[inline(never)]
-    pub(super) fn render_jwt_view(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_jwt_view(
+        &self,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let narrow = window.viewport_size().width < px(640.);
+        let input_empty = self.input.read(cx).value().is_empty();
         let status_info = self.jwt_decoded.as_ref().and_then(|r| {
             let j = r.as_ref().ok()?;
             Some((j.is_expired, j.is_not_yet_valid))
@@ -192,19 +199,20 @@ impl CryptoView {
                                             .items_center()
                                             .gap(px(2.))
                                             .child(
-                                                apple_ghost_btn("paste-jwt-in", "粘贴", p)
+                                                apple_ghost_btn("paste-jwt-in", "粘贴")
                                                     .h(px(22.))
                                                     .px(px(7.))
                                                     .text_size(px(TEXT_XS))
-                                                    .on_click(cx.listener(|t, _, w, cx| {
-                                                        t.paste_into_input(w, cx);
+                                                    .on_click(cx.listener(|_, _, w, cx| {
+                                                        Self::paste_into_input(w, cx);
                                                     })),
                                             )
                                             .child(
-                                                apple_ghost_btn("clr-jwt-in", "清空", p)
+                                                apple_ghost_btn("clr-jwt-in", "清空")
                                                     .h(px(22.))
                                                     .px(px(7.))
                                                     .text_size(px(TEXT_XS))
+                                                    .disabled(input_empty)
                                                     .on_click(cx.listener(|t, _, w, cx| {
                                                         t.clear_input(w, cx);
                                                     })),
@@ -233,7 +241,6 @@ impl CryptoView {
                             .overflow_y_scroll()
                             .child(match self.jwt_decoded.as_ref() {
                                 None => EmptyState::new(
-                                    EmptyStateKind::FirstUse,
                                     EmptyStateSize::Page,
                                     LucideIcon::KeyRound,
                                     "等待输入 JWT",
@@ -242,7 +249,7 @@ impl CryptoView {
                                     "在上方粘贴 header.payload.signature（支持 Bearer 前缀），离线解码内容与时间声明，不验证签名。",
                                 )
                                 .render(p),
-                                Some(Err(err)) => div().child(inline_error(err.clone(), p)),
+                                Some(Err(err)) => inline_error(err.clone(), p).into_any_element(),
                                 Some(Ok(j)) => {
                                     div()
                                         .flex()
@@ -261,24 +268,34 @@ impl CryptoView {
                                                             .text_size(px(TEXT_2XS + 0.5))
                                                             .text_color(p.text_muted)
                                                             .child(*label)
-                                                            .child(div().id(*label).test_support().w(px(172.))
-                                                                .child(readonly_line(field, label)
-                                                                    .text_size(px(TEXT_2XS))
-                                                                    .text_color(p.text_muted)
-                                                                    .h(px(20.))))
+                                                            .child(div().id(*label).test_support().w(px(186.))
+                                                                .child(Styled::h(
+                                                                    readonly_line(field, label)
+                                                                        .text_size(px(TEXT_2XS))
+                                                                        .text_color(p.text_muted),
+                                                                    px(20.),
+                                                                )))
                                                     })),
                                             )
                                         })
                                         .child(
-                                            div().flex().gap(px(SPACE_4))
-                                                .child(Self::jwt_section("cp-jh", "HEADER", Some(&j.header), p, cx)
-                                                    .w(px(240.)))
-                                                .child(Self::jwt_section("cp-jp", "PAYLOAD", Some(&j.payload), p, cx)
-                                                    .flex_1()),
+                                            div()
+                                                .flex()
+                                                .when(narrow, |el| el.flex_col())
+                                                .gap(px(SPACE_4))
+                                                .child(
+                                                    Self::jwt_section("cp-jh", "HEADER", Some(&j.header), p, cx)
+                                                        .when(!narrow, |el| el.w(px(240.))),
+                                                )
+                                                .child(
+                                                    Self::jwt_section("cp-jp", "PAYLOAD", Some(&j.payload), p, cx)
+                                                        .flex_1(),
+                                                ),
                                         )
                                         .child(Self::jwt_section(
                                             "cp-js", "SIGNATURE", j.signature.as_ref(), p, cx,
                                         ))
+                                        .into_any_element()
                                 }
                             }),
                     ),

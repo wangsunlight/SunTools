@@ -558,6 +558,7 @@ impl Render for PinView {
                                         .xsmall()
                                         .ghost()
                                         .icon(LucideIcon::X)
+                                        .tooltip("关闭 (Esc)")
                                         .on_click(cx.listener(|t, _, w, cx| t.close_ocr(w, cx))),
                                 ))
                         })

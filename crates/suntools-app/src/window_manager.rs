@@ -46,10 +46,6 @@ pub fn launcher_width(cx: &App) -> f32 {
         .with_config(|cfg| cfg.default_window_width)
 }
 
-pub fn launcher_background() -> WindowBackgroundAppearance {
-    WindowBackgroundAppearance::Opaque
-}
-
 /// Recompute the current search and the home layout after the index is swapped.
 pub fn apps_refreshed(cx: &mut App) {
     let launcher = {
@@ -86,7 +82,7 @@ pub fn open_launcher_window(show_immediately: bool, cx: &mut App) {
         window_bounds: Some(WindowBounds::centered(None, init_size, cx)),
         titlebar: None,
         window_decorations: Some(WindowDecorations::Client),
-        window_background: launcher_background(),
+        window_background: WindowBackgroundAppearance::Opaque,
         kind: WindowKind::PopUp,
         focus: show_immediately,
         show: show_immediately,

@@ -1,13 +1,13 @@
 use crate::state::copy_text_to_clipboard;
 use crate::ui::{
-    Palette, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_2XS, TEXT_BASE, TEXT_MD, TEXT_SM, TEXT_XS,
-    ToastKind, ToastState, apple_field_shell, apple_filled_btn, apple_icon_btn, apple_pill_chip,
-    apple_tool_header, inline_error, readonly_line, render_toast_overlay, surface_card, with_tip,
+    INPUT_H, Palette, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_2XS, TEXT_BASE, TEXT_MD, TEXT_SM,
+    TEXT_XS, ToastKind, ToastState, apple_filled_btn, apple_icon_btn, apple_input, apple_pill_chip,
+    apple_tool_header, inline_error, readonly_line, render_toast_overlay, surface_card,
 };
 use chrono::{Local, TimeZone};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::Duration;
@@ -293,13 +293,11 @@ impl TimestampView {
                     .test_support(),
             )
             .child(
-                with_tip(
-                    apple_icon_btn(id, LucideIcon::Copy, p),
-                    format!("复制{label}"),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.copy_value(&field.read(cx).value(), cx);
-                })),
+                apple_icon_btn(id, LucideIcon::Copy)
+                    .tooltip(format!("复制{label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_value(&field.read(cx).value(), cx);
+                    })),
             )
     }
 }
@@ -330,8 +328,17 @@ impl Render for TimestampView {
 
         // Split `2026-12-18 03:59:56 +08:00` cleanly into date+time and offset
         let (clock_main, clock_tz) = match self.now.local_str.rsplit_once(' ') {
-            Some((a, b)) => (a.to_string(), b.to_string()),
+            Some((a, b)) => (
+                a.split_once('.').map_or(a, |(whole, _)| whole).to_string(),
+                b.to_string(),
+            ),
             None => (self.now.local_str.clone(), String::new()),
+        };
+        let narrow = window.viewport_size().width < px(580.);
+        let clock_font = if window.viewport_size().width < px(640.) {
+            22.
+        } else {
+            26.
         };
 
         let clock = Self::time_field("ts-clock", &clock_main, window, cx);
@@ -361,8 +368,17 @@ impl Render for TimestampView {
                                 apple_filled_btn(
                                     "pause-clk",
                                     if self.paused { "继续计时" } else { "暂停" },
-                                    &p,
                                 )
+                                .icon(if self.paused {
+                                    LucideIcon::Play
+                                } else {
+                                    LucideIcon::Pause
+                                })
+                                .tooltip(if self.paused {
+                                    "恢复实时时钟"
+                                } else {
+                                    "暂停实时时钟"
+                                })
                                 .on_click(cx.listener(|t, _, _, cx| {
                                     t.paused = !t.paused;
                                     if !t.paused {
@@ -391,18 +407,19 @@ impl Render for TimestampView {
                     .child(
                         surface_card(&p)
                             .rounded(px(16.))
-                            .p(px(22.))
+                            .p(px(if narrow { 16. } else { 22. }))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
+                                    .when(narrow, |el| el.flex_col().items_stretch())
+                                    .when(!narrow, |el| el.items_center().justify_between())
                                     .gap(px(SPACE_4))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .flex_1().min_w_0()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap(px(6.))
                                             .child(
                                                 div()
@@ -427,21 +444,43 @@ impl Render for TimestampView {
                                                             }),
                                                     ),
                                             )
-                                            .child(div().id("ts-clock-text").test_support()
-                                                .child(readonly_line(&clock, "当前时间")
-                                                    .h(px(40.))
-                                                    .text_size(px(28.))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.text))),
+                                            .child(
+                                                div().id("ts-clock-text").test_support().child(
+                                                    Styled::h(
+                                                        readonly_line(&clock, "当前时间")
+                                                            .text_size(px(clock_font))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(p.text),
+                                                        px(40.),
+                                                    ),
+                                                ),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_col()
+                                            .when(!narrow, |el| el.flex_col())
+                                            .when(narrow, |el| el.flex_wrap())
                                             .flex_shrink_0()
                                             .gap(px(6.))
-                                            .child(Self::copy_row("cp-now-s", "秒", &now_sec_str, &p, true, window, cx))
-                                            .child(Self::copy_row("cp-now-ms", "毫秒", &now_ms_str, &p, true, window, cx)),
+                                            .child(Self::copy_row(
+                                                "cp-now-s",
+                                                "秒",
+                                                &now_sec_str,
+                                                &p,
+                                                true,
+                                                window,
+                                                cx,
+                                            ))
+                                            .child(Self::copy_row(
+                                                "cp-now-ms",
+                                                "毫秒",
+                                                &now_ms_str,
+                                                &p,
+                                                true,
+                                                window,
+                                                cx,
+                                            )),
                                     ),
                             ),
                     )
@@ -452,25 +491,18 @@ impl Render for TimestampView {
                             .flex_col()
                             .gap(px(SPACE_2))
                             .child(
-                                apple_field_shell(&p)
-                                    .h(px(36.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div().flex_1().child(
-                                            Input::new(&self.input)
-                                                .small()
-                                                .appearance(false)
-                                                .cleanable(true),
-                                        ),
-                                    ),
+                                apple_input("ts-input", &self.input, INPUT_H, &p)
+                                    .aria_label("时间戳或日期时间")
+                                    .cleanable(true)
+                                    .w_full(),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(SPACE_2))
                                     .child(
                                         div()
                                             .flex()
@@ -685,6 +717,31 @@ mod tests {
                 v.set_active(true, cx);
                 assert!(v.tick_task.is_some());
             });
+        });
+    }
+
+    #[test]
+    fn narrow_viewport_stacks_clock_card_without_horizontal_overflow() {
+        let mut app = app();
+        let (_, cx) = render(&mut app, |w, cx| {
+            let mut v = TimestampView::new(Some("1700000000".into()), false, w, cx);
+            v.paused = true;
+            v.now = from_unix_seconds(1700000000).unwrap();
+            v
+        });
+        cx.simulate_resize(size(px(480.), px(620.)));
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let clock = w.find("ts-clock-text").bounds();
+            let sec = w.find("ts-output-cp-now-s").bounds();
+            let ms = w.find("ts-output-cp-now-ms").bounds();
+            assert!(clock.right() <= px(480.), "clock overflow: {clock:?}");
+            assert!(sec.right() <= px(480.), "sec overflow: {sec:?}");
+            assert!(ms.right() <= px(480.), "ms overflow: {ms:?}");
+            assert!(
+                sec.top() >= clock.bottom(),
+                "expected compact copy rows stacked below clock: sec={sec:?} clock={clock:?}"
+            );
         });
     }
 }

@@ -70,6 +70,7 @@ impl CryptoView {
         let rows = &self.hash.digests;
         let has_expected = !expected.is_empty();
         let any_match = has_expected && rows.iter().any(|(_, v)| v.eq_ignore_ascii_case(&expected));
+        let input_empty = self.input.read(cx).value().is_empty();
 
         div()
             .flex()
@@ -91,20 +92,21 @@ impl CryptoView {
                                     .child("哈希校验"),
                             )
                             .child(
-                                with_tip(
-                                    apple_filled_btn("pick-file", "选择文件", p),
-                                    if cfg!(target_os = "macos") {
+                                apple_filled_btn("pick-file", "选择文件")
+                                    .loading(self.picking_file)
+                                    .tooltip(if cfg!(target_os = "macos") {
                                         "选择文件  ⌘O"
                                     } else {
                                         "选择文件  Ctrl+O"
-                                    },
-                                )
-                                .on_click(cx.listener(|t, _, w, cx| t.pick_and_hash_file(w, cx))),
+                                    })
+                                    .on_click(
+                                        cx.listener(|t, _, w, cx| t.pick_and_hash_file(w, cx)),
+                                    ),
                             )
                             .when(
                                 self.hash.path().is_some() && !self.hash.pending && rows.is_empty(),
                                 |el| {
-                                    el.child(apple_ghost_btn("retry-file", "重试", p).on_click(
+                                    el.child(apple_ghost_btn("retry-file", "重试").on_click(
                                         cx.listener(|t, _, _, cx| {
                                             if let Some(path) = t.hash.path() {
                                                 t.hash_file(path.to_owned(), cx);
@@ -121,13 +123,26 @@ impl CryptoView {
                                         .into_owned()
                                 }),
                                 |el, name| {
-                                    el.child(status_badge(
-                                        format!("文件：{name}"),
-                                        p.text_secondary,
-                                        p.fill_secondary,
+                                    let tip = self
+                                        .hash
+                                        .path()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| name.clone());
+                                    el.child(with_tip(
+                                        div().id("hash-file-badge").max_w(px(200.)).child(
+                                            status_badge(
+                                                format!("文件：{name}"),
+                                                p.text_secondary,
+                                                p.fill_secondary,
+                                            )
+                                            .max_w_full()
+                                            .overflow_hidden()
+                                            .text_ellipsis(),
+                                        ),
+                                        tip,
                                     ))
                                     .child(
-                                        apple_ghost_btn("clr-file", "切回文本", p)
+                                        apple_ghost_btn("clr-file", "切回文本")
                                             .h(px(24.))
                                             .text_size(px(TEXT_XS))
                                             .on_click(cx.listener(|t, _, w, cx| {
@@ -161,20 +176,10 @@ impl CryptoView {
                     .p(px(SPACE_5))
                     .gap(px(SPACE_4))
                     .child(
-                        apple_field_shell(p)
-                            .w_full()
-                            .h(px(32.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&self.expected_hash)
-                                        .small()
-                                        .appearance(false)
-                                        .cleanable(true),
-                                ),
-                            ),
+                        apple_input("hash-expected-input", &self.expected_hash, INPUT_H, p)
+                            .aria_label("期望哈希值")
+                            .cleanable(true)
+                            .w_full(),
                     )
                     .when_some(self.inline_err.clone(), |el, e| {
                         el.child(inline_error(e, p))
@@ -196,10 +201,11 @@ impl CryptoView {
                                         .border_color(p.border_subtle)
                                         .child(section_label("待计算文本", p))
                                         .child(
-                                            apple_ghost_btn("clr-h-in", "清空", p)
+                                            apple_ghost_btn("clr-h-in", "清空")
                                                 .h(px(22.))
                                                 .px(px(7.))
                                                 .text_size(px(TEXT_XS))
+                                                .disabled(input_empty)
                                                 .on_click(cx.listener(|t, _, w, cx| {
                                                     t.clear_input(w, cx);
                                                 })),
@@ -242,7 +248,6 @@ impl CryptoView {
                                 .when(!self.hash.pending && rows.is_empty(), |el| {
                                     el.child(
                                         EmptyState::new(
-                                            EmptyStateKind::FirstUse,
                                             EmptyStateSize::Page,
                                             LucideIcon::Hash,
                                             "等待输入或选择文件",
@@ -251,7 +256,7 @@ impl CryptoView {
                                             "单次计算 MD5、SHA-1、SHA-256、SHA-512、SM3 与 CRC32。",
                                         )
                                         .action(
-                                            apple_filled_btn("empty-pick", "选择文件", p).on_click(
+                                            apple_filled_btn("empty-pick", "选择文件").on_click(
                                                 cx.listener(|t, _, w, cx| {
                                                     t.pick_and_hash_file(w, cx);
                                                 }),
@@ -322,21 +327,17 @@ impl CryptoView {
                                                         .test_support(),
                                                 )
                                                 .child(
-                                                    with_tip(
-                                                        apple_icon_btn(
-                                                            ("cp-h", i),
-                                                            LucideIcon::Copy,
-                                                            p,
-                                                        ),
-                                                        format!("复制 {algo}"),
-                                                    )
-                                                    .on_click(cx.listener(move |t, _, _, cx| {
-                                                        t.copy_with_toast(
-                                                            algo,
-                                                            &field.read(cx).value(),
-                                                            cx,
-                                                        );
-                                                    })),
+                                                    apple_icon_btn(("cp-h", i), LucideIcon::Copy)
+                                                        .tooltip(format!("复制 {algo}"))
+                                                        .on_click(cx.listener(
+                                                            move |t, _, _, cx| {
+                                                                t.copy_with_toast(
+                                                                    algo,
+                                                                    &field.read(cx).value(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 )
                                         }),
                                     ))
