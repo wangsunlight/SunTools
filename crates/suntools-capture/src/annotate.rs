@@ -131,6 +131,7 @@ pub struct AnnotationStack {
     items: Arc<Vec<Annotation>>,
     redo: Vec<Annotation>,
     next_badge: u32,
+    revision: u64,
 }
 
 impl Default for AnnotationStack {
@@ -145,7 +146,14 @@ impl AnnotationStack {
             items: Arc::default(),
             redo: Vec::new(),
             next_badge: 1,
+            revision: 0,
         }
+    }
+
+    /// Monotonically incremented whenever the committed annotations change, allowing the overlay
+    /// renderer to reuse cached GPU vector paths without per-frame re-tessellation.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn items(&self) -> &[Annotation] {
@@ -163,6 +171,7 @@ impl AnnotationStack {
         }
         Arc::make_mut(&mut self.items).push(ann);
         self.redo.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn next_badge_number(&self) -> u32 {
@@ -183,6 +192,7 @@ impl AnnotationStack {
                 self.next_badge = max_badge.map_or(1, |n| n.saturating_add(1));
             }
             self.redo.push(last);
+            self.revision = self.revision.wrapping_add(1);
             true
         } else {
             false
@@ -195,6 +205,7 @@ impl AnnotationStack {
                 self.next_badge = self.next_badge.max(number.saturating_add(1));
             }
             Arc::make_mut(&mut self.items).push(item);
+            self.revision = self.revision.wrapping_add(1);
             true
         } else {
             false
@@ -210,6 +221,9 @@ impl AnnotationStack {
     }
 
     pub fn clear(&mut self) {
+        if !self.items.is_empty() || !self.redo.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.items = Arc::default();
         self.redo.clear();
         self.next_badge = 1;
@@ -280,6 +294,34 @@ pub fn render_annotated_crop_bgra(
     let (base, crop_x, crop_y) =
         crate::crop_bgra_to_rgba_with_origin(bgra, width, height, phys_rect)?;
     composite_annotations(base, crop_x, crop_y, scale_x, scale_y, annotations)
+}
+
+/// Crops `bgra` and composites `annotations` directly into a BGRA8 image ready for GPUI
+/// `RenderImage`. When `annotations` is empty, crops raw BGRA bytes with zero channel swizzle.
+pub fn render_annotated_crop_to_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    crop_logical: Rect2D,
+    scale_x: f32,
+    scale_y: f32,
+    annotations: &[Annotation],
+) -> Result<RgbaImage> {
+    if annotations.is_empty() {
+        let phys_rect = logical_to_phys_rect(crop_logical, scale_x, scale_y)?;
+        let (cropped, _, _) = crate::crop_bgra_with_origin(bgra, width, height, phys_rect)?;
+        return Ok(cropped);
+    }
+    let rgba = render_annotated_crop_bgra(
+        bgra,
+        width,
+        height,
+        crop_logical,
+        scale_x,
+        scale_y,
+        annotations,
+    )?;
+    Ok(crate::rgba_to_bgra_in_place(rgba))
 }
 
 fn logical_to_phys_rect(crop_logical: Rect2D, scale_x: f32, scale_y: f32) -> Result<Rect2D> {
@@ -1670,5 +1712,42 @@ mod tests {
         assert_eq!(out.get_pixel(0, 79).0, [20, 40, 60, 180]);
         // Badge interior should be opaque reddish or white digit.
         assert_eq!(out.get_pixel(40, 40).0[3], 255);
+    }
+
+    #[test]
+    fn render_annotated_crop_to_bgra_matches_rgba_pipeline_for_empty_and_annotated() {
+        // Source in BGRA order representing RGBA [210, 120, 40, 255].
+        let bgra_src = RgbaImage::from_pixel(40, 30, image::Rgba([40, 120, 210, 255]));
+        let crop = Rect2D {
+            x: 5.0,
+            y: 5.0,
+            w: 20.0,
+            h: 15.0,
+        };
+        let empty_bgra =
+            render_annotated_crop_to_bgra(bgra_src.as_raw(), 40, 30, crop, 1.0, 1.0, &[]).unwrap();
+        assert_eq!(empty_bgra.dimensions(), (20, 15));
+        assert_eq!(empty_bgra.get_pixel(0, 0).0, [40, 120, 210, 255]);
+
+        let rect_ann = vec![Annotation {
+            kind: AnnotationKind::Rect {
+                rect: Rect2D {
+                    x: 8.0,
+                    y: 8.0,
+                    w: 10.0,
+                    h: 8.0,
+                },
+            },
+            color: ColorRgba::from_rgb(0xFF0000),
+            stroke_width: 2.0,
+        }];
+        let via_bgra =
+            render_annotated_crop_to_bgra(bgra_src.as_raw(), 40, 30, crop, 1.0, 1.0, &rect_ann)
+                .unwrap();
+        let via_rgba = crate::rgba_to_bgra(
+            &render_annotated_crop_bgra(bgra_src.as_raw(), 40, 30, crop, 1.0, 1.0, &rect_ann)
+                .unwrap(),
+        );
+        assert_eq!(via_bgra.as_raw(), via_rgba.as_raw());
     }
 }

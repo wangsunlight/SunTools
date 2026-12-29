@@ -336,7 +336,7 @@ impl Render for OnboardingView {
                     )
                     .child(
                         div()
-                            .text_size(px(TEXT_2XS + 0.5))
+                            .text_size(px(TEXT_2XS))
                             .text_color(p.text_muted)
                             .child(format!(
                                 "贴图剪贴板默认 {}，稍后可在设置中按键录制任意快捷键。",
@@ -525,7 +525,7 @@ impl OnboardingView {
             )
             .child(
                 div()
-                    .text_size(px(TEXT_2XS + 0.5))
+                    .text_size(px(TEXT_2XS))
                     .line_height(px(16.))
                     .text_color(p.text_muted)
                     .whitespace_normal()

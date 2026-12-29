@@ -19,10 +19,10 @@ use suntools_core::{SunToolsEngine, ThemeMode};
 use suntools_platform::AppPaths;
 use suntools_search::AppSearchProvider;
 use suntools_tools::{
-    ScreenshotProvider, calculator::CalculatorProvider, crypto_tool::CryptoToolProvider,
-    curl_tool::CurlProvider, generator::GeneratorProvider, ip_tool::IpProvider,
-    json_tool::JsonToolProvider, password::PasswordProvider, qr_tool::QrToolProvider,
-    system_cmd::SystemCommandProvider, timestamp::TimestampProvider,
+    ScreenshotProvider, calculator::CalculatorProvider, cron::CronProvider,
+    crypto_tool::CryptoToolProvider, curl_tool::CurlProvider, generator::GeneratorProvider,
+    ip_tool::IpProvider, json_tool::JsonToolProvider, password::PasswordProvider,
+    qr_tool::QrToolProvider, system_cmd::SystemCommandProvider, timestamp::TimestampProvider,
 };
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::layer::SubscriberExt;
@@ -128,6 +128,7 @@ fn register_builtin_providers(engine: &SunToolsEngine, apps: &Arc<AppSearchProvi
     engine.register_provider(ScreenshotProvider::new());
     engine.register_provider(CryptoToolProvider::new());
     engine.register_provider(TimestampProvider::new());
+    engine.register_provider(CronProvider::new());
     engine.register_provider(CalculatorProvider::new());
     engine.register_provider(GeneratorProvider::new());
     engine.register_provider(PasswordProvider::default());

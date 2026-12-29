@@ -54,6 +54,7 @@ enum ClipAction {
     OpenJson(String),
     OpenJwt(String),
     OpenTimestamp(String),
+    OpenCron(String),
     OpenIp(String),
     OpenCurl(String),
     OpenUrlEncode(String),
@@ -208,6 +209,7 @@ struct ToolCache {
     json: Option<Entity<views::json::JsonView>>,
     crypto: views::crypto::CryptoTabs,
     timestamp: Option<Entity<views::timestamp::TimestampView>>,
+    cron: Option<Entity<views::cron::CronView>>,
     ip: Option<Entity<views::ip::IpView>>,
     qr: Option<Entity<views::qr::QrView>>,
 }
@@ -505,29 +507,30 @@ impl LauncherView {
         cx.notify();
     }
 
-    /// Prepares the launcher before showing. When `preserve_tool` is true (e.g. bringing an
-    /// already-visible obscured workspace back to front via the global hotkey) and an embedded
-    /// tool or Settings view is active, keeps it intact and restores its focus instead of
-    /// kicking the user back to Home.
+    /// Prepares the launcher before showing. Returns `true` when the window size actually changed
+    /// (allowing `show_launcher` to skip a post-show re-alignment timer when dimensions are unchanged).
+    /// When `preserve_tool` is true (e.g. bringing an already-visible obscured workspace back to
+    /// front via the global hotkey) and an embedded tool or Settings view is active, keeps it intact
+    /// and restores its focus instead of kicking the user back to Home.
     pub fn prepare_for_show(
         &mut self,
         preserve_tool: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.onboarding.is_some() {
-            self.sync_window_size(window, false, cx);
+            let resized = self.sync_window_size(window, false, cx);
             self.focus_search(window, cx);
             cx.notify();
-            return;
+            return resized;
         }
         if preserve_tool && self.active_tool.is_some() {
             let ts_active = matches!(self.active_tool, Some((ActiveTool::Timestamp { .. }, _)));
             self.set_cached_timestamp_active(ts_active, cx);
-            self.sync_window_size(window, false, cx);
+            let resized = self.sync_window_size(window, false, cx);
             self.focus_active_tool(window, cx);
             cx.notify();
-            return;
+            return resized;
         }
         self.reset_search_state(window, cx);
         self.active_tool = None;
@@ -535,8 +538,9 @@ impl LauncherView {
         self.was_tool_mode = false;
         self.set_cached_timestamp_active(false, cx);
         self.refresh_clipboard(window, cx);
-        self.sync_window_size(window, false, cx);
+        let resized = self.sync_window_size(window, false, cx);
         cx.notify();
+        resized
     }
 
     fn hide_self(
@@ -620,7 +624,7 @@ impl LauncherView {
         window: &mut Window,
         allow_reposition: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let (lw, tool_height) = cx
             .global::<AppState>()
             .engine
@@ -675,6 +679,7 @@ impl LauncherView {
                 }
             }));
         }
+        resized
     }
 
     fn is_composing(&self, cx: &App) -> bool {
@@ -688,6 +693,11 @@ impl LauncherView {
             Some(ActiveTool::Timestamp { .. }) => self
                 .tool_cache
                 .timestamp
+                .as_ref()
+                .is_some_and(|e| e.read(cx).is_composing(cx)),
+            Some(ActiveTool::Cron { .. }) => self
+                .tool_cache
+                .cron
                 .as_ref()
                 .is_some_and(|e| e.read(cx).is_composing(cx)),
             Some(ActiveTool::Crypto { initial_tab, .. }) => self

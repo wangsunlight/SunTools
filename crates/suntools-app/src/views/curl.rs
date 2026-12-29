@@ -2037,7 +2037,7 @@ impl Render for CurlView {
                                 .border_0()
                                 .bg(p.warning_soft)
                                 .text_color(p.warning)
-                                .text_size(px(TEXT_2XS + 0.5))
+                                .text_size(px(TEXT_2XS))
                                 .on_close(cx.listener(|v, _, _, cx| {
                                     v.import_warnings.clear();
                                     cx.notify();

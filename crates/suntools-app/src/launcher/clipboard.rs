@@ -151,6 +151,9 @@ impl LauncherView {
             ClipAction::OpenTimestamp(txt) => {
                 self.open_tool(ActiveTool::Timestamp { initial: Some(txt) }, window, cx);
             }
+            ClipAction::OpenCron(txt) => {
+                self.open_tool(ActiveTool::Cron { initial: Some(txt) }, window, cx);
+            }
             ClipAction::OpenIp(txt) => {
                 self.open_tool(ActiveTool::Ip { initial: Some(txt) }, window, cx);
             }
@@ -664,6 +667,32 @@ fn detect_clipboard_suggestion(
         });
     }
 
+    if let Some(sched) = suntools_tools::cron::parse_bare_cron(trimmed) {
+        let now = Local::now();
+        let next = sched.next_runs_local(now, 1).into_iter().next();
+        let preview = match next {
+            Some(dt) => {
+                let rel = timestamp::relative_time_zh(dt.timestamp(), now.timestamp());
+                format!(
+                    "{trimmed} · 下次 {}（{rel}）",
+                    suntools_tools::cron::format_run_local(dt)
+                )
+            }
+            None => format!("{trimmed} · 未来 100 年内无匹配日期"),
+        };
+        return Some(ClipboardSuggestion {
+            title: sched.description_zh().to_owned(),
+            badge: ("剪贴板 · Cron", BadgeTone::Brand),
+            preview,
+            primary_label: "解析与生成",
+            secondary_label: None,
+            icon_name: "calendar-clock",
+            source_fingerprint,
+            primary: ClipAction::OpenCron(trimmed.to_owned()),
+            secondary: None,
+        });
+    }
+
     if let Some(res) = calculator::evaluate_inline(trimmed) {
         return Some(ClipboardSuggestion {
             title: format!("{} {}", if res.exact { "=" } else { "≈" }, res.value),
@@ -780,6 +809,18 @@ mod tests {
             }
         }
         assert!(detect_clipboard_suggestion(r#"{"a":broken}"#).is_none());
+    }
+
+    #[test]
+    fn clipboard_detects_cron_and_ignores_plain_numbers() {
+        let s = detect_clipboard_suggestion("0 9 * * 1-5").unwrap();
+        assert_eq!(s.title, "每周一至周五 09:00");
+        assert_eq!(s.primary, ClipAction::OpenCron("0 9 * * 1-5".into()));
+
+        let daily = detect_clipboard_suggestion("@daily").unwrap();
+        assert_eq!(daily.primary, ClipAction::OpenCron("@daily".into()));
+
+        assert!(detect_clipboard_suggestion("1 2 3 4 5").is_none());
     }
 
     #[test]

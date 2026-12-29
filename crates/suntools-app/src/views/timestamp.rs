@@ -562,7 +562,7 @@ impl Render for TimestampView {
                                     .when_some(self.converted.as_ref().ok().cloned(), |el, snap| {
                                         el.child(
                                             div()
-                                                .text_size(px(TEXT_2XS + 0.5))
+                                                .text_size(px(TEXT_2XS))
                                                 .text_color(p.text_muted)
                                                 .child(format!(
                                                     "相对当前：{}",

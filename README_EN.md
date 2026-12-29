@@ -95,12 +95,13 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 ### Smart Clipboard Detection
 
 - When you open the launcher or return home from a search or tool, SunTools reads the current text available for paste through the system clipboard. This includes text from password managers and text marked as sensitive.
-- SunTools checks up to 256 KiB of text locally for JSON, Unix timestamps, dates, JWTs, IP addresses, URLs and math expressions. Matching items get actions. Ordinary text stays off the home screen. HTTP and HTTPS links can use intranet hosts or international domain names. The preview initially shows only the scheme, host and any non-default port. Select Details for a redacted preview.
+- SunTools checks up to 256 KiB of text locally for JSON, Unix timestamps, dates, Cron expressions, JWTs, IP addresses, URLs and math expressions. Matching items get actions. Ordinary text stays off the home screen. HTTP and HTTPS links can use intranet hosts or international domain names. The preview initially shows only the scheme, host and any non-default port. Select Details for a redacted preview.
 - Silent startup and direct launches of Settings, screenshots and standalone tools skip this check. The launcher does not monitor the clipboard in the background or save a clipboard history.
 
 ### Screenshot, Annotation & Pinning
 
-- **Window Snapping & Mixed-DPI Displays**: Opens an independent overlay per monitor. Hover to highlight visible windows and click to snap, or drag to select freely.
+- **Window Snapping & Mixed-DPI Displays**: Opens an independent overlay per monitor and focuses the cursor's display first. Hover to highlight visible windows (with gap-bridge anti-flicker hysteresis) and click to snap, drag freely (hold `Space` to pan the active selection in place), or press `R` before selecting to repeat the last crop from the current session.
+- **Pixel Loupe & Color Picker**: Displays an 11×11 physical pixel magnifier with coordinates and `#RRGGBB` preview while hovering or resizing selection handles; press `Shift + C` to copy the pixel color under the cursor.
 - **Annotation styles** Clicking a tool icon or pressing its shortcut selects the tool and keeps the color panel closed. Click the chevron beside the tool to open the panel, then click it again to close it. The dots on the left set one of three sizes, and the squares on the right offer six colors. Changes apply to new marks.
 - **Selection adjustments and export** Arrow keys move the selection by one source image pixel, or ten with `Shift`. You can undo and redo edits and save as PNG, JPG, or WebP.
 - **In-Place & Clipboard Pinning**: Press `Ctrl/Cmd + T`, `Ctrl/Cmd + P`, `P`, or your pin hotkey (default `Alt/Option + P`) during capture to pin at its exact screen position; outside screenshot mode, the pin hotkey pins the current clipboard image or plain text as a floating card. Supports scroll zoom, `Shift + Scroll` opacity, 90° rotation, OCR, and tray controls to show/hide all pins.
@@ -116,6 +117,7 @@ Instant search, smart clipboard detection, screenshot & pinning, offline OCR, an
 | **Symmetric Cipher** | AES-128-GCM, AES-256-GCM, AES-128-CBC, and SM4-CBC (Base64 / Hex output) |
 | **JWT Inspector** | Header/payload decoding and expiration check |
 | **Timestamp Converter** | Convert Unix seconds, milliseconds, microseconds and nanoseconds to and from local time, UTC and RFC 3339. Add `s`, `ms`, `us` or `ns` to specify the unit, e.g. `1500ms`. RFC 3339 output is unavailable for UTC years outside 0000 through 9999. |
+| **Cron Expressions** | Offline parser and visual builder supporting 5-field Linux/Crontab, 6/7-field Spring/Quartz (`L`, `W`, `#`, `?`), and `@daily`/`@hourly` macros, with human-readable summaries, field breakdowns, presets, and next 5–20 local/UTC run previews. |
 
 ### Editing and results
 
@@ -133,6 +135,7 @@ Type directly in the launcher for instant results:
 - **[QR generator](./docs/images/qr-workspace.png)** Enter text or a URL to preview a QR code, copy the image or save a PNG. For quick previews, enter `qr <text>` in the launcher.
 - **[QR image reader](./docs/images/qr-scan.png)** Search for `qrscan` or open the QR tool’s image tab. Click **Capture & Scan**, drag around a QR code on screen and release to see the result. Press `Esc` or right-click to cancel and keep the previous result. You can also choose a file, drop an image or paste a screenshot with `Ctrl/Cmd + V`. Decoding runs locally. Use the arrows to switch between codes, then select text or copy the full result.
 - **[Password generator](./docs/images/password.png)** Search for `password` or open the tool from the sidebar. Choose 6 to 128 characters (16 by default), include uppercase letters, lowercase letters, digits or symbols, and optionally exclude similar characters. Changing an option generates a new password. Copy it before leaving the page. The tool keeps no password history.
+- **Inline Cron Parsing**: Type a Cron expression like `0 9 * * 1-5`, `@daily`, or `cron <expr>` to inspect its schedule summary and next run time immediately (press Enter to open the Cron workspace or copy the next trigger timestamp).
 - **Quick conversions and system commands** Calculate expressions, convert units and number bases, or run actions like lock, sleep, empty trash and toggle dark mode. For an expression that looks like a date, use the `calc` prefix. For example, `calc 1000/10/2` returns `50`. The calculator keeps fractions exact during arithmetic and labels rounded results as approximate. Enter `0b1010`, `0o12` or `0xA` to get decimal `10`.
 - Restart, shutdown and emptying the trash require confirmation. Release `Enter` and press it again within five seconds. Pressing `Esc`, switching results or losing window focus cancels confirmation.
 - For URLs, `Enter` opens the browser by default. Select the QR result and press `Enter` to copy the image.
@@ -196,6 +199,7 @@ Pre-built release binaries are not currently signed with paid code-signing certi
 | Back / Hide | `Esc` | `Esc` |
 | Save / Pin screenshot in-place | `Ctrl + S` / `Alt + P`, `Ctrl + T`, `Ctrl + P`, or `P` | `Cmd + S` / `Option + P`, `Cmd + T`, `Cmd + P`, or `P` |
 | Nudge selection / Switch tool | `Arrows` / `1–8` | `Arrows` / `1–8` |
+| Pan while dragging / Repeat last crop / Pick HEX color | Hold `Space` / `R` (before selecting) / `Shift + C` | Hold `Space` / `R` (before selecting) / `Shift + C` |
 | Copy the screenshot and close with any tool | Double-click the selection | Double-click the selection |
 | Move / Close a pin | Drag the image / Double-click it or press `Esc` | Drag the image / Double-click it or press `Esc` |
 | Pin zoom / Opacity / Menu | `Scroll` / `Shift + Scroll` / Right-click | `Scroll` / `Shift + Scroll` / Right-click |
@@ -209,7 +213,7 @@ If SunTools is running, it receives `--settings`, `--screenshot` and `--open` re
 | Flag | Description |
 | :--- | :--- |
 | `--silent` | Start minimized to the system tray (used by auto-start) |
-| `--open=<tool>` | Launch directly into `json`, `qr` (`qrcode`), `password` (`pwd`), `ip`, `curl` (`http`), `crypto`, `hash`, `cipher`, `jwt`, `timestamp` (`ts`), or `settings` (`prefs`) |
+| `--open=<tool>` | Launch directly into `json`, `qr` (`qrcode`), `password` (`pwd`), `ip`, `curl` (`http`), `crypto`, `hash`, `cipher`, `jwt`, `timestamp` (`ts`), `cron` (`crontab`), or `settings` (`prefs`) |
 | `--theme=<mode>` | Override theme (`light`, `dark`, `system`) |
 | `--screenshot` | Launch straight into screenshot mode |
 | `--settings` | Open the standalone Settings window |

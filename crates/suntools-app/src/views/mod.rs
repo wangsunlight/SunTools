@@ -1,3 +1,4 @@
+pub mod cron;
 pub mod crypto;
 pub mod curl;
 pub mod ip;
@@ -42,6 +43,9 @@ pub fn build_tool_view(
         }
         ActiveTool::Timestamp { initial } => cx
             .new(|cx| timestamp::TimestampView::new(initial, embedded, window, cx))
+            .into(),
+        ActiveTool::Cron { initial } => cx
+            .new(|cx| cron::CronView::new(initial, embedded, window, cx))
             .into(),
         ActiveTool::Ip { initial } => cx
             .new(|cx| ip::IpView::new(initial, embedded, window, cx))

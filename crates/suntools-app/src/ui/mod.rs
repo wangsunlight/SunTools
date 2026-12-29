@@ -145,8 +145,10 @@ pub fn font_mono() -> SharedString {
         .unwrap_or_else(|| SharedString::from(MONO_DEFAULT))
 }
 
-pub const TEXT_2XS: f32 = 10.5;
-pub const TEXT_XS: f32 = 11.5;
+// Integer pixel type scale: sharper DirectWrite glyph rasterization on Windows and a much
+// smaller CJK glyph GPU atlas key space compared to fractional sizes.
+pub const TEXT_2XS: f32 = 11.0;
+pub const TEXT_XS: f32 = 12.0;
 pub const TEXT_SM: f32 = 12.0;
 pub const TEXT_BASE: f32 = 13.0;
 pub const TEXT_MD: f32 = 14.0;
@@ -767,7 +769,7 @@ pub fn status_badge(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Tag {
         .border_0()
         .px(px(7.))
         .py(px(2.))
-        .text_size(px(TEXT_2XS + 0.5))
+        .text_size(px(TEXT_2XS))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .child(label.into())

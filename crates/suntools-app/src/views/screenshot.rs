@@ -26,7 +26,7 @@ use std::sync::Arc;
 use suntools_capture::CapturedMonitor;
 use suntools_capture::{
     Annotation, AnnotationKind, AnnotationStack, CapturedMonitorBgra, ColorRgba, MonitorMeta,
-    Point2D, Rect2D, render_annotated_crop_bgra, save_rgba,
+    Point2D, Rect2D, render_annotated_crop_bgra, render_annotated_crop_to_bgra, save_rgba,
 };
 
 const BAR_HEIGHT: f32 = 48.;
@@ -62,6 +62,9 @@ enum DragState {
     None,
     NewSelection {
         start: Point2D,
+        /// Absorbs pointer overshoot when Space-panning hits a screen edge so releasing Space
+        /// resumes resizing smoothly without jumping.
+        corner_offset: Point2D,
     },
     AdjustSelection {
         handle: ResizeHandle,
@@ -90,6 +93,218 @@ struct ScanPopup {
 pub(crate) struct OverlayFrame {
     pub monitor: MonitorMeta,
     render_image: Arc<RenderImage>,
+}
+
+const LOUPE_GRID: usize = 11;
+const LOUPE_CELL_PX: f32 = 10.0;
+const LOUPE_SIZE_PX: f32 = (LOUPE_GRID as f32) * LOUPE_CELL_PX;
+const LOUPE_INFO_H: f32 = 42.0;
+const LOUPE_OFFSET_PX: f32 = 18.0;
+
+#[derive(Clone)]
+enum CachedPaintOp {
+    RectStroke {
+        rect: Rect2D,
+        stroke_width: f32,
+        color: Hsla,
+    },
+    Path {
+        path: Path,
+        color: Hsla,
+    },
+    Quads {
+        quads: Vec<(Bounds<Pixels>, Hsla)>,
+    },
+}
+
+struct CachedVectorLayer {
+    revision: u64,
+    ops: Arc<Vec<CachedPaintOp>>,
+}
+
+#[derive(Clone, Copy)]
+struct LoupeSample {
+    anchor: Point2D,
+    phys_x: u32,
+    phys_y: u32,
+    center_rgb: [u8; 3],
+}
+
+fn loupe_box_origin(pointer: Point2D, vw: f32, vh: f32) -> Point2D {
+    let total_w = LOUPE_SIZE_PX;
+    let total_h = LOUPE_SIZE_PX + LOUPE_INFO_H;
+    let mut x = pointer.x + LOUPE_OFFSET_PX;
+    let mut y = pointer.y + LOUPE_OFFSET_PX;
+    if x + total_w + OVERLAY_EDGE_PAD > vw {
+        x = (pointer.x - LOUPE_OFFSET_PX - total_w).max(OVERLAY_EDGE_PAD);
+    }
+    if y + total_h + OVERLAY_EDGE_PAD > vh {
+        y = (pointer.y - LOUPE_OFFSET_PX - total_h).max(OVERLAY_EDGE_PAD);
+    }
+    Point2D {
+        x: x.clamp(
+            OVERLAY_EDGE_PAD,
+            (vw - total_w - OVERLAY_EDGE_PAD).max(OVERLAY_EDGE_PAD),
+        ),
+        y: y.clamp(
+            OVERLAY_EDGE_PAD,
+            (vh - total_h - OVERLAY_EDGE_PAD).max(OVERLAY_EDGE_PAD),
+        ),
+    }
+}
+
+fn sample_bgra_pixel(bgra: &[u8], w: u32, h: u32, px_x: i32, px_y: i32) -> Option<[u8; 3]> {
+    if px_x < 0 || px_y < 0 || px_x >= w as i32 || px_y >= h as i32 {
+        return None;
+    }
+    let idx = ((px_y as usize) * (w as usize) + (px_x as usize)) * 4;
+    let slice = bgra.get(idx..idx + 3)?;
+    Some([slice[2], slice[1], slice[0]]) // BGRA -> RGB
+}
+
+fn compile_annotation_ops(ann: &Annotation, out: &mut Vec<CachedPaintOp>) {
+    let color: Hsla = rgb(ann.color.to_u32_rgb()).into();
+    match &ann.kind {
+        AnnotationKind::Rect { rect } => {
+            out.push(CachedPaintOp::RectStroke {
+                rect: *rect,
+                stroke_width: ann.stroke_width,
+                color,
+            });
+        }
+        AnnotationKind::Ellipse { rect } => {
+            const KAPPA: f32 = 0.552_284_8;
+            let r = rect.normalized();
+            let cx = r.x + r.w * 0.5;
+            let cy = r.y + r.h * 0.5;
+            let rx = (r.w * 0.5).max(1.0);
+            let ry = (r.h * 0.5).max(1.0);
+            let kx = rx * KAPPA;
+            let ky = ry * KAPPA;
+            let mut pb = PathBuilder::stroke(px(ann.stroke_width));
+            pb.move_to(point(px(cx + rx), px(cy)));
+            pb.cubic_bezier_to(
+                point(px(cx), px(cy + ry)),
+                point(px(cx + rx), px(cy + ky)),
+                point(px(cx + kx), px(cy + ry)),
+            );
+            pb.cubic_bezier_to(
+                point(px(cx - rx), px(cy)),
+                point(px(cx - kx), px(cy + ry)),
+                point(px(cx - rx), px(cy + ky)),
+            );
+            pb.cubic_bezier_to(
+                point(px(cx), px(cy - ry)),
+                point(px(cx - rx), px(cy - ky)),
+                point(px(cx - kx), px(cy - ry)),
+            );
+            pb.cubic_bezier_to(
+                point(px(cx + rx), px(cy)),
+                point(px(cx + kx), px(cy - ry)),
+                point(px(cx + rx), px(cy - ky)),
+            );
+            pb.close();
+            if let Ok(path) = pb.build() {
+                out.push(CachedPaintOp::Path { path, color });
+            }
+        }
+        AnnotationKind::Arrow { start, end } => {
+            let mut pb = PathBuilder::stroke(px(ann.stroke_width));
+            pb.move_to(point(px(start.x), px(start.y)));
+            pb.line_to(point(px(end.x), px(end.y)));
+            if let Ok(path) = pb.build() {
+                out.push(CachedPaintOp::Path { path, color });
+            }
+            let angle = (end.y - start.y).atan2(end.x - start.x);
+            let head_len = 14.0 + ann.stroke_width * 2.0;
+            let spread = std::f32::consts::PI / 6.5;
+            let mut hp = PathBuilder::fill();
+            hp.move_to(point(px(end.x), px(end.y)));
+            hp.line_to(point(
+                px(end.x - head_len * (angle - spread).cos()),
+                px(end.y - head_len * (angle - spread).sin()),
+            ));
+            hp.line_to(point(
+                px(end.x - head_len * (angle + spread).cos()),
+                px(end.y - head_len * (angle + spread).sin()),
+            ));
+            hp.close();
+            if let Ok(path) = hp.build() {
+                out.push(CachedPaintOp::Path { path, color });
+            }
+        }
+        AnnotationKind::Brush { points } => {
+            if points.len() >= 2 {
+                let mut pb = PathBuilder::stroke(px(ann.stroke_width));
+                pb.move_to(point(px(points[0].x), px(points[0].y)));
+                for p in &points[1..] {
+                    pb.line_to(point(px(p.x), px(p.y)));
+                }
+                if let Ok(path) = pb.build() {
+                    out.push(CachedPaintOp::Path { path, color });
+                }
+            }
+        }
+        AnnotationKind::Mosaic { rect, .. } => {
+            let r = rect.normalized();
+            if r.w <= 0.0 || r.h <= 0.0 {
+                return;
+            }
+            // Crisp translucent checkered preview; exact averaged mosaic is baked on export.
+            // Scale grid step with region area so quads per frame stay bounded (<= ~400).
+            const MAX_PREVIEW_QUADS: f32 = 400.0;
+            let cell = (r.w * r.h / MAX_PREVIEW_QUADS)
+                .sqrt()
+                .max(r.w / MAX_PREVIEW_QUADS)
+                .max(r.h / MAX_PREVIEW_QUADS)
+                .ceil()
+                .max(10.0);
+            let mut quads = Vec::new();
+            let mut y = r.y;
+            let mut row = 0;
+            while y < r.y + r.h {
+                let mut x = r.x;
+                let mut col = 0;
+                let ch = cell.min(r.y + r.h - y);
+                while x < r.x + r.w {
+                    let cw = cell.min(r.x + r.w - x);
+                    let shade = if (row + col) % 2 == 0 {
+                        Hsla::from(rgb(0x1C1C1E)).opacity(0.68)
+                    } else {
+                        Hsla::from(rgb(0x48484A)).opacity(0.62)
+                    };
+                    quads.push((
+                        Bounds::new(point(px(x), px(y)), size(px(cw), px(ch))),
+                        shade,
+                    ));
+                    x += cell;
+                    col += 1;
+                }
+                y += cell;
+                row += 1;
+            }
+            if !quads.is_empty() {
+                out.push(CachedPaintOp::Quads { quads });
+            }
+        }
+        AnnotationKind::Text { .. } | AnnotationKind::Badge { .. } => {}
+    }
+}
+
+fn paint_cached_op(op: &CachedPaintOp, window: &mut Window) {
+    match op {
+        CachedPaintOp::RectStroke {
+            rect,
+            stroke_width,
+            color,
+        } => paint_rect_stroke(*rect, *stroke_width, *color, window),
+        CachedPaintOp::Path { path, color } => window.paint_path(path.clone(), *color),
+        CachedPaintOp::Quads { quads } => {
+            for (bounds, color) in quads {
+                window.paint_quad(fill(*bounds, *color));
+            }
+        }
+    }
 }
 
 impl OverlayFrame {
@@ -122,12 +337,18 @@ pub struct ScreenshotOverlayView {
     focus_handle: FocusHandle,
     view_size: (f32, f32),
     hover_snap: Option<Rect2D>,
+    snap_defer_task: Option<Task<()>>,
+    snap_defer_gen: u64,
+    last_pointer: Option<Point2D>,
+    last_loupe_key: Option<(i32, i32, u32, u32)>,
+    space_pan_active: bool,
     selection: Option<Rect2D>,
     tool: DrawTool,
     palette_open: bool,
     color: ColorRgba,
     mark_size: palette::MarkSize,
     stack: AnnotationStack,
+    vector_cache: CachedVectorLayer,
     last_click_badge: Option<u32>,
     drag: DragState,
     pending_text: Option<PendingText>,
@@ -207,12 +428,21 @@ impl ScreenshotOverlayView {
             focus_handle,
             view_size,
             hover_snap: None,
+            snap_defer_task: None,
+            snap_defer_gen: 0,
+            last_pointer: None,
+            last_loupe_key: None,
+            space_pan_active: false,
             selection: None,
             tool: DrawTool::Select,
             palette_open: false,
             color: palette::RED,
             mark_size: palette::MarkSize::MEDIUM,
             stack: AnnotationStack::new(),
+            vector_cache: CachedVectorLayer {
+                revision: 0,
+                ops: Arc::new(Vec::new()),
+            },
             last_click_badge: None,
             drag: DragState::None,
             pending_text: None,
@@ -220,6 +450,123 @@ impl ScreenshotOverlayView {
             scan_task: None,
             toast: None,
             closing: false,
+        }
+    }
+
+    /// Rebuilds the tessellated GPU vector path cache only when `self.stack.revision()` changes,
+    /// avoiding O(N) CPU path re-tessellation on every pointer-move frame.
+    fn cached_vector_ops(&mut self) -> Arc<Vec<CachedPaintOp>> {
+        let rev = self.stack.revision();
+        if self.vector_cache.revision != rev {
+            let mut ops = Vec::with_capacity(self.stack.items().len());
+            for ann in self.stack.items() {
+                compile_annotation_ops(ann, &mut ops);
+            }
+            self.vector_cache = CachedVectorLayer {
+                revision: rev,
+                ops: Arc::new(ops),
+            };
+        }
+        Arc::clone(&self.vector_cache.ops)
+    }
+
+    fn loupe_sample(&self) -> Option<LoupeSample> {
+        if self.qr_epoch.is_some() || self.scan_popup.is_some() || self.pending_text.is_some() {
+            return None;
+        }
+        let show_loupe = self.selection.is_none()
+            || matches!(
+                self.drag,
+                DragState::NewSelection { .. }
+                    | DragState::AdjustSelection {
+                        handle: ResizeHandle::Nw
+                            | ResizeHandle::N
+                            | ResizeHandle::Ne
+                            | ResizeHandle::E
+                            | ResizeHandle::Se
+                            | ResizeHandle::S
+                            | ResizeHandle::Sw
+                            | ResizeHandle::W,
+                        ..
+                    }
+            );
+        if !show_loupe {
+            return None;
+        }
+        let ptr = self.last_pointer?;
+        let bgra = self.render_image.as_bytes(0)?;
+        let pw = self.monitor.physical_width();
+        let ph = self.monitor.physical_height();
+        if pw == 0 || ph == 0 {
+            return None;
+        }
+        let (sx, sy) = self.scales();
+        let phys_x = ((ptr.x * sx).floor() as i32).clamp(0, pw as i32 - 1);
+        let phys_y = ((ptr.y * sy).floor() as i32).clamp(0, ph as i32 - 1);
+        let center_rgb = sample_bgra_pixel(bgra, pw, ph, phys_x, phys_y)?;
+        let (vw, vh) = self.view_size;
+        Some(LoupeSample {
+            anchor: loupe_box_origin(ptr, vw, vh),
+            phys_x: phys_x as u32,
+            phys_y: phys_y as u32,
+            center_rgb,
+        })
+    }
+
+    pub(super) fn loupe_key(&self) -> Option<(i32, i32, u32, u32)> {
+        self.loupe_sample().map(|s| {
+            (
+                s.anchor.x.round() as i32,
+                s.anchor.y.round() as i32,
+                s.phys_x,
+                s.phys_y,
+            )
+        })
+    }
+
+    fn has_repeatable_selection(&self, cx: &App) -> bool {
+        cx.global::<crate::state::AppState>()
+            .windows
+            .lock()
+            .last_screenshot_selection
+            .is_some_and(|((mx, my), _)| (mx, my) == (self.monitor.x, self.monitor.y))
+    }
+
+    fn copy_loupe_color(&mut self, cx: &mut Context<Self>) {
+        if let Some(sample) = self.loupe_sample() {
+            let [r, g, b] = sample.center_rgb;
+            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+            match copy_text_to_clipboard(&hex) {
+                Ok(()) => self.toast = Some(format!("已复制色值 {hex}")),
+                Err(_) => self.toast = Some("复制色值失败，请重试".into()),
+            }
+            cx.notify();
+        }
+    }
+
+    fn restore_last_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let saved = cx
+            .global::<crate::state::AppState>()
+            .windows
+            .lock()
+            .last_screenshot_selection;
+        let Some(((mx, my), rect)) = saved else {
+            return false;
+        };
+        if (mx, my) != (self.monitor.x, self.monitor.y) {
+            return false;
+        }
+        let (vw, vh) = self.view_size;
+        let clamped = rect.clamped_to(vw, vh);
+        if clamped.w >= 4.0 && clamped.h >= 4.0 {
+            self.selection = Some(clamped);
+            self.hover_snap = None;
+            self.snap_defer_task = None;
+            self.toast = None;
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -328,125 +675,10 @@ fn paint_rect_stroke(rect: Rect2D, stroke_width: f32, color: Hsla, window: &mut 
 }
 
 fn paint_annotation(ann: &Annotation, window: &mut Window) {
-    let color: Hsla = rgb(ann.color.to_u32_rgb()).into();
-    match &ann.kind {
-        AnnotationKind::Rect { rect } => {
-            paint_rect_stroke(*rect, ann.stroke_width, color, window);
-        }
-        AnnotationKind::Ellipse { rect } => {
-            const KAPPA: f32 = 0.552_284_8;
-            let r = rect.normalized();
-            let cx = r.x + r.w * 0.5;
-            let cy = r.y + r.h * 0.5;
-            let rx = (r.w * 0.5).max(1.0);
-            let ry = (r.h * 0.5).max(1.0);
-            let kx = rx * KAPPA;
-            let ky = ry * KAPPA;
-            let mut pb = PathBuilder::stroke(px(ann.stroke_width));
-            pb.move_to(point(px(cx + rx), px(cy)));
-            pb.cubic_bezier_to(
-                point(px(cx), px(cy + ry)),
-                point(px(cx + rx), px(cy + ky)),
-                point(px(cx + kx), px(cy + ry)),
-            );
-            pb.cubic_bezier_to(
-                point(px(cx - rx), px(cy)),
-                point(px(cx - kx), px(cy + ry)),
-                point(px(cx - rx), px(cy + ky)),
-            );
-            pb.cubic_bezier_to(
-                point(px(cx), px(cy - ry)),
-                point(px(cx - rx), px(cy - ky)),
-                point(px(cx - kx), px(cy - ry)),
-            );
-            pb.cubic_bezier_to(
-                point(px(cx + rx), px(cy)),
-                point(px(cx + kx), px(cy - ry)),
-                point(px(cx + rx), px(cy - ky)),
-            );
-            pb.close();
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, color);
-            }
-        }
-        AnnotationKind::Arrow { start, end } => {
-            let mut pb = PathBuilder::stroke(px(ann.stroke_width));
-            pb.move_to(point(px(start.x), px(start.y)));
-            pb.line_to(point(px(end.x), px(end.y)));
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, color);
-            }
-            let angle = (end.y - start.y).atan2(end.x - start.x);
-            let head_len = 14.0 + ann.stroke_width * 2.0;
-            let spread = std::f32::consts::PI / 6.5;
-            let mut hp = PathBuilder::fill();
-            hp.move_to(point(px(end.x), px(end.y)));
-            hp.line_to(point(
-                px(end.x - head_len * (angle - spread).cos()),
-                px(end.y - head_len * (angle - spread).sin()),
-            ));
-            hp.line_to(point(
-                px(end.x - head_len * (angle + spread).cos()),
-                px(end.y - head_len * (angle + spread).sin()),
-            ));
-            hp.close();
-            if let Ok(path) = hp.build() {
-                window.paint_path(path, color);
-            }
-        }
-        AnnotationKind::Brush { points } => {
-            if points.len() >= 2 {
-                let mut pb = PathBuilder::stroke(px(ann.stroke_width));
-                pb.move_to(point(px(points[0].x), px(points[0].y)));
-                for p in &points[1..] {
-                    pb.line_to(point(px(p.x), px(p.y)));
-                }
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, color);
-                }
-            }
-        }
-        AnnotationKind::Mosaic { rect, .. } => {
-            let r = rect.normalized();
-            if r.w <= 0.0 || r.h <= 0.0 {
-                return;
-            }
-            // Crisp translucent checkered preview; exact averaged mosaic is baked on export.
-            // Scale grid step with region area so quads per frame stay bounded (<= ~400).
-            const MAX_PREVIEW_QUADS: f32 = 400.0;
-            let cell = (r.w * r.h / MAX_PREVIEW_QUADS)
-                .sqrt()
-                .max(r.w / MAX_PREVIEW_QUADS)
-                .max(r.h / MAX_PREVIEW_QUADS)
-                .ceil()
-                .max(10.0);
-            let mut y = r.y;
-            let mut row = 0;
-            while y < r.y + r.h {
-                let mut x = r.x;
-                let mut col = 0;
-                let ch = cell.min(r.y + r.h - y);
-                while x < r.x + r.w {
-                    let cw = cell.min(r.x + r.w - x);
-                    let shade = if (row + col) % 2 == 0 {
-                        Hsla::from(rgb(0x1C1C1E)).opacity(0.68)
-                    } else {
-                        Hsla::from(rgb(0x48484A)).opacity(0.62)
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(x), px(y)), size(px(cw), px(ch))),
-                        shade,
-                    ));
-                    x += cell;
-                    col += 1;
-                }
-                y += cell;
-                row += 1;
-            }
-        }
-        AnnotationKind::Text { .. } | AnnotationKind::Badge { .. } => {
-            // Rendered as crisp GPUI text elements above the canvas.
-        }
+    let mut ops = Vec::with_capacity(2);
+    compile_annotation_ops(ann, &mut ops);
+    for op in &ops {
+        paint_cached_op(op, window);
     }
 }
 
@@ -456,6 +688,8 @@ impl Render for ScreenshotOverlayView {
         let (vw, vh) = self.view_size;
         let selection = self.selection.map(Rect2D::normalized);
         let (sx, sy) = self.scales();
+        let loupe = self.loupe_sample();
+        let cached_ops = self.cached_vector_ops();
 
         let drawing_ann = match &self.drag {
             DragState::Drawing { current, .. } => Some(current),
@@ -511,8 +745,12 @@ impl Render for ScreenshotOverlayView {
                 })
                 .collect()
         };
-        let completed = self.stack.snapshot();
         let drawing_ann = drawing_ann.cloned();
+        let render_image_for_loupe = loupe.map(|_| self.render_image.clone());
+        let phys_dims = (
+            self.monitor.physical_width(),
+            self.monitor.physical_height(),
+        );
         let dark_p = Palette::from_dark(true);
 
         // GPUI anchors the measured toolbar width to the selection's right edge.
@@ -595,6 +833,29 @@ impl Render for ScreenshotOverlayView {
                             &cfg.pin_clipboard_hotkey,
                         )
                     });
+                if key == "space" && matches!(this.drag, DragState::NewSelection { .. }) {
+                    this.space_pan_active = true;
+                    cx.stop_propagation();
+                    return;
+                }
+                if key.eq_ignore_ascii_case("c")
+                    && ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.secondary(cx)
+                    && !ev.keystroke.modifiers.alt
+                    && this.loupe_sample().is_some()
+                {
+                    this.copy_loupe_color(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.selection.is_none()
+                    && key.eq_ignore_ascii_case("r")
+                    && ev.keystroke.modifiers == Modifiers::default()
+                    && this.restore_last_selection(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if key == "escape" {
                     this.closing = true;
                     window_manager::close_screenshots_from(window, cx);
@@ -660,6 +921,11 @@ impl Render for ScreenshotOverlayView {
                         "8" | "n" => this.select_tool(DrawTool::Badge, cx),
                         _ => {}
                     }
+                }
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| {
+                if ev.keystroke.key.as_str() == "space" {
+                    this.space_pan_active = false;
                 }
             }))
             // The first click of a double-click can put a text input under the
@@ -762,14 +1028,18 @@ impl Render for ScreenshotOverlayView {
                                 dim,
                             ));
 
-                            // Annotations
-                            for ann in completed.iter().chain(drawing_ann.as_ref()) {
+                            // Cached committed annotations (zero per-frame re-tessellation) + active stroke
+                            for op in cached_ops.iter() {
+                                paint_cached_op(op, window);
+                            }
+                            if let Some(ref ann) = drawing_ann {
                                 paint_annotation(ann, window);
                             }
 
-                            // Crisp Apple System Blue selection border (quad-based, zero path tessellation)
+                            // High-contrast neutral selection border (subtle dark halo + crisp white inner rim)
                             let accent: Hsla = rgb(0x0A84FF).into();
-                            paint_rect_stroke(r, 1.5, accent, window);
+                            paint_rect_stroke(r, 2.5, Hsla::from(rgb(0x0F172A)).opacity(0.42), window);
+                            paint_rect_stroke(r, 1.5, Hsla::from(rgb(0xFFFFFF)).opacity(0.95), window);
 
                             // 8 resize handles
                             let pts = [
@@ -807,12 +1077,145 @@ impl Render for ScreenshotOverlayView {
                                 paint_rect_stroke(sr, 2.0, accent, window);
                             }
                         }
+
+                        // Zero-allocation pixel loupe drawn directly from the frozen BGRA frame.
+                        if let (Some(sample), Some(img)) = (loupe, &render_image_for_loupe)
+                            && let Some(bgra) = img.as_bytes(0)
+                        {
+                            let ox = sample.anchor.x;
+                            let oy = sample.anchor.y;
+                            let half = (LOUPE_GRID / 2) as i32;
+                            let (pw, ph) = phys_dims;
+                            // Dark matte backing for out-of-bounds pixels near screen edges.
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(ox), px(oy)),
+                                    size(px(LOUPE_SIZE_PX), px(LOUPE_SIZE_PX)),
+                                ),
+                                rgb(0x111318),
+                            ));
+                            for gy in 0..LOUPE_GRID {
+                                let py = sample.phys_y as i32 + (gy as i32 - half);
+                                for gx in 0..LOUPE_GRID {
+                                    let px_i = sample.phys_x as i32 + (gx as i32 - half);
+                                    if let Some([r, g, b]) = sample_bgra_pixel(bgra, pw, ph, px_i, py) {
+                                        let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(
+                                                    px(ox + gx as f32 * LOUPE_CELL_PX),
+                                                    px(oy + gy as f32 * LOUPE_CELL_PX),
+                                                ),
+                                                size(px(LOUPE_CELL_PX), px(LOUPE_CELL_PX)),
+                                            ),
+                                            rgb(hex),
+                                        ));
+                                    }
+                                }
+                            }
+                            // Center crosshair strips + target pixel outline.
+                            let mid_x = ox + half as f32 * LOUPE_CELL_PX;
+                            let mid_y = oy + half as f32 * LOUPE_CELL_PX;
+                            let guide = Hsla::from(rgb(0x38BDF8)).opacity(0.45);
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(ox), px(mid_y)), size(px(LOUPE_SIZE_PX), px(1.0))),
+                                guide,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(ox), px(mid_y + LOUPE_CELL_PX - 1.0)), size(px(LOUPE_SIZE_PX), px(1.0))),
+                                guide,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(mid_x), px(oy)), size(px(1.0), px(LOUPE_SIZE_PX))),
+                                guide,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(mid_x + LOUPE_CELL_PX - 1.0), px(oy)), size(px(1.0), px(LOUPE_SIZE_PX))),
+                                guide,
+                            ));
+                            paint_rect_stroke(
+                                Rect2D {
+                                    x: mid_x,
+                                    y: mid_y,
+                                    w: LOUPE_CELL_PX,
+                                    h: LOUPE_CELL_PX,
+                                },
+                                1.5,
+                                rgb(0xFFFFFF).into(),
+                                window,
+                            );
+                            paint_rect_stroke(
+                                Rect2D {
+                                    x: ox,
+                                    y: oy,
+                                    w: LOUPE_SIZE_PX,
+                                    h: LOUPE_SIZE_PX,
+                                },
+                                1.5,
+                                Hsla::from(rgb(0xE2E8F0)).opacity(0.85),
+                                window,
+                            );
+                        }
                     },
                 )
                 .absolute()
                 .inset_0()
                 .size_full(),
             )
+            // Pixel loupe metadata strip (physical coords + HEX swatch)
+            .when_some(loupe, |el, sample| {
+                let [r, g, b] = sample.center_rgb;
+                let swatch_hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                el.child(
+                    div()
+                        .id("shot-loupe-info")
+                        .absolute()
+                        .left(px(sample.anchor.x))
+                        .top(px(sample.anchor.y + LOUPE_SIZE_PX + 2.0))
+                        .min_w(px(LOUPE_SIZE_PX))
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(RADIUS_CHIP))
+                        .border_1()
+                        .border_color(dark_p.border_strong)
+                        .bg(dark_p.surface_raised.opacity(0.94))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .size(px(9.0))
+                                        .rounded(px(2.0))
+                                        .border_1()
+                                        .border_color(Hsla::from(rgb(0xFFFFFF)).opacity(0.6))
+                                        .bg(rgb(swatch_hex)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_XS))
+                                        .line_height(px(15.0))
+                                        .font_family(font_mono())
+                                        .text_color(dark_p.text)
+                                        .child(format!("#{r:02X}{g:02X}{b:02X}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_XS))
+                                .line_height(px(15.0))
+                                .font_family(font_mono())
+                                .text_color(dark_p.text_muted)
+                                .child(format!("{}, {}", sample.phys_x, sample.phys_y)),
+                        )
+                        .test_support(),
+                )
+            })
             // Crisp text & badge overlays
             .children(text_nodes)
             // Keep the dimensions clear of the toolbar when it flips above the selection.
@@ -1134,8 +1537,10 @@ impl Render for ScreenshotOverlayView {
                                         .clone()
                                         .unwrap_or_else(|| if self.qr_epoch.is_some() {
                                             "拖动框选二维码，松开鼠标识别 · Esc 或右键取消".into()
+                                        } else if self.has_repeatable_selection(cx) {
+                                            "单击吸附窗口或拖拽框选（按住 Space 平移）· Shift+C 取色 · R 复用选区 · Esc 取消".into()
                                         } else {
-                                            "单击吸附窗口或拖拽框选 · 1–8 切工具 · Esc 取消".into()
+                                            "单击吸附窗口或拖拽框选（按住 Space 平移）· Shift+C 取色 · Esc 取消".into()
                                         }),
                                 ),
                         ),

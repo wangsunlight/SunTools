@@ -1,27 +1,66 @@
 use raw_window_handle::RawWindowHandle;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, S_OK, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_SHARED, LoadImageW,
-    PostMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON, WS_BORDER,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_SHARED,
+    LoadImageW, PostMessageW, RemovePropW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_SETICON, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 static PREV_HWND: AtomicIsize = AtomicIsize::new(0);
+
+struct ThreadInputAttachGuard {
+    cur_tid: u32,
+    fg_tid: u32,
+}
+
+impl Drop for ThreadInputAttachGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AttachThreadInput(self.cur_tid, self.fg_tid, 0);
+        }
+    }
+}
+
+/// Brings `hwnd` to the foreground, falling back to a strictly paired `AttachThreadInput`
+/// probe only when Windows' foreground lock rejects normal `SetForegroundWindow`.
+unsafe fn activate_foreground_window(hwnd: HWND) {
+    unsafe {
+        BringWindowToTop(hwnd);
+        if SetForegroundWindow(hwnd) != 0 || GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        let cur_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0 {
+            let _guard = ThreadInputAttachGuard { cur_tid, fg_tid };
+            BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
 
 fn hwnd_from_raw(handle: RawWindowHandle) -> Option<HWND> {
     match handle {
@@ -30,16 +69,73 @@ fn hwnd_from_raw(handle: RawWindowHandle) -> Option<HWND> {
     }
 }
 
+fn is_transient_shell_class(class_name: &[u16]) -> bool {
+    const TRANSIENT_SHELL: [&str; 5] = [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TaskListThumbnailWnd",
+        "XamlExplorerHostIslandWindow",
+    ];
+    TRANSIENT_SHELL.iter().any(|name| {
+        class_name.len() == name.len()
+            && class_name
+                .iter()
+                .zip(name.bytes())
+                .all(|(&w, b)| w == u16::from(b))
+    })
+}
+
 pub fn capture_previous_foreground() {
     unsafe {
         let fg = GetForegroundWindow();
-        if !fg.is_null() {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(fg, &mut pid);
-            if pid != 0 && pid != std::process::id() {
-                PREV_HWND.store(fg as isize, Ordering::SeqCst);
-            }
+        if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+            return;
         }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        // Skip cloaked (other virtual desktop / hidden UWP) windows and transient taskbar/Start
+        // shell surfaces so hiding the launcher never hands focus back to a dismissed menu.
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            fg,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr == S_OK && cloaked != 0 {
+            return;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, class_buf.as_mut_ptr(), class_buf.len() as i32).max(0) as usize;
+        if is_transient_shell_class(&class_buf[..len.min(class_buf.len())]) {
+            return;
+        }
+        PREV_HWND.store(fg as isize, Ordering::SeqCst);
+    }
+}
+
+/// Removes custom Win32 properties attached to overlay/pin windows before destruction per MSDN
+/// `SetPropW` cleanup requirements.
+pub fn clear_overlay_window_props(handle: RawWindowHandle) {
+    let Some(hwnd) = hwnd_from_raw(handle) else {
+        return;
+    };
+    unsafe {
+        let prop = super::to_wide("NonRudeHWND");
+        let _ = RemovePropW(hwnd, prop.as_ptr());
+    }
+}
+
+/// Hints Windows to release unused pages from the process working set on cold paths
+/// (for example after a fullscreen screenshot session finishes and settles).
+/// Never call on interactive render or input hot paths.
+pub fn trim_working_set_cold() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
@@ -102,13 +198,15 @@ pub fn apply_window_chrome(handle: RawWindowHandle, is_dark: bool, round_corners
             &caption_color as *const u32 as *const core::ffi::c_void,
             std::mem::size_of::<u32>() as u32,
         );
-        // GPUI registers WNDCLASSW with only the large icon; post exact small/big icons from
-        // resource ID 1 asynchronously so both titlebars and taskbar stay sharp without re-entry.
-        apply_window_icon(hwnd);
     }
 }
 
-unsafe fn apply_window_icon(hwnd: HWND) {
+/// Posts exact small/big icons from embedded resource ID 1 once on window creation so titlebars
+/// and taskbar stay sharp without re-posting `WM_SETICON` on every theme toggle.
+pub fn apply_window_icon(handle: RawWindowHandle) {
+    let Some(hwnd) = hwnd_from_raw(handle) else {
+        return;
+    };
     unsafe {
         let module = GetModuleHandleW(std::ptr::null());
         if module.is_null() {
@@ -168,6 +266,11 @@ pub fn set_overlay_physical_bounds(
     let w = width.max(1);
     let h = height.max(1);
     unsafe {
+        // Tell Windows Explorer (`CRudeAppManager`) this fullscreen/pin overlay is not a rude
+        // exclusive fullscreen app so activating it does not drop the taskbar out of Z-order.
+        let prop = super::to_wide("NonRudeHWND");
+        let _ = SetPropW(hwnd, prop.as_ptr(), std::ptr::without_provenance_mut(1));
+
         // Strip overlapped frame/caption bits that GPUI's `WindowKind::PopUp` (`WINDOW_STYLE(0)`)
         // inherits so `GetClientRect` matches `GetWindowRect` with zero border offset on all sides.
         let prev_style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -218,20 +321,31 @@ pub fn set_overlay_physical_bounds(
             }
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         } else {
-            // Apply twice: the first call moves onto the target monitor (which may trigger
-            // `WM_DPICHANGED` and cause GPUI to apply Windows' suggested DPI-scaled RECT);
-            // the second locks the exact physical rectangle once DPI has settled.
-            let base_flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, base_flags);
-            let final_flags = if activate {
+            // Move/size once; re-apply only if Windows drifted the rect (e.g. moving across
+            // mixed-DPI monitors triggered `WM_DPICHANGED` and GPUI applied the suggested RECT).
+            let flags = if activate {
                 SWP_FRAMECHANGED
             } else {
                 SWP_NOACTIVATE | SWP_FRAMECHANGED
             };
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, final_flags);
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
+            let mut after = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let settled = GetWindowRect(hwnd, &mut after) != 0
+                && after.left == x
+                && after.top == y
+                && (after.right - after.left) == w
+                && (after.bottom - after.top) == h;
+            if !settled {
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
+            }
         }
         if activate {
-            let _ = SetForegroundWindow(hwnd);
+            activate_foreground_window(hwnd);
         }
     }
 }
@@ -342,8 +456,7 @@ pub fn set_window_visible(
                 if is_topmost {
                     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 }
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
+                activate_foreground_window(hwnd);
             } else {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 if is_topmost {
@@ -414,14 +527,47 @@ pub fn position_window_on_cursor_monitor(handle: RawWindowHandle, top_ratio: f32
         let target_y = wa.top + (((wa.bottom - wa.top) as f32) * top_ratio).round() as i32;
         let nx = target_x.clamp(wa.left + pad, max_x);
         let ny = target_y.clamp(wa.top + pad, max_y);
-        SetWindowPos(
-            hwnd,
-            std::ptr::null_mut(),
-            nx,
-            ny,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+        if nx != wr.left || ny != wr.top {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                nx,
+                ny,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            // Moving across mixed-DPI monitors may synchronously rescale the window via
+            // `WM_DPICHANGED`; if the physical dimensions changed, re-center before showing.
+            let mut wr2 = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut wr2) != 0 {
+                let w2 = wr2.right - wr2.left;
+                let h2 = wr2.bottom - wr2.top;
+                if w2 != w || h2 != h {
+                    let max_x2 = (wa.right - w2 - pad).max(wa.left + pad);
+                    let max_y2 = (wa.bottom - h2 - pad).max(wa.top + pad);
+                    let nx2 =
+                        (wa.left + ((wa.right - wa.left) - w2) / 2).clamp(wa.left + pad, max_x2);
+                    let ny2 = (wa.top + (((wa.bottom - wa.top) as f32) * top_ratio).round() as i32)
+                        .clamp(wa.top + pad, max_y2);
+                    if nx2 != wr2.left || ny2 != wr2.top {
+                        SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            nx2,
+                            ny2,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -171,6 +171,7 @@ fn usage_key(id: &str) -> Cow<'_, str> {
     match id {
         "smart:builtin.json" => return Cow::Borrowed("feat:builtin.json:json.format"),
         "smart:builtin.crypto.jwt" => return Cow::Borrowed("feat:builtin.crypto:crypto.jwt"),
+        "smart:builtin.cron" => return Cow::Borrowed("feat:builtin.cron:cron.main"),
         _ => {}
     }
     if id.starts_with("tool:")
@@ -181,8 +182,14 @@ fn usage_key(id: &str) -> Cow<'_, str> {
     if let Some((plugin_id, feature_code)) = suntools_plugin::parse_plugin_pin(id) {
         return Cow::Owned(format!("feat:{plugin_id}:{feature_code}"));
     }
-    const AGGREGATED_KEYS: [&str; 5] =
-        ["smart:url", "qr:url", "qr:text", "inline:calc", "inline:ts"];
+    const AGGREGATED_KEYS: [&str; 6] = [
+        "smart:url",
+        "qr:url",
+        "qr:text",
+        "inline:calc",
+        "inline:ts",
+        "inline:cron",
+    ];
     if let Some(key) = AGGREGATED_KEYS.into_iter().find(|key| {
         id.strip_prefix(key)
             .is_some_and(|suffix| suffix.starts_with(':'))

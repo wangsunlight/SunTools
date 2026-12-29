@@ -8,9 +8,9 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DEVMODEW, DIB_RGB_COLORS, DM_POSITION, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits, GetMonitorInfoW, HBITMAP, HDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DEVMODEW,
+    DIB_RGB_COLORS, DM_POSITION, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC,
     HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -194,12 +194,73 @@ impl Drop for SelectGuard {
     }
 }
 
-/// Desktop framebuffers captured via GDI `BitBlt` are always opaque, but mixed GDI/RDP/DirectComposition
-/// surfaces can leave individual regions with `alpha == 0`; unconditionally force alpha = 255.
-fn ensure_opaque_alpha(bgra: &mut [u8]) {
-    for chunk in bgra.as_chunks_mut::<4>().0 {
-        chunk[3] = 255;
+/// Copies top-down BGRA8 pixels while forcing alpha = 255 in a single pass using 64-bit word
+/// operations (LLVM auto-vectorizes to SSE2/AVX2/NEON). Desktop framebuffers captured via GDI
+/// `BitBlt` are always opaque, but mixed GDI/RDP/DirectComposition surfaces can leave alpha == 0.
+fn copy_bgra_opaque_slice(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    const ALPHA_MASK_U64: u64 = u64::from_le_bytes([0, 0, 0, 255, 0, 0, 0, 255]);
+    let (src8, src_rem) = src.as_chunks::<8>();
+    let (dst8, dst_rem) = dst.as_chunks_mut::<8>();
+    for (s, d) in src8.iter().zip(dst8.iter_mut()) {
+        *d = (u64::from_le_bytes(*s) | ALPHA_MASK_U64).to_le_bytes();
     }
+    let (src4, src_tail) = src_rem.as_chunks::<4>();
+    let (dst4, dst_tail) = dst_rem.as_chunks_mut::<4>();
+    for (s, d) in src4.iter().zip(dst4.iter_mut()) {
+        *d = [s[0], s[1], s[2], 255];
+    }
+    dst_tail.copy_from_slice(src_tail);
+}
+
+/// Copies a full monitor BGRA buffer while forcing alpha = 255, splitting across worker threads
+/// for large displays (>= 1 MP) so 4K captures finish in sub-millisecond time.
+fn copy_bgra_opaque(src: &[u8]) -> Vec<u8> {
+    const PARALLEL_THRESHOLD_BYTES: usize = 1024 * 1024 * 4;
+    let len = src.len();
+    let mut dst: Vec<u8> = Vec::with_capacity(len);
+    let spare = &mut dst.spare_capacity_mut()[..len];
+
+    if len >= PARALLEL_THRESHOLD_BYTES {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1);
+        if threads > 1 {
+            // Split on 4-byte pixel boundaries so worker count never exceeds `threads` and
+            // every chunk (including any trailing partial bytes) is initialized completely.
+            let pixels = len.div_ceil(4);
+            let chunk_bytes = pixels.div_ceil(threads) * 4;
+            std::thread::scope(|scope| {
+                for (s_chunk, d_chunk) in src.chunks(chunk_bytes).zip(spare.chunks_mut(chunk_bytes))
+                {
+                    scope.spawn(move || {
+                        // SAFETY: `d_chunk` is exclusively borrowed and `copy_bgra_opaque_slice`
+                        // writes every byte in `0..d_chunk.len()` before `set_len(len)`.
+                        let d_bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                d_chunk.as_mut_ptr().cast::<u8>(),
+                                d_chunk.len(),
+                            )
+                        };
+                        copy_bgra_opaque_slice(s_chunk, d_bytes);
+                    });
+                }
+            });
+            // SAFETY: every byte in `0..len` was initialized above.
+            unsafe {
+                dst.set_len(len);
+            }
+            return dst;
+        }
+    }
+
+    // SAFETY: `spare` covers `0..len` and `copy_bgra_opaque_slice` initializes every byte.
+    let d_bytes = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), len) };
+    copy_bgra_opaque_slice(src, d_bytes);
+    unsafe {
+        dst.set_len(len);
+    }
+    dst
 }
 
 fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
@@ -217,32 +278,6 @@ fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
     let mem_dc = CompatDc(unsafe { CreateCompatibleDC(screen_dc.0) });
     anyhow::ensure!(!mem_dc.0.is_null(), "CreateCompatibleDC failed");
 
-    let bitmap = BitmapGuard(unsafe { CreateCompatibleBitmap(screen_dc.0, w, h) });
-    anyhow::ensure!(!bitmap.0.is_null(), "CreateCompatibleBitmap failed");
-
-    {
-        let prev_obj = unsafe { SelectObject(mem_dc.0, bitmap.0) };
-        let hgdi_error = (-1isize) as HGDIOBJ;
-        anyhow::ensure!(
-            !prev_obj.is_null() && prev_obj != hgdi_error,
-            "SelectObject failed for monitor at ({}, {})",
-            spec.x,
-            spec.y
-        );
-        let _selected = SelectGuard {
-            dc: mem_dc.0,
-            prev: prev_obj,
-        };
-        let blt_ok = unsafe { BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, spec.x, spec.y, SRCCOPY) };
-        anyhow::ensure!(
-            blt_ok != 0,
-            "BitBlt failed for monitor at ({}, {})",
-            spec.x,
-            spec.y
-        );
-        // `_selected` deselects `bitmap` before `GetDIBits` per MSDN guidelines.
-    }
-
     let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
     bmi.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -255,27 +290,55 @@ fn capture_single_monitor_bgra(spec: MonitorSpec) -> Result<NativeMonitorBgra> {
         ..unsafe { std::mem::zeroed() }
     };
 
-    let mut buf: Vec<u8> = Vec::with_capacity(byte_len);
-    let lines = unsafe {
-        GetDIBits(
-            mem_dc.0,
-            bitmap.0,
-            0,
-            spec.height,
-            buf.as_mut_ptr().cast(),
-            &mut bmi,
+    // Allocate a top-down 32-bit DIB section so `BitBlt` writes directly into CPU-readable
+    // BGRA memory, skipping the `CreateCompatibleBitmap` + `GetDIBits` extra full-frame copy.
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bitmap = BitmapGuard(unsafe {
+        CreateDIBSection(
+            screen_dc.0,
+            &bmi,
             DIB_RGB_COLORS,
+            &mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
         )
-    };
+    });
     anyhow::ensure!(
-        lines == h,
-        "GetDIBits returned {lines} scanlines (expected {h})"
+        !bitmap.0.is_null() && !bits_ptr.is_null(),
+        "CreateDIBSection failed"
     );
-    // SAFETY: `GetDIBits` wrote all `h` scanlines of `w * 4` bytes directly into `buf`.
-    unsafe {
-        buf.set_len(byte_len);
-    }
-    ensure_opaque_alpha(&mut buf);
+
+    let buf = {
+        let prev_obj = unsafe { SelectObject(mem_dc.0, bitmap.0) };
+        let hgdi_error = (-1isize) as HGDIOBJ;
+        anyhow::ensure!(
+            !prev_obj.is_null() && prev_obj != hgdi_error,
+            "SelectObject failed for monitor at ({}, {})",
+            spec.x,
+            spec.y
+        );
+        let _selected = SelectGuard {
+            dc: mem_dc.0,
+            prev: prev_obj,
+        };
+        // Use plain `SRCCOPY` on DWM-composited Windows 10/11 desktops to avoid `CAPTUREBLT`'s
+        // hardware cursor flicker and extra layered-window rasterization overhead.
+        let blt_ok = unsafe { BitBlt(mem_dc.0, 0, 0, w, h, screen_dc.0, spec.x, spec.y, SRCCOPY) };
+        anyhow::ensure!(
+            blt_ok != 0,
+            "BitBlt failed for monitor at ({}, {})",
+            spec.x,
+            spec.y
+        );
+        // Ensure GDI batch queue has flushed into the DIB section before reading `bits_ptr`.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        // SAFETY: `CreateDIBSection` allocated `w * h * 4` contiguous bytes owned by `bitmap`,
+        // which stays alive until after `copy_bgra_opaque` completes.
+        let dib_slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+        copy_bgra_opaque(dib_slice)
+    };
 
     let bgra = RgbaImage::from_raw(spec.width, spec.height, buf)
         .context("captured BGRA buffer dimensions mismatch")?;
@@ -467,18 +530,38 @@ pub fn wait_for_compositor_settle() {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_opaque_alpha;
+    use super::copy_bgra_opaque;
 
     #[test]
-    fn opaque_alpha_helper_forces_every_pixel_opaque_even_in_mixed_buffers() {
-        let mut mixed = vec![10, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 128, 1, 2, 3, 0];
-        ensure_opaque_alpha(&mut mixed);
-        assert!(mixed.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
-        assert_eq!(&mixed[0..3], &[10, 20, 30]);
-        assert_eq!(&mixed[4..7], &[40, 50, 60]);
+    fn opaque_copy_forces_every_pixel_opaque_including_odd_pixel_counts() {
+        let mixed = vec![
+            10, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 128, 1, 2, 3, 0, 9, 8, 7, 17,
+        ];
+        let out = copy_bgra_opaque(&mixed);
+        assert_eq!(out.len(), mixed.len());
+        assert!(out.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert_eq!(&out[0..3], &[10, 20, 30]);
+        assert_eq!(&out[4..7], &[40, 50, 60]);
+        assert_eq!(&out[16..19], &[9, 8, 7]);
 
-        let mut blank = vec![10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0, 1, 2, 3, 0];
-        ensure_opaque_alpha(&mut blank);
-        assert!(blank.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        let blank = vec![10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0];
+        let out_blank = copy_bgra_opaque(&blank);
+        assert!(out_blank.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        // Parallel branch (> 4 MiB) with an odd pixel count (1027 * 1025).
+        let pixel_count = 1027usize * 1025;
+        let mut big = Vec::with_capacity(pixel_count * 4);
+        for i in 0..pixel_count {
+            big.push((i & 0xFF) as u8);
+            big.push(((i >> 8) & 0xFF) as u8);
+            big.push(((i.wrapping_mul(13)) & 0xFF) as u8);
+            big.push(0);
+        }
+        let out_big = copy_bgra_opaque(&big);
+        assert_eq!(out_big.len(), big.len());
+        assert!(out_big.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        assert_eq!(&out_big[0..3], &big[0..3]);
+        let last = (pixel_count - 1) * 4;
+        assert_eq!(&out_big[last..last + 3], &big[last..last + 3]);
     }
 }

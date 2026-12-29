@@ -3,15 +3,15 @@ use crate::launcher::LauncherView;
 use crate::state::apply_overlay_native_style;
 use crate::state::{
     ActiveTool, AppEvent, AppState, ClipboardTextResult, QrCaptureResult,
-    apply_launcher_native_style, apply_native_chrome, read_clipboard_text_checked,
-    read_image_from_clipboard, run_native_deferred, run_native_for_handle, spawn_shell_action,
-    with_live_raw_handle,
+    apply_launcher_native_style, apply_native_chrome, into_render_image,
+    read_clipboard_text_checked, read_image_from_clipboard, run_native_deferred,
+    run_native_for_handle, spawn_shell_action, with_live_raw_handle,
 };
 use crate::ui::ToastKind;
 use crate::views::{self, PinView, ScreenshotOverlayView, SettingsView};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::*;
-use image::RgbaImage;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const TOOL_WIDTH: f32 = 940.0;
@@ -193,10 +193,12 @@ pub fn show_launcher(cx: &mut App) {
     state.windows.lock().launcher_visible = true;
     let updated = cx.update_window(handle, |_, window, cx| {
         if let Some(ref v) = view {
-            v.update(cx, |lv, cx| lv.prepare_for_show(was_visible, window, cx));
+            v.update(cx, |lv, cx| lv.prepare_for_show(was_visible, window, cx))
+        } else {
+            false
         }
     });
-    if updated.is_ok() {
+    if let Ok(resized) = updated {
         {
             let mut reg = state.windows.lock();
             reg.last_hidden_at = None;
@@ -225,8 +227,9 @@ pub fn show_launcher(cx: &mut App) {
                     v.update(cx, |lv, cx| lv.focus_search(window, cx));
                 }
             });
-            if !was_visible {
-                // Re-align once after Win32 commits an asynchronous resize, re-checking liveness.
+            if !was_visible && resized {
+                // Re-align once only when dimensions actually changed so Win32 async resize
+                // settles centered without introducing a post-show jump on steady-size reopens.
                 smol::Timer::after(Duration::from_millis(28)).await;
                 if st.windows.lock().launcher_visible {
                     with_live_raw_handle(handle, cx, |raw| {
@@ -414,16 +417,77 @@ pub fn open_settings_window(cx: &mut App) {
     .detach();
 }
 
+/// Schedules a cold-path working-set trim shortly after all screenshot overlays close so
+/// interactive paste latency is unaffected while idle physical RAM is returned promptly.
+fn schedule_cold_screenshot_trim(epoch: u64, cx: &mut App) {
+    #[cfg(not(test))]
+    {
+        let windows = cx.global::<AppState>().windows.clone();
+        cx.spawn(async move |cx| {
+            smol::Timer::after(Duration::from_millis(1200)).await;
+            let still_idle = {
+                let reg = windows.lock();
+                reg.screenshot_epoch == epoch
+                    && reg.screenshots.is_empty()
+                    && reg.pending_screenshots == 0
+            };
+            if still_idle {
+                cx.background_executor()
+                    .spawn(async {
+                        suntools_platform::trim_working_set_cold();
+                    })
+                    .await;
+            }
+        })
+        .detach();
+    }
+    #[cfg(test)]
+    let _ = (epoch, cx);
+}
+
+/// Schedules a cold-path working-set trim shortly after the last pin window closes.
+pub(crate) fn schedule_cold_pin_trim(cx: &mut App) {
+    #[cfg(not(test))]
+    {
+        let windows = cx.global::<AppState>().windows.clone();
+        cx.spawn(async move |cx| {
+            smol::Timer::after(Duration::from_millis(1200)).await;
+            let still_idle = {
+                let reg = windows.lock();
+                reg.pins.is_empty() && reg.screenshots.is_empty() && reg.pending_screenshots == 0
+            };
+            if still_idle {
+                cx.background_executor()
+                    .spawn(async {
+                        suntools_platform::trim_working_set_cold();
+                    })
+                    .await;
+            }
+        })
+        .detach();
+    }
+    #[cfg(test)]
+    let _ = cx;
+}
+
 /// Closes all open screenshot overlay windows from OUTSIDE any screenshot window.
 pub fn close_all_screenshots(cx: &mut App) {
-    let handles: Vec<AnyWindowHandle> = {
+    let (handles, epoch): (Vec<AnyWindowHandle>, u64) = {
         let mut reg = cx.global::<AppState>().windows.lock();
-        reg.invalidate_screenshots()
+        let handles = reg.invalidate_screenshots();
+        (handles, reg.screenshot_epoch)
     };
+    let had_any = !handles.is_empty();
     for h in handles {
         let _ = cx.update_window(h, |_, window, _| {
+            if let Some(raw) = crate::state::raw_window_handle_of(window) {
+                suntools_platform::clear_overlay_window_props(raw);
+            }
             window.remove_window();
         });
+    }
+    if had_any {
+        schedule_cold_screenshot_trim(epoch, cx);
     }
 }
 
@@ -454,9 +518,10 @@ pub fn show_screenshot_overlays(current: &Window, visible: bool, cx: &mut App) {
 /// Closes all screenshot overlays safely from INSIDE `ScreenshotOverlayView`.
 pub fn close_screenshots_from(current: &mut Window, cx: &mut App) {
     let current_handle = current.window_handle();
-    let mut all: Vec<AnyWindowHandle> = {
+    let (mut all, epoch): (Vec<AnyWindowHandle>, u64) = {
         let mut reg = cx.global::<AppState>().windows.lock();
-        reg.invalidate_screenshots()
+        let all = reg.invalidate_screenshots();
+        (all, reg.screenshot_epoch)
     };
     if !all.contains(&current_handle) {
         all.push(current_handle);
@@ -466,9 +531,13 @@ pub fn close_screenshots_from(current: &mut Window, cx: &mut App) {
     cx.defer(move |cx| {
         for h in all {
             let _ = cx.update_window(h, |_, window, _| {
+                if let Some(raw) = crate::state::raw_window_handle_of(window) {
+                    suntools_platform::clear_overlay_window_props(raw);
+                }
                 window.remove_window();
             });
         }
+        schedule_cold_screenshot_trim(epoch, cx);
     });
 }
 
@@ -608,17 +677,26 @@ fn begin_capture(
                 .map(|f| f.monitor.scale_factor.max(1.0))
                 .unwrap_or(1.0);
             let mut used_displays: Vec<DisplayId> = Vec::with_capacity(monitors.len());
+            let mut monitors = monitors;
             let cursor_pos = suntools_platform::cursor_screen_position();
-            let cursor_monitor_idx = cursor_pos.and_then(|(mx, my)| {
-                monitors.iter().position(|frame| {
-                    let m = &frame.monitor;
-                    #[cfg(target_os = "windows")]
-                    let (mw, mh) = (m.physical_width() as i32, m.physical_height() as i32);
-                    #[cfg(not(target_os = "windows"))]
-                    let (mw, mh) = (m.logical_width as i32, m.logical_height as i32);
-                    mx >= m.x && mx < m.x + mw && my >= m.y && my < m.y + mh
+            let focus_idx = cursor_pos
+                .and_then(|(mx, my)| {
+                    monitors.iter().position(|frame| {
+                        let m = &frame.monitor;
+                        #[cfg(target_os = "windows")]
+                        let (mw, mh) = (m.physical_width() as i32, m.physical_height() as i32);
+                        #[cfg(not(target_os = "windows"))]
+                        let (mw, mh) = (m.logical_width as i32, m.logical_height as i32);
+                        mx >= m.x && mx < m.x + mw && my >= m.y && my < m.y + mh
+                    })
                 })
-            });
+                .or_else(|| monitors.iter().position(|f| f.monitor.is_primary))
+                .unwrap_or(0);
+            // Open the active monitor (under the user's cursor) first so it becomes visible and
+            // interactive immediately instead of waiting behind secondary displays.
+            if focus_idx > 0 && focus_idx < monitors.len() {
+                monitors.swap(0, focus_idx);
+            }
             for (idx, frame) in monitors.into_iter().enumerate() {
                 let monitor = &frame.monitor;
                 let matched_display = match_display_for_monitor(
@@ -658,10 +736,7 @@ fn begin_capture(
                 };
 
                 let origin_xy = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                let should_focus = match cursor_monitor_idx {
-                    Some(ci) => idx == ci,
-                    None => monitor.is_primary || idx == 0,
-                };
+                let should_focus = idx == 0;
                 let phys_x = monitor.x;
                 let phys_y = monitor.y;
                 let phys_w = monitor.physical_width() as i32;
@@ -761,15 +836,16 @@ fn begin_capture(
 }
 
 /// Opens a borderless always-on-top pinned window centered on the active display.
-pub fn open_pin_window(image: RgbaImage, logical_w: f32, logical_h: f32, cx: &mut App) {
+pub fn open_pin_window(image: Arc<RenderImage>, logical_w: f32, logical_h: f32, cx: &mut App) {
     open_pin_window_at(image, logical_w, logical_h, None, None, None, cx);
 }
 
 /// Opens a clipboard bitmap image pin, scaling its physical pixel dimensions by the target
 /// monitor's `scale_factor` so HiDPI screenshots open at crisp 1:1 visual size instead of 2x.
-fn open_clipboard_image_pin(image: RgbaImage, cx: &mut App) {
-    let img_w = image.width() as f32;
-    let img_h = image.height() as f32;
+fn open_clipboard_image_pin(image: Arc<RenderImage>, cx: &mut App) {
+    let sz = image.size(0);
+    let img_w = sz.width.0.max(1) as f32;
+    let img_h = sz.height.0.max(1) as f32;
     let launcher_handle = cx.global::<AppState>().windows.lock().launcher;
     let est_sf = launcher_handle
         .and_then(|h| cx.update_window(h, |_, w, _| w.scale_factor()).ok())
@@ -823,7 +899,7 @@ fn open_clipboard_image_pin(image: RgbaImage, cx: &mut App) {
                 suntools_platform::position_window_on_cursor_monitor(raw, 0.2);
             });
         }
-        cx.new(|cx| PinView::new(image, w, h, window, cx))
+        cx.new(|cx| PinView::from_render_image(image, w, h, window, cx))
     })
     .detach();
 }
@@ -831,7 +907,7 @@ fn open_clipboard_image_pin(image: RgbaImage, cx: &mut App) {
 /// Opens a borderless always-on-top pinned window at an optional exact logical origin (V03-06),
 /// plus optional exact physical virtual-screen bounds on Windows to avoid DPI/frame shift.
 pub fn open_pin_window_at(
-    image: RgbaImage,
+    image: Arc<RenderImage>,
     logical_w: f32,
     logical_h: f32,
     origin: Option<(f32, f32)>,
@@ -888,7 +964,7 @@ pub fn open_pin_window_at(
                 });
             }
         }
-        cx.new(|cx| PinView::new(image, w, h, window, cx))
+        cx.new(|cx| PinView::from_render_image(image, w, h, window, cx))
     })
     .detach();
 }
@@ -966,8 +1042,8 @@ pub(crate) fn pin_active_screenshot(cx: &mut App) -> bool {
 }
 
 enum PinClipboardOutcome {
-    Image(RgbaImage),
-    TextCard(RgbaImage),
+    Image(Arc<RenderImage>),
+    TextCard(Arc<RenderImage>),
     Empty,
     TooLarge,
 }
@@ -1001,12 +1077,12 @@ pub fn pin_clipboard_content(cx: &mut App) {
     let is_dark = cx.theme().is_dark();
     let pending = spawn_shell_action(move || {
         if let Ok(img) = read_image_from_clipboard() {
-            return Ok(PinClipboardOutcome::Image(img));
+            return Ok(PinClipboardOutcome::Image(into_render_image(img)));
         }
         match read_clipboard_text_checked(MAX_PIN_TEXT_BYTES) {
             ClipboardTextResult::Text(txt) => {
                 let card = suntools_capture::render_text_card_rgba(&txt, is_dark)?;
-                Ok(PinClipboardOutcome::TextCard(card))
+                Ok(PinClipboardOutcome::TextCard(into_render_image(card)))
             }
             ClipboardTextResult::TooLarge => Ok(PinClipboardOutcome::TooLarge),
             ClipboardTextResult::Empty => Ok(PinClipboardOutcome::Empty),
@@ -1017,8 +1093,13 @@ pub fn pin_clipboard_content(cx: &mut App) {
         cx.update(|cx| match result {
             Ok(PinClipboardOutcome::Image(img)) => open_clipboard_image_pin(img, cx),
             Ok(PinClipboardOutcome::TextCard(card)) => {
-                let (w, h) = (card.width() as f32, card.height() as f32);
-                open_pin_window(card, w, h, cx);
+                let sz = card.size(0);
+                open_pin_window(
+                    card,
+                    sz.width.0.max(1) as f32,
+                    sz.height.0.max(1) as f32,
+                    cx,
+                );
             }
             Ok(PinClipboardOutcome::Empty) => {
                 show_launcher_toast(ToastKind::Info, "剪贴板中没有可贴图的图片或文本", cx);

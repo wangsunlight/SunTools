@@ -825,3 +825,215 @@ fn configured_pin_hotkey_keystroke_pins_screenshot_and_skips_qr_mode() {
         assert!(cx.global::<AppState>().windows.lock().pins.is_empty());
     });
 }
+
+#[test]
+fn cached_vector_paths_reuse_arc_until_stack_mutates() {
+    use gpui_kit::test::TestWindowExt;
+    use std::sync::Arc;
+    let mut app = app();
+    let (view, cx) = render(&mut app, |w, cx| {
+        let mut v =
+            super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx);
+        v.selection = Some(Rect2D {
+            x: 20.,
+            y: 20.,
+            w: 400.,
+            h: 300.,
+        });
+        v
+    });
+    cx.simulate_resize(size(px(640.), px(480.)));
+    cx.simulate_keystrokes("5"); // Brush
+    cx.simulate_mouse_down(
+        point(px(60.), px(60.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(px(120.), px(100.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(px(160.), px(120.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+
+    let first_ops = cx.update(|w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.vector_cache.revision, v.stack.revision());
+        assert_eq!(v.vector_cache.ops.len(), 1);
+        Arc::clone(&v.vector_cache.ops)
+    });
+
+    // Moving the cursor without changing committed annotations must reuse the cached Arc.
+    cx.simulate_mouse_move(point(px(220.), px(180.)), None, Modifiers::default());
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(Arc::ptr_eq(&first_ops, &view.read(cx).vector_cache.ops));
+    });
+
+    // Undo bumps the stack revision and rebuilds the cache.
+    cx.simulate_keystrokes("secondary-z");
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.vector_cache.revision, v.stack.revision());
+        assert!(v.vector_cache.ops.is_empty());
+        assert!(!Arc::ptr_eq(&first_ops, &v.vector_cache.ops));
+    });
+}
+
+#[test]
+fn space_pan_moves_new_selection_without_changing_dimensions() {
+    use gpui_kit::{KeyUpEvent, Keystroke, PlatformInput};
+    let mut app = app();
+    let (view, cx) = render(&mut app, |w, cx| {
+        super::ScreenshotOverlayView::new(monitor().into(), None, (0., 0.), None, w, cx)
+    });
+    cx.simulate_resize(size(px(640.), px(480.)));
+
+    cx.simulate_mouse_down(
+        point(px(50.), px(60.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(px(150.), px(140.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).selection.unwrap(),
+            Rect2D {
+                x: 50.,
+                y: 60.,
+                w: 100.,
+                h: 80.
+            }
+        );
+    });
+
+    // Hold Space while dragging past the left edge so clamping absorbs pointer overshoot.
+    cx.simulate_keystrokes("space");
+    cx.simulate_mouse_move(
+        point(px(200.), px(170.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).selection.unwrap(),
+            Rect2D {
+                x: 100.,
+                y: 90.,
+                w: 100.,
+                h: 80.
+            }
+        );
+    });
+    // Push past x=0 by 30px (clamped to x=0), then release Space and drag right by 20px:
+    // selection width must grow smoothly by +20px without jumping.
+    cx.simulate_mouse_move(
+        point(px(70.), px(170.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).selection.unwrap(),
+            Rect2D {
+                x: 0.,
+                y: 90.,
+                w: 100.,
+                h: 80.
+            }
+        );
+    });
+
+    // Releasing Space resumes resizing smoothly from the clamped corner.
+    cx.update(|w, cx| {
+        w.dispatch_event(
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke: Keystroke::parse("space").unwrap(),
+            }),
+            cx,
+        );
+    });
+    cx.simulate_mouse_move(
+        point(px(90.), px(210.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        point(px(90.), px(210.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).selection.unwrap(),
+            Rect2D {
+                x: 0.,
+                y: 90.,
+                w: 120.,
+                h: 120.
+            }
+        );
+    });
+}
+
+#[test]
+fn loupe_renders_and_shift_c_copies_pixel_hex_and_r_repeats_last_selection() {
+    use gpui_kit::test::TestWindowExt;
+    let mut app = app();
+    let mut frame = monitor();
+    let mut screen = RgbaImage::from_pixel(640, 480, image::Rgba([0x12, 0x34, 0x56, 255]));
+    screen.put_pixel(100, 80, image::Rgba([0x0A, 0x84, 0xFF, 255]));
+    frame.rgba = screen.into();
+
+    let (view, cx) = render(&mut app, |w, cx| {
+        super::ScreenshotOverlayView::new(frame.clone().into(), None, (0., 0.), None, w, cx)
+    });
+    cx.simulate_resize(size(px(640.), px(480.)));
+    let _ = TEXT_COPIES.take();
+    let _ = COPIES.take();
+
+    cx.simulate_mouse_move(point(px(100.), px(80.)), None, Modifiers::default());
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("shot-loupe-info").is_some());
+    });
+    cx.simulate_keystrokes("shift-c");
+    assert_eq!(TEXT_COPIES.take(), ["#0A84FF"]);
+
+    // Commit a selection so it is remembered in memory.
+    let saved = Rect2D {
+        x: 30.,
+        y: 40.,
+        w: 220.,
+        h: 140.,
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.selection = Some(saved);
+            cx.notify();
+        });
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(COPIES.take().len(), 1);
+
+    // Next overlay restores the remembered selection on plain `r` before selecting.
+    let (view2, cx2) = render(&mut app, |w, cx| {
+        super::ScreenshotOverlayView::new(frame.into(), None, (0., 0.), None, w, cx)
+    });
+    cx2.simulate_resize(size(px(640.), px(480.)));
+    cx2.simulate_keystrokes("r");
+    cx2.update(|_, cx| {
+        assert_eq!(view2.read(cx).selection, Some(saved));
+    });
+}

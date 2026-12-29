@@ -48,6 +48,9 @@ pub enum ActiveTool {
     Timestamp {
         initial: Option<String>,
     },
+    Cron {
+        initial: Option<String>,
+    },
     Ip {
         initial: Option<String>,
     },
@@ -73,6 +76,7 @@ impl ActiveTool {
             Self::Json { .. } => "JSON 格式化",
             Self::Crypto { .. } => "加密解密与编解码",
             Self::Timestamp { .. } => "时间戳转换",
+            Self::Cron { .. } => "Cron 表达式",
             Self::Ip { .. } => "IP 地址查询",
             Self::Curl { .. } => "cURL 请求",
             Self::Qr { .. } => "二维码",
@@ -101,6 +105,7 @@ impl ActiveTool {
         Some(match route {
             Json => Self::Json { initial },
             Timestamp => Self::Timestamp { initial },
+            Cron => Self::Cron { initial },
             Ip => Self::Ip { initial },
             Curl => Self::Curl { initial },
             Crypto => crypto(0, None),
@@ -155,6 +160,9 @@ pub struct WindowRegistry {
     )>,
     pub screenshot_epoch: u64,
     pub pending_screenshots: usize,
+    /// Last confirmed screenshot selection (in-memory only, never written to disk), paired with
+    /// the monitor's physical origin so pressing `R` before selecting can repeat the previous crop.
+    pub last_screenshot_selection: Option<((i32, i32), suntools_capture::Rect2D)>,
     /// A single return channel shared by every monitor in the current QR selection.
     pub qr_capture: Option<Sender<QrCaptureResult>>,
     pub pins: Vec<(AnyWindowHandle, WeakEntity<crate::views::PinView>)>,
@@ -346,19 +354,19 @@ fn apply_theme_to_windows(is_dark: bool, cx: &mut App) {
             };
             if let Some(h) = launcher {
                 let _ = cx.update_window(h, |_, window, _| {
-                    apply_native_chrome(window, is_dark, true);
+                    apply_native_theme_chrome(window, is_dark);
                 });
             }
             if let Some(h) = settings {
                 let _ = cx.update_window(h, |_, window, _| {
-                    apply_native_chrome(window, is_dark, true);
+                    apply_native_theme_chrome(window, is_dark);
                 });
             }
             let mut dead_detached = Vec::new();
             for h in detached {
                 if cx
                     .update_window(h, |_, window, _| {
-                        apply_native_chrome(window, is_dark, true);
+                        apply_native_theme_chrome(window, is_dark);
                     })
                     .is_err()
                 {
@@ -379,7 +387,15 @@ fn apply_theme_to_windows(is_dark: bool, cx: &mut App) {
 
 pub fn apply_native_chrome(window: &Window, is_dark: bool, round_corners: bool) {
     if let Ok(wh) = HasWindowHandle::window_handle(window) {
-        suntools_platform::apply_window_chrome(wh.as_raw(), is_dark, round_corners);
+        let raw = wh.as_raw();
+        suntools_platform::apply_window_chrome(raw, is_dark, round_corners);
+        suntools_platform::apply_window_icon(raw);
+    }
+}
+
+fn apply_native_theme_chrome(window: &Window, is_dark: bool) {
+    if let Ok(wh) = HasWindowHandle::window_handle(window) {
+        suntools_platform::apply_window_chrome(wh.as_raw(), is_dark, true);
     }
 }
 
@@ -433,7 +449,6 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Arc<RenderImage> {
 }
 
 /// Converts an owned straight RGBA image into a GPUI `RenderImage` in place with zero full-frame copy.
-#[cfg(all(test, feature = "ui-tests"))]
 pub fn into_render_image(src: RgbaImage) -> Arc<RenderImage> {
     let bgra = suntools_capture::rgba_to_bgra_in_place(src);
     Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
@@ -442,6 +457,38 @@ pub fn into_render_image(src: RgbaImage) -> Arc<RenderImage> {
 /// Wraps an owned top-down BGRA8 buffer directly into a GPUI `RenderImage` with zero copy or swap.
 pub fn bgra_into_render_image(bgra: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(smallvec![Frame::new(bgra)]))
+}
+
+/// Converts a single-frame BGRA `RenderImage` back into a straight RGBA8 `RgbaImage` on demand
+/// (for clipboard copy, file save, or OCR without retaining a duplicate uncompressed CPU copy).
+pub fn render_image_to_rgba(src: &RenderImage) -> Result<RgbaImage> {
+    let sz = src.size(0);
+    let w = u32::try_from(sz.width.0).context("图像宽度无效")?;
+    let h = u32::try_from(sz.height.0).context("图像高度无效")?;
+    let bytes = src
+        .as_bytes(0)
+        .ok_or_else(|| anyhow::anyhow!("图像帧缓冲区不可用"))?;
+    suntools_capture::bgra_bytes_to_rgba(bytes, w, h)
+}
+
+/// Rotates a single-frame BGRA `RenderImage` 90° clockwise directly in BGRA pixel space
+/// (zero RGBA<->BGRA swizzle and fresh independent `ImageId`).
+pub fn rotate_render_image_90(src: &RenderImage) -> Result<Arc<RenderImage>> {
+    let sz = src.size(0);
+    let w = u32::try_from(sz.width.0).context("图像宽度无效")?;
+    let h = u32::try_from(sz.height.0).context("图像高度无效")?;
+    let bytes = src
+        .as_bytes(0)
+        .ok_or_else(|| anyhow::anyhow!("图像帧缓冲区不可用"))?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("图像尺寸溢出"))?;
+    anyhow::ensure!(bytes.len() >= expected, "图像帧缓冲区长度不足");
+    let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, &bytes[..expected])
+        .ok_or_else(|| anyhow::anyhow!("图像帧缓冲区尺寸不匹配"))?;
+    let rotated = image::imageops::rotate90(&view);
+    Ok(bgra_into_render_image(rotated))
 }
 
 /// Clones the BGRA pixels of a single-frame `RenderImage` into a fresh `RenderImage` with its own
@@ -501,7 +548,15 @@ pub enum ClipboardTextResult {
 }
 
 /// Reads UTF-8 text from the system clipboard, distinguishing empty/missing text from oversized text.
+/// Uses a native zero-copy-oversized precheck on Windows before falling back to `arboard`.
 pub fn read_clipboard_text_checked(max_bytes: usize) -> ClipboardTextResult {
+    if let Some(native) = suntools_platform::read_clipboard_text_bounded_native(max_bytes) {
+        return match native {
+            suntools_platform::BoundedClipboardText::Text(txt) => ClipboardTextResult::Text(txt),
+            suntools_platform::BoundedClipboardText::Empty => ClipboardTextResult::Empty,
+            suntools_platform::BoundedClipboardText::TooLarge => ClipboardTextResult::TooLarge,
+        };
+    }
     let Ok(txt) = read_text_from_clipboard() else {
         return ClipboardTextResult::Empty;
     };
@@ -603,6 +658,7 @@ pub fn apply_launcher_native_style(window: &Window, is_dark: bool) {
         let raw = wh.as_raw();
         suntools_platform::configure_launcher_window(raw);
         suntools_platform::apply_window_chrome(raw, is_dark, true);
+        suntools_platform::apply_window_icon(raw);
     }
 }
 
@@ -788,5 +844,26 @@ mod tests {
             .is_err()
         );
         assert!(!system.get());
+    }
+
+    #[test]
+    fn render_image_rgba_roundtrip_and_90_deg_rotation_preserve_channels() {
+        // 2x1 straight RGBA image: left pixel = red, right pixel = blue-green translucent.
+        let mut src = image::RgbaImage::new(2, 1);
+        src.put_pixel(0, 0, image::Rgba([220, 30, 10, 255]));
+        src.put_pixel(1, 0, image::Rgba([10, 180, 240, 200]));
+
+        let render = super::into_render_image(src);
+        let back = super::render_image_to_rgba(&render).unwrap();
+        assert_eq!(back.dimensions(), (2, 1));
+        assert_eq!(back.get_pixel(0, 0).0, [220, 30, 10, 255]);
+        assert_eq!(back.get_pixel(1, 0).0, [10, 180, 240, 200]);
+
+        // Rotating 90° clockwise maps (0,0) -> (0,0) and (1,0) -> (0,1) on a 1x2 image.
+        let rotated = super::rotate_render_image_90(&render).unwrap();
+        let rot_rgba = super::render_image_to_rgba(&rotated).unwrap();
+        assert_eq!(rot_rgba.dimensions(), (1, 2));
+        assert_eq!(rot_rgba.get_pixel(0, 0).0, [220, 30, 10, 255]);
+        assert_eq!(rot_rgba.get_pixel(0, 1).0, [10, 180, 240, 200]);
     }
 }

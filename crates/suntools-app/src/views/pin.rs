@@ -1,6 +1,8 @@
+#[cfg(all(test, feature = "ui-tests"))]
+use crate::state::into_render_image;
 use crate::state::{
-    AppState, copy_image_to_clipboard, copy_text_to_clipboard, rgba_to_render_image,
-    set_native_topmost, spawn_native_dialog, spawn_shell_action,
+    AppState, copy_image_to_clipboard, copy_text_to_clipboard, render_image_to_rgba,
+    rotate_render_image_90, set_native_topmost, spawn_native_dialog, spawn_shell_action,
 };
 use crate::ui::{
     Palette, RADIUS_ITEM, RADIUS_PANEL, TEXT_SM, TEXT_XS, floating_shadow, font_mono,
@@ -12,10 +14,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+#[cfg(all(test, feature = "ui-tests"))]
 use image::RgbaImage;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use suntools_capture::save_rgba;
+
+const RESIZE_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Scale both axes together. For extreme aspect ratios the maximum wins.
 pub(crate) fn scaled_size(
@@ -84,11 +89,16 @@ impl PinCommand {
 /// - Right-click for context menu (Copy, Save, OCR, Rotate 90°, Reset, Close)
 /// - Double-click or `Esc` to close; `0` / `R` to reset zoom & opacity
 pub struct PinView {
-    rgba: Arc<RgbaImage>,
+    /// Single BGRA pixel source shared with GPUI rendering; RGBA copies for Copy/Save/OCR are
+    /// derived on demand off the UI thread so pins do not double resident memory.
     render_image: Arc<RenderImage>,
     base_size: (f32, f32),
     scale: f32,
     opacity: f32,
+    last_applied_size: (f32, f32),
+    last_resize_at: Option<Instant>,
+    pending_resize_size: Option<(f32, f32)>,
+    resize_flush_task: Option<Task<()>>,
     context_menu: Option<(f32, f32)>,
     ocr_result: Option<Entity<TextareaState>>,
     ocr_busy: bool,
@@ -101,16 +111,16 @@ pub struct PinView {
 }
 
 impl PinView {
-    pub fn new(
-        image: RgbaImage,
+    /// Constructs a pin directly from a pre-built BGRA `RenderImage` (prepared off the UI thread).
+    pub fn from_render_image(
+        render_image: Arc<RenderImage>,
         logical_w: f32,
         logical_h: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let render_image = rgba_to_render_image(&image);
         // The window owns the view. Registry entries and delayed menu actions
-        // must not hold either image alive after the window closes.
+        // must not hold the image alive after the window closes.
         let handle = window.window_handle();
         {
             let mut reg = cx.global::<AppState>().windows.lock();
@@ -120,22 +130,34 @@ impl PinView {
         cx.on_release(move |pin, cx| {
             cx.drop_image(pin.render_image.clone(), None);
             if let Some(state) = cx.try_global::<AppState>() {
-                let mut reg = state.windows.lock();
-                reg.pins.retain(|(h, _)| *h != handle);
-                if reg.pins.is_empty() {
-                    reg.pins_hidden = false;
+                let should_trim = {
+                    let mut reg = state.windows.lock();
+                    reg.pins.retain(|(h, _)| *h != handle);
+                    if reg.pins.is_empty() {
+                        reg.pins_hidden = false;
+                        reg.screenshots.is_empty() && reg.pending_screenshots == 0
+                    } else {
+                        false
+                    }
+                };
+                if should_trim {
+                    crate::window_manager::schedule_cold_pin_trim(cx);
                 }
             }
         })
         .detach();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let base_size = (logical_w.max(1.0), logical_h.max(1.0));
         Self {
-            rgba: Arc::new(image),
             render_image,
-            base_size: (logical_w.max(1.0), logical_h.max(1.0)),
+            base_size,
             scale: 1.0,
             opacity: 1.0,
+            last_applied_size: base_size,
+            last_resize_at: None,
+            pending_resize_size: None,
+            resize_flush_task: None,
             context_menu: None,
             ocr_result: None,
             ocr_busy: false,
@@ -146,6 +168,17 @@ impl PinView {
             status_hint_gen: 0,
             focus_handle,
         }
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub fn new(
+        image: RgbaImage,
+        logical_w: f32,
+        logical_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::from_render_image(into_render_image(image), logical_w, logical_h, window, cx)
     }
 
     fn min_bounds(&self) -> (f32, f32) {
@@ -188,37 +221,109 @@ impl PinView {
         }
     }
 
+    fn apply_window_resize_now(&mut self, nw: f32, nh: f32, force: bool, window: &mut Window) {
+        let rw = nw.round().max(1.0);
+        let rh = nh.round().max(1.0);
+        if !force {
+            let vp = window.viewport_size();
+            let cur_w = f32::from(vp.width);
+            let cur_h = f32::from(vp.height);
+            let applied_matches = (rw - self.last_applied_size.0).abs() < 1.0
+                && (rh - self.last_applied_size.1).abs() < 1.0;
+            let viewport_matches = cur_w <= 1.0
+                || cur_h <= 1.0
+                || ((rw - cur_w).abs() < 1.0 && (rh - cur_h).abs() < 1.0);
+            if applied_matches && viewport_matches {
+                return;
+            }
+        }
+        self.last_applied_size = (rw, rh);
+        self.last_resize_at = Some(Instant::now());
+        window.resize(size(px(rw), px(rh)));
+    }
+
+    fn close_window(&self, window: &mut Window) {
+        if let Some(raw) = crate::state::raw_window_handle_of(window) {
+            suntools_platform::clear_overlay_window_props(raw);
+        }
+        window.remove_window();
+    }
+
+    /// Applies the first wheel step immediately for zero initial latency, then coalesces rapid
+    /// high-frequency wheel/trackpad bursts onto a ~60 Hz cadence so Windows D3D11 does not
+    /// synchronously rebuild swapchains dozens of times per second.
+    fn schedule_coalesced_resize(
+        &mut self,
+        nw: f32,
+        nh: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ready_now = self
+            .last_resize_at
+            .is_none_or(|t| t.elapsed() >= RESIZE_COALESCE_INTERVAL);
+        if ready_now {
+            self.pending_resize_size = None;
+            self.resize_flush_task = None;
+            self.apply_window_resize_now(nw, nh, false, window);
+            return;
+        }
+        self.pending_resize_size = Some((nw, nh));
+        if self.resize_flush_task.is_some() {
+            return;
+        }
+        let wait = self
+            .last_resize_at
+            .and_then(|t| RESIZE_COALESCE_INTERVAL.checked_sub(t.elapsed()))
+            .unwrap_or(RESIZE_COALESCE_INTERVAL);
+        self.resize_flush_task = Some(cx.spawn_in(window, async move |this, cx| {
+            smol::Timer::after(wait).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.resize_flush_task = None;
+                if let Some((pw, ph)) = this.pending_resize_size.take() {
+                    this.apply_window_resize_now(pw, ph, false, window);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn rotate_90(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rotating {
             return;
         }
         self.rotating = true;
         self.context_menu = None;
-        let rgba = Arc::clone(&self.rgba);
+        let current = Arc::clone(&self.render_image);
         cx.spawn_in(window, async move |this, cx| {
-            let (rotated, next_render) = cx
+            let rotated = cx
                 .background_executor()
-                .spawn(async move {
-                    let rotated = image::imageops::rotate90(rgba.as_ref());
-                    let render = rgba_to_render_image(&rotated);
-                    (Arc::new(rotated), render)
-                })
+                .spawn(async move { rotate_render_image_90(&current) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.rotating = false;
-                cx.drop_image(this.render_image.clone(), Some(window));
-                this.render_image = next_render;
-                this.rgba = rotated;
-                this.base_size = (this.base_size.1, this.base_size.0);
-                let (nw, nh) = scaled_size(
-                    this.base_size,
-                    this.scale,
-                    this.min_bounds(),
-                    (2400., 1600.),
-                );
-                this.scale = (nw / this.base_size.0.max(1.0)).clamp(0.01, 100.0);
-                window.resize(size(px(nw), px(nh)));
-                cx.notify();
+                match rotated {
+                    Ok(next_render) => {
+                        cx.drop_image(this.render_image.clone(), Some(window));
+                        this.render_image = next_render;
+                        this.base_size = (this.base_size.1, this.base_size.0);
+                        let (nw, nh) = scaled_size(
+                            this.base_size,
+                            this.scale,
+                            this.min_bounds(),
+                            (2400., 1600.),
+                        );
+                        this.scale = (nw / this.base_size.0.max(1.0)).clamp(0.01, 100.0);
+                        this.pending_resize_size = None;
+                        this.resize_flush_task = None;
+                        this.apply_window_resize_now(nw, nh, true, window);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        tracing::warn!("pin rotate failed: {err:#}");
+                        this.set_status_hint("旋转失败，请重试", Some(Duration::from_secs(3)), cx);
+                    }
+                }
             });
         })
         .detach();
@@ -229,8 +334,11 @@ impl PinView {
             return;
         }
         self.copying = true;
-        let img = Arc::clone(&self.rgba);
-        let pending = spawn_shell_action(move || copy_image_to_clipboard(&img));
+        let img = Arc::clone(&self.render_image);
+        let pending = spawn_shell_action(move || {
+            let rgba = render_image_to_rgba(&img)?;
+            copy_image_to_clipboard(&rgba)
+        });
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |this, cx| {
@@ -244,9 +352,12 @@ impl PinView {
     fn reset_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scale = 1.0;
         self.opacity = 1.0;
-        window.resize(size(px(self.base_size.0), px(self.base_size.1)));
+        self.pending_resize_size = None;
+        self.resize_flush_task = None;
+        let (bw, bh) = self.base_size;
+        self.apply_window_resize_now(bw, bh, true, window);
         self.context_menu = None;
-        cx.notify();
+        self.set_status_hint("100%", Some(Duration::from_millis(900)), cx);
     }
 
     fn save_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -256,7 +367,7 @@ impl PinView {
         self.saving = true;
         self.context_menu = None;
         cx.notify();
-        let img = Arc::clone(&self.rgba);
+        let img = Arc::clone(&self.render_image);
         set_native_topmost(window, false);
         let rx = spawn_native_dialog(move || {
             let name = format!(
@@ -267,7 +378,7 @@ impl PinView {
                 .set_file_name(&name)
                 .add_filter("PNG", &["png"])
                 .save_file()
-                .map(|p| save_rgba(&img, &p))
+                .map(|p| render_image_to_rgba(&img).and_then(|rgba| save_rgba(&rgba, &p)))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = rx.recv().await;
@@ -315,12 +426,13 @@ impl PinView {
         self.context_menu = None;
         self.ocr_busy = true;
         self.set_status_hint("正在识别文字…", None, cx);
-        let img = Arc::clone(&self.rgba);
+        let img = Arc::clone(&self.render_image);
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    suntools_platform::recognize_text(img.as_raw(), img.width(), img.height())
+                    let rgba = render_image_to_rgba(&img)?;
+                    suntools_platform::recognize_text(rgba.as_raw(), rgba.width(), rgba.height())
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -362,7 +474,7 @@ impl PinView {
             PinCommand::Ocr => self.run_ocr(window, cx),
             PinCommand::Rotate => self.rotate_90(window, cx),
             PinCommand::Reset => self.reset_view(window, cx),
-            PinCommand::Close => window.remove_window(),
+            PinCommand::Close => self.close_window(window),
         }
     }
 
@@ -431,7 +543,7 @@ impl Render for PinView {
                         } else if this.ocr_result.is_some() {
                             this.close_ocr(window, cx);
                         } else {
-                            window.remove_window();
+                            this.close_window(window);
                         }
                     }
                     "0" | "r" | "R" if this.ocr_result.is_none() => this.reset_view(window, cx),
@@ -448,7 +560,7 @@ impl Render for PinView {
                     }
                     if ev.click_count >= 2 {
                         cx.stop_propagation();
-                        window.remove_window();
+                        this.close_window(window);
                     } else if !cfg!(target_os = "windows") {
                         window.start_window_move();
                     }
@@ -463,17 +575,23 @@ impl Render for PinView {
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let dy = match ev.delta {
-                    ScrollDelta::Lines(l) => l.y,
-                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                    ScrollDelta::Lines(l) => l.y.clamp(-3.0, 3.0),
+                    ScrollDelta::Pixels(p) => (f32::from(p.y) / 96.0).clamp(-1.5, 1.5),
                 };
                 if dy.abs() < 0.01 {
                     return;
                 }
                 if ev.modifiers.shift {
-                    let delta = if dy > 0.0 { 0.08 } else { -0.08 };
+                    let delta = (dy * 0.08).clamp(-0.24, 0.24);
                     this.opacity = (this.opacity + delta).clamp(0.2, 1.0);
+                    let pct = (this.opacity * 100.0).round() as u32;
+                    this.set_status_hint(
+                        format!("透明度 {pct}%"),
+                        Some(Duration::from_millis(900)),
+                        cx,
+                    );
                 } else {
-                    let factor = if dy > 0.0 { 1.08 } else { 1.0 / 1.08 };
+                    let factor = 1.08_f32.powf(dy);
                     let target_scale = (this.scale * factor).clamp(0.25, 4.0);
                     let (nw, nh) = scaled_size(
                         this.base_size,
@@ -482,9 +600,10 @@ impl Render for PinView {
                         (2400., 1600.),
                     );
                     this.scale = (nw / this.base_size.0.max(1.0)).clamp(0.01, 100.0);
-                    window.resize(size(px(nw), px(nh)));
+                    this.schedule_coalesced_resize(nw, nh, window, cx);
+                    let pct = (this.scale * 100.0).round() as u32;
+                    this.set_status_hint(format!("{pct}%"), Some(Duration::from_millis(900)), cx);
                 }
-                cx.notify();
             }))
             .child(
                 img(self.render_image.clone())
@@ -732,16 +851,16 @@ mod interaction_tests {
     }
 
     #[test]
-    fn closing_a_pin_releases_both_images_and_unregisters_the_window() {
+    fn closing_a_pin_releases_image_and_unregisters_the_window() {
         use std::sync::Arc;
         let mut app = app();
         let (pin, cx) = render(&mut app, |w, cx| {
             PinView::new(RgbaImage::new(160, 96), 160., 96., w, cx)
         });
-        let (pixels, texture) = cx.update(|_, cx| {
+        let texture = cx.update(|_, cx| {
             let pin = pin.read(cx);
             assert_eq!(cx.global::<super::AppState>().windows.lock().pins.len(), 1);
-            (Arc::downgrade(&pin.rgba), Arc::downgrade(&pin.render_image))
+            Arc::downgrade(&pin.render_image)
         });
         drop(pin);
         cx.simulate_keystrokes("escape");
@@ -751,7 +870,6 @@ mod interaction_tests {
             assert!(reg.pins.is_empty());
             assert!(!reg.pins_hidden);
         });
-        assert!(pixels.upgrade().is_none());
         assert!(texture.upgrade().is_none());
     }
 
@@ -760,9 +878,9 @@ mod interaction_tests {
         use crate::window_manager::run_pin_command;
         let mut app = app();
         let mut open = || {
-            let (pin, _) = render(&mut app, |w, cx| {
-                PinView::new(RgbaImage::new(160, 96), 160., 96., w, cx)
-            });
+            let mut img = RgbaImage::new(160, 96);
+            img.put_pixel(0, 0, image::Rgba([215, 45, 15, 255]));
+            let (pin, _) = render(&mut app, |w, cx| PinView::new(img, 160., 96., w, cx));
             pin
         };
         let first = open();
@@ -774,6 +892,10 @@ mod interaction_tests {
         app.update(|cx| {
             assert_eq!(first.read(cx).base_size, (96., 160.));
             assert_eq!(second.read(cx).base_size, (160., 96.));
+            // Rotating directly in BGRA space must preserve exact RGBA channels and move (0,0) -> (95,0).
+            let rot_rgba = super::render_image_to_rgba(&first.read(cx).render_image).unwrap();
+            assert_eq!(rot_rgba.dimensions(), (96, 160));
+            assert_eq!(rot_rgba.get_pixel(95, 0).0, [215, 45, 15, 255]);
             run_pin_command(first.entity_id().as_u64(), super::PinCommand::Close, cx);
             run_pin_command(first.entity_id().as_u64(), super::PinCommand::Rotate, cx);
         });
@@ -813,5 +935,74 @@ mod interaction_tests {
         cx.update(|_, cx| assert!(pin.read(cx).context_menu.is_none()));
         assert!(!press(cx, outside, MouseButton::Left, 2));
         assert!(cx.windows().is_empty());
+    }
+
+    #[test]
+    fn scroll_burst_coalesces_resize_and_shows_zoom_hint() {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase};
+        let mut app = app();
+        let (pin, cx) = render(&mut app, |w, cx| {
+            PinView::new(RgbaImage::new(200, 100), 200., 100., w, cx)
+        });
+        let scroll = |cx: &mut gpui_kit::VisualTestContext, lines_y: f32, shift: bool| {
+            let modifiers = Modifiers {
+                shift,
+                ..Default::default()
+            };
+            cx.update(|w, cx| {
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(50.), px(50.)),
+                        delta: ScrollDelta::Lines(point(0., lines_y)),
+                        modifiers,
+                        touch_phase: TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            });
+        };
+        // First step resizes immediately; a rapid second burst within 16ms queues pending resize.
+        scroll(cx, 1.0, false);
+        cx.update(|_, cx| {
+            let p = pin.read(cx);
+            assert!(p.scale > 1.05);
+            assert!(p.pending_resize_size.is_none());
+            assert!(p.status_hint.as_deref().is_some_and(|h| h.ends_with('%')));
+        });
+        scroll(cx, 1.0, false);
+        cx.update(|_, cx| {
+            let p = pin.read(cx);
+            assert!(p.scale > 1.15);
+            assert!(p.pending_resize_size.is_some());
+        });
+        // Shift+scroll adjusts opacity and displays percentage hint.
+        scroll(cx, -1.0, true);
+        cx.update(|_, cx| {
+            let p = pin.read(cx);
+            assert!(p.opacity < 1.0);
+            assert!(
+                p.status_hint
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("透明度 "))
+            );
+        });
+        // Manual window resize followed by pressing `0` must force-invoke `window.resize` even
+        // when `last_applied_size` already equals `base_size`.
+        cx.update(|_, cx| {
+            pin.update(cx, |p, _| {
+                p.last_applied_size = (200., 100.);
+                p.last_resize_at = None;
+            });
+        });
+        cx.simulate_resize(gpui_kit::size(px(360.), px(180.)));
+        cx.simulate_keystrokes("0");
+        cx.update(|_, cx| {
+            let p = pin.read(cx);
+            assert_eq!(p.scale, 1.0);
+            assert_eq!(p.opacity, 1.0);
+            assert_eq!(p.last_applied_size, (200., 100.));
+            assert!(p.last_resize_at.is_some());
+        });
     }
 }

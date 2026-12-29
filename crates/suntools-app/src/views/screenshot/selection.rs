@@ -84,6 +84,8 @@ impl ScreenshotOverlayView {
         cx: &mut Context<Self>,
     ) {
         self.last_click_badge = None;
+        self.space_pan_active = false;
+        self.snap_defer_task = None;
         if self.scan_popup.is_some() || self.closing {
             return;
         }
@@ -110,7 +112,10 @@ impl ScreenshotOverlayView {
                     w: 0.0,
                     h: 0.0,
                 });
-                self.drag = DragState::NewSelection { start: clamped_p };
+                self.drag = DragState::NewSelection {
+                    start: clamped_p,
+                    corner_offset: Point2D { x: 0.0, y: 0.0 },
+                };
             }
             cx.notify();
             return;
@@ -237,8 +242,11 @@ impl ScreenshotOverlayView {
         let px_c = p.x.clamp(0.0, vw);
         let py_c = p.y.clamp(0.0, vh);
         let clamped = Point2D { x: px_c, y: py_c };
+        let prev_pointer = self.last_pointer.replace(clamped);
 
-        let mut dirty = false;
+        let next_loupe_key = self.loupe_key();
+        let mut dirty = next_loupe_key != self.last_loupe_key;
+        self.last_loupe_key = next_loupe_key;
         match &mut self.drag {
             DragState::None => {
                 if self.selection.is_none() {
@@ -248,26 +256,87 @@ impl ScreenshotOverlayView {
                         None
                     };
                     if self.hover_snap != next_snap {
-                        self.hover_snap = next_snap;
+                        let defer_expansion = match (self.hover_snap, next_snap) {
+                            (Some(cur), Some(nxt)) => {
+                                suntools_capture::should_defer_snap_expansion(cur, nxt)
+                            }
+                            _ => false,
+                        };
+                        if defer_expansion {
+                            self.snap_defer_gen = self.snap_defer_gen.wrapping_add(1);
+                            let generation = self.snap_defer_gen;
+                            self.snap_defer_task = Some(cx.spawn(async move |this, cx| {
+                                smol::Timer::after(std::time::Duration::from_millis(45)).await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.snap_defer_gen == generation
+                                        && this.selection.is_none()
+                                        && matches!(this.drag, DragState::None)
+                                        && this.hover_snap != next_snap
+                                    {
+                                        this.hover_snap = next_snap;
+                                        cx.notify();
+                                    }
+                                });
+                            }));
+                        } else {
+                            self.snap_defer_task = None;
+                            self.hover_snap = next_snap;
+                            dirty = true;
+                        }
+                    } else {
+                        self.snap_defer_task = None;
+                    }
+                } else {
+                    self.snap_defer_task = None;
+                    if self.hover_snap.take().is_some() {
                         dirty = true;
                     }
-                } else if self.hover_snap.take().is_some() {
-                    dirty = true;
                 }
             }
-            DragState::NewSelection { start } => {
-                let next = Some(
-                    Rect2D {
-                        x: start.x,
-                        y: start.y,
-                        w: clamped.x - start.x,
-                        h: clamped.y - start.y,
+            DragState::NewSelection {
+                start,
+                corner_offset,
+            } => {
+                if self.space_pan_active
+                    && let (Some(prev), Some(cur)) = (prev_pointer, self.selection)
+                {
+                    let n = cur.normalized();
+                    let dx = clamped.x - prev.x;
+                    let dy = clamped.y - prev.y;
+                    let nx = (n.x + dx).clamp(0.0, (vw - n.w).max(0.0));
+                    let ny = (n.y + dy).clamp(0.0, (vh - n.h).max(0.0));
+                    let shift_x = nx - n.x;
+                    let shift_y = ny - n.y;
+                    start.x = (start.x + shift_x).clamp(0.0, vw);
+                    start.y = (start.y + shift_y).clamp(0.0, vh);
+                    corner_offset.x += shift_x - dx;
+                    corner_offset.y += shift_y - dy;
+                    let next = Some(Rect2D {
+                        x: nx,
+                        y: ny,
+                        w: n.w,
+                        h: n.h,
+                    });
+                    if self.selection != next {
+                        self.selection = next;
+                        dirty = true;
                     }
-                    .clamped_to(vw, vh),
-                );
-                if self.selection != next {
-                    self.selection = next;
-                    dirty = true;
+                } else {
+                    let end_x = (clamped.x + corner_offset.x).clamp(0.0, vw);
+                    let end_y = (clamped.y + corner_offset.y).clamp(0.0, vh);
+                    let next = Some(
+                        Rect2D {
+                            x: start.x,
+                            y: start.y,
+                            w: end_x - start.x,
+                            h: end_y - start.y,
+                        }
+                        .clamped_to(vw, vh),
+                    );
+                    if self.selection != next {
+                        self.selection = next;
+                        dirty = true;
+                    }
                 }
             }
             DragState::AdjustSelection {
@@ -393,19 +462,25 @@ impl ScreenshotOverlayView {
             return;
         }
         let prev = std::mem::replace(&mut self.drag, DragState::None);
+        self.space_pan_active = false;
+        self.snap_defer_task = None;
         match prev {
             DragState::None => return,
-            DragState::NewSelection { start } => {
+            DragState::NewSelection { start, .. } => {
                 if let Some(sel) = self.selection
                     && (sel.w < 4.0 || sel.h < 4.0)
                 {
-                    // Single click snaps to the hovered window if available, else selects full monitor (V03-05).
-                    self.selection = self.find_snap_rect(start).or(Some(Rect2D {
-                        x: 0.0,
-                        y: 0.0,
-                        w: self.view_size.0,
-                        h: self.view_size.1,
-                    }));
+                    // Single click snaps to the visually highlighted window first (WYSIWYG even
+                    // during gap-bridge hysteresis), then falls back to lookup or full monitor.
+                    self.selection =
+                        self.hover_snap
+                            .or_else(|| self.find_snap_rect(start))
+                            .or(Some(Rect2D {
+                                x: 0.0,
+                                y: 0.0,
+                                w: self.view_size.0,
+                                h: self.view_size.1,
+                            }));
                 }
                 self.hover_snap = None;
             }

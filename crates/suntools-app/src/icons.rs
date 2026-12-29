@@ -14,6 +14,7 @@ fn resolve_icon(name: Option<&str>) -> LucideIcon {
         "key-round" => LucideIcon::KeyRound,
         "calculator" => LucideIcon::Calculator,
         "clock" => LucideIcon::Clock,
+        "calendar-clock" => LucideIcon::CalendarClock,
         "terminal" => LucideIcon::Terminal,
         "app-window" => LucideIcon::AppWindow,
         "folder" => LucideIcon::Folder,
@@ -44,6 +45,7 @@ pub fn icon_accent(kind: ItemKind, icon_name: Option<&str>) -> (u32, u32) {
         (_, "key-round") => (0x10B981, 0x059669),      // emerald
         (_, "folder") => (0x3B82F6, 0x2563EB),         // blue
         (_, "clock") => (0xA855F7, 0x7C3AED),          // violet
+        (_, "calendar-clock") => (0x8B5CF6, 0x6D28D9), // indigo-violet
         (_, "calculator") => (0xF59E0B, 0xD97706),     // amber
         (_, "globe") => (0x06B6D4, 0x0891B2),          // cyan
         (_, "dices") => (0xF97316, 0xEA580C),          // orange

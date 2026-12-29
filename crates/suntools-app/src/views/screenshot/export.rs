@@ -34,25 +34,49 @@ impl Crop {
             &self.annotations,
         )
     }
+
+    fn render_bgra(self) -> anyhow::Result<Arc<RenderImage>> {
+        let bgra = self
+            .frame
+            .as_bytes(0)
+            .ok_or_else(|| anyhow::anyhow!("截图帧缓冲区不可用"))?;
+        let cropped = render_annotated_crop_to_bgra(
+            bgra,
+            self.width,
+            self.height,
+            self.area,
+            self.scales.0,
+            self.scales.1,
+            &self.annotations,
+        )?;
+        Ok(bgra_into_render_image(cropped))
+    }
 }
 
 impl ScreenshotOverlayView {
     fn snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Crop {
         self.sync_view_size(window);
         self.commit_pending_text(window, cx);
+        let area = self
+            .selection
+            .unwrap_or(Rect2D {
+                x: 0.,
+                y: 0.,
+                w: self.view_size.0,
+                h: self.view_size.1,
+            })
+            .normalized();
+        if self.qr_epoch.is_none() && self.selection.is_some() && area.w >= 4.0 && area.h >= 4.0 {
+            cx.global::<crate::state::AppState>()
+                .windows
+                .lock()
+                .last_screenshot_selection = Some(((self.monitor.x, self.monitor.y), area));
+        }
         Crop {
             frame: self.render_image.clone(),
             width: self.monitor.physical_width(),
             height: self.monitor.physical_height(),
-            area: self
-                .selection
-                .unwrap_or(Rect2D {
-                    x: 0.,
-                    y: 0.,
-                    w: self.view_size.0,
-                    h: self.view_size.1,
-                })
-                .normalized(),
+            area,
             scales: self.scales(),
             annotations: self.stack.snapshot(),
         }
@@ -112,7 +136,22 @@ impl ScreenshotOverlayView {
                     this.complete_export(result, action, window, cx);
                 });
             }
-            Destination::Pin | Destination::Qr(_) => {
+            Destination::Pin => {
+                // Build the pin's BGRA RenderImage directly off the UI thread (zero channel
+                // swizzle when there are no annotations) so PinView opens with zero main-thread copy.
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { crop.render_bgra() })
+                    .await;
+                if registry.lock().screenshot_epoch != epoch {
+                    return;
+                }
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(render_image) => this.pin_crop(render_image, area, scales, window, cx),
+                    Err(err) => this.complete_export(Err(err), action, window, cx),
+                });
+            }
+            Destination::Qr(_) => {
                 let result = cx
                     .background_executor()
                     .spawn(async move { crop.render() })
@@ -120,16 +159,11 @@ impl ScreenshotOverlayView {
                 if registry.lock().screenshot_epoch != epoch {
                     return;
                 }
-                let _ = this.update_in(cx, |this, window, cx| match (dest, result) {
-                    (Destination::Qr(_), result) => {
-                        registry
-                            .lock()
-                            .finish_qr_capture(result.map_err(|_| "无法截取选区，请重试"));
-                        window_manager::close_screenshots_from(window, cx);
-                    }
-                    (Destination::Pin, Ok(img)) => this.pin_crop(img, area, scales, window, cx),
-                    (_, Err(err)) => this.complete_export(Err(err), action, window, cx),
-                    (Destination::Clipboard, Ok(_)) => unreachable!(),
+                let _ = this.update_in(cx, |_, window, cx| {
+                    registry
+                        .lock()
+                        .finish_qr_capture(result.map_err(|_| "无法截取选区，请重试"));
+                    window_manager::close_screenshots_from(window, cx);
                 });
             }
         })
@@ -191,7 +225,7 @@ impl ScreenshotOverlayView {
 
     fn pin_crop(
         &mut self,
-        img: image::RgbaImage,
+        render_image: Arc<RenderImage>,
         sel: Rect2D,
         scales: (f32, f32),
         window: &mut Window,
@@ -200,12 +234,15 @@ impl ScreenshotOverlayView {
         let display_id = self.display_id;
         let exact_origin = Some((self.display_origin.0 + sel.x, self.display_origin.1 + sel.y));
         #[cfg(target_os = "windows")]
-        let physical_rect = Some((
-            self.monitor.x + (sel.x * scales.0).floor().max(0.0) as i32,
-            self.monitor.y + (sel.y * scales.1).floor().max(0.0) as i32,
-            img.width() as i32,
-            img.height() as i32,
-        ));
+        let physical_rect = {
+            let sz = render_image.size(0);
+            Some((
+                self.monitor.x + (sel.x * scales.0).floor().max(0.0) as i32,
+                self.monitor.y + (sel.y * scales.1).floor().max(0.0) as i32,
+                sz.width.0,
+                sz.height.0,
+            ))
+        };
         #[cfg(not(target_os = "windows"))]
         let physical_rect = {
             let _ = scales;
@@ -214,7 +251,7 @@ impl ScreenshotOverlayView {
         window_manager::close_screenshots_from(window, cx);
         cx.defer(move |cx| {
             window_manager::open_pin_window_at(
-                img,
+                render_image,
                 sel.w,
                 sel.h,
                 exact_origin,
@@ -293,8 +330,10 @@ impl ScreenshotOverlayView {
         self.scan_task = None;
         window_manager::show_screenshot_overlays(window, false, cx);
         cx.spawn_in(window, async move |this, cx| {
-            // Let the compositor hide all topmost overlays before opening the dialog.
-            smol::Timer::after(std::time::Duration::from_millis(60)).await;
+            // Let the OS compositor finish hiding topmost overlays before opening the dialog.
+            cx.background_executor()
+                .spawn(async { suntools_platform::wait_for_compositor_settle() })
+                .await;
             let result = crate::state::spawn_native_dialog(move || {
                 let name = format!(
                     "SunTools_{}.png",

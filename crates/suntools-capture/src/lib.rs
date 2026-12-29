@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub use annotate::{
     Annotation, AnnotationKind, AnnotationStack, ColorRgba, Point2D, Rect2D, render_annotated_crop,
-    render_annotated_crop_bgra,
+    render_annotated_crop_bgra, render_annotated_crop_to_bgra,
 };
 
 /// Lightweight display metadata without pixel storage, paired with a single BGRA `RenderImage`.
@@ -368,26 +368,25 @@ fn find_qr_codes(img: &RgbaImage, first_only: bool) -> Vec<String> {
         return Vec::new();
     }
 
-    // Pass 0: default white-background composite (fast zero-buffer path for standard QR codes).
-    let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| {
-        let [r, g, b, a] = pixels[y * w + x].map(u32::from);
+    // Build white-composite grayscale once in a contiguous SIMD-friendly pass so Pass 0 and
+    // quiet-zone / inverted fallback passes reuse the same buffer without recomputing luma.
+    let mut gray_white = vec![0u8; pixel_count];
+    let mut has_transparency = false;
+    for (px, dst) in pixels[..pixel_count].iter().zip(gray_white.iter_mut()) {
+        let [r, g, b, a] = px.map(u32::from);
         let gray = (r * 299 + g * 587 + b * 114) / 1000;
-        (255 - (255 - gray) * a / 255) as u8
-    });
-    if !codes.is_empty() {
-        return codes;
+        *dst = if a == 255 {
+            gray as u8
+        } else {
+            has_transparency = true;
+            (255 - (255 - gray) * a / 255) as u8
+        };
     }
 
-    // Build white-composite grayscale once and track transparency for fallback passes.
-    let mut gray_white = Vec::with_capacity(pixel_count);
-    let mut has_transparency = false;
-    for px in &pixels[..pixel_count] {
-        let [r, g, b, a] = px.map(u32::from);
-        if a < 255 {
-            has_transparency = true;
-        }
-        let gray = (r * 299 + g * 587 + b * 114) / 1000;
-        gray_white.push((255 - (255 - gray) * a / 255) as u8);
+    // Pass 0: default white-background composite.
+    let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| gray_white[y * w + x]);
+    if !codes.is_empty() {
+        return codes;
     }
 
     let pad = (w.min(h) / 10).clamp(16, 64);
@@ -398,32 +397,33 @@ fn find_qr_codes(img: &RgbaImage, first_only: bool) -> Vec<String> {
         return codes;
     }
 
-    // Fallback 2: inverted grayscale for dark-mode light-on-dark QR codes (direct + quiet-zone).
-    let mut inverted: Vec<u8> = gray_white.into_iter().map(|v| 255 - v).collect();
-    let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| inverted[y * w + x]);
+    // Fallback 2: invert grayscale in place for dark-mode light-on-dark QR codes (direct + quiet-zone).
+    for v in &mut gray_white {
+        *v = 255 - *v;
+    }
+    let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| gray_white[y * w + x]);
     if !codes.is_empty() {
         return codes;
     }
-    let codes = decode_qr_with_quiet_zone(&inverted, w, h, pad, first_only);
+    let codes = decode_qr_with_quiet_zone(&gray_white, w, h, pad, first_only);
     if !codes.is_empty() {
         return codes;
     }
 
     // Fallback 3: for images with transparency (e.g. white QR modules on transparent PNG),
-    // composite over black and invert so white modules become dark on white.
+    // composite over black and invert in place so white modules become dark on white.
     if has_transparency {
-        inverted.clear();
-        for px in &pixels[..pixel_count] {
+        for (px, dst) in pixels[..pixel_count].iter().zip(gray_white.iter_mut()) {
             let [r, g, b, a] = px.map(u32::from);
             let gray = (r * 299 + g * 587 + b * 114) / 1000;
             let on_black = (gray * a / 255) as u8;
-            inverted.push(255 - on_black);
+            *dst = 255 - on_black;
         }
-        let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| inverted[y * w + x]);
+        let codes = decode_qr_from_gray_fn(w, h, first_only, |x, y| gray_white[y * w + x]);
         if !codes.is_empty() {
             return codes;
         }
-        let codes = decode_qr_with_quiet_zone(&inverted, w, h, pad, first_only);
+        let codes = decode_qr_with_quiet_zone(&gray_white, w, h, pad, first_only);
         if !codes.is_empty() {
             return codes;
         }
@@ -550,6 +550,35 @@ pub fn render_text_card_rgba(text: &str, dark: bool) -> Result<RgbaImage> {
     Ok(img)
 }
 
+/// Asymmetric gap-bridge hysteresis for automatic window snapping.
+///
+/// Moving into a smaller or sibling window snaps immediately (returns `false`), whereas suddenly
+/// falling back from a focused small window to an enclosing background window (>= 2.6x area and
+/// covering >= 68% of the current rect) returns `true` so the caller can wait briefly before
+/// expanding and eliminate hover flicker across tight window borders.
+pub fn should_defer_snap_expansion(current: Rect2D, next: Rect2D) -> bool {
+    const MIN_TARGET_AREA: f32 = 19_200.0; // 160x120 logical px
+    const EXPANSION_AREA_RATIO: f32 = 2.6;
+    const CONTAINMENT_RATIO: f32 = 0.68;
+
+    let cur = current.normalized();
+    let nxt = next.normalized();
+    let cur_area = cur.w * cur.h;
+    let nxt_area = nxt.w * nxt.h;
+    if cur_area <= 0.0 || nxt_area < MIN_TARGET_AREA {
+        return false;
+    }
+    if nxt_area < cur_area * EXPANSION_AREA_RATIO {
+        return false;
+    }
+    let il = cur.x.max(nxt.x);
+    let it = cur.y.max(nxt.y);
+    let ir = (cur.x + cur.w).min(nxt.x + nxt.w);
+    let ib = (cur.y + cur.h).min(nxt.y + nxt.h);
+    let inter_area = (ir - il).max(0.0) * (ib - it).max(0.0);
+    inter_area / cur_area >= CONTAINMENT_RATIO
+}
+
 #[inline]
 fn swap_rb_slice(raw: &mut [u8]) {
     // Word-level bit-twiddling enables LLVM SIMD auto-vectorization (SSE/AVX2/NEON).
@@ -557,6 +586,21 @@ fn swap_rb_slice(raw: &mut [u8]) {
         let v = u32::from_le_bytes(*px);
         let swapped = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
         *px = swapped.to_le_bytes();
+    }
+}
+
+#[inline]
+fn swap_rb_copy_slice(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let v = u32::from_le_bytes(*s);
+        let swapped = (v & 0xFF00_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16);
+        *d = swapped.to_le_bytes();
     }
 }
 
@@ -584,9 +628,73 @@ pub fn rgba_to_bgra_in_place(mut src: RgbaImage) -> RgbaImage {
     src
 }
 
-/// Converts an `RgbaImage` (R, G, B, A) into a BGRA-ordered `RgbaImage` required by GPUI `RenderImage`.
+fn swap_rb_copy_image(raw_src: &[u8], width: u32, height: u32) -> Result<RgbaImage> {
+    const PARALLEL_THRESHOLD_BYTES: usize = 1024 * 1024 * 4;
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("image dimensions overflow"))?;
+    anyhow::ensure!(raw_src.len() >= len, "pixel buffer truncated");
+    let src_slice = &raw_src[..len];
+
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let spare = &mut out.spare_capacity_mut()[..len];
+
+    if len >= PARALLEL_THRESHOLD_BYTES {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1);
+        if threads > 1 {
+            let pixels = len / 4;
+            let chunk_bytes = pixels.div_ceil(threads) * 4;
+            std::thread::scope(|scope| {
+                for (s_chunk, d_chunk) in src_slice
+                    .chunks(chunk_bytes)
+                    .zip(spare.chunks_mut(chunk_bytes))
+                {
+                    scope.spawn(move || {
+                        // SAFETY: `d_chunk` is exclusively owned and fully initialized before `set_len`.
+                        let d_bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                d_chunk.as_mut_ptr().cast::<u8>(),
+                                d_chunk.len(),
+                            )
+                        };
+                        swap_rb_copy_slice(s_chunk, d_bytes);
+                    });
+                }
+            });
+            // SAFETY: every byte in `0..len` was initialized above.
+            unsafe {
+                out.set_len(len);
+            }
+            return RgbaImage::from_raw(width, height, out)
+                .ok_or_else(|| anyhow::anyhow!("swizzled output dimensions mismatch"));
+        }
+    }
+
+    // SAFETY: `spare` covers `0..len` and `len` is a multiple of 4 (`width * height * 4`).
+    let d_bytes = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), len) };
+    swap_rb_copy_slice(src_slice, d_bytes);
+    unsafe {
+        out.set_len(len);
+    }
+    RgbaImage::from_raw(width, height, out)
+        .ok_or_else(|| anyhow::anyhow!("swizzled output dimensions mismatch"))
+}
+
+/// Converts an `RgbaImage` (R, G, B, A) into a BGRA-ordered `RgbaImage` required by GPUI
+/// `RenderImage` in a single copy+swizzle pass (multi-threaded for >= 1 MP images), avoiding
+/// the extra full-frame read/write pass of `clone()` + in-place swap.
 pub fn rgba_to_bgra(src: &RgbaImage) -> RgbaImage {
-    rgba_to_bgra_in_place(src.clone())
+    swap_rb_copy_image(src.as_raw(), src.width(), src.height())
+        .expect("BGRA output length matches source RGBA dimensions")
+}
+
+/// Converts raw BGRA8 bytes (e.g. from GPUI's `RenderImage::as_bytes(0)`) into a straight RGBA8
+/// `RgbaImage` in a single copy+swizzle pass (multi-threaded for >= 1 MP images).
+pub fn bgra_bytes_to_rgba(bgra: &[u8], width: u32, height: u32) -> Result<RgbaImage> {
+    swap_rb_copy_image(bgra, width, height)
 }
 
 fn clamp_crop_bounds(src_w: u32, src_h: u32, rect: Rect2D) -> Result<(u32, u32, u32, u32)> {
@@ -659,31 +767,169 @@ pub fn crop_rgba_with_origin(src: &RgbaImage, rect: Rect2D) -> Result<(RgbaImage
     Ok((out, x, y))
 }
 
-/// Crops a BGRA8 buffer to `rect` and converts only the cropped region back to straight RGBA8.
-pub fn crop_bgra_to_rgba_with_origin(
+/// Crops a BGRA8 buffer to `rect` directly into a BGRA8 `RgbaImage` with zero channel swizzle
+/// (multi-threaded for >= 1 MP crops), ideal when feeding GPUI `RenderImage` directly (e.g. Pin).
+pub fn crop_bgra_with_origin(
     bgra: &[u8],
     src_w: u32,
     src_h: u32,
     rect: Rect2D,
 ) -> Result<(RgbaImage, u32, u32)> {
+    const PARALLEL_THRESHOLD_BYTES: usize = 1024 * 1024 * 4;
     let expected = (src_w as usize)
         .checked_mul(src_h as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| anyhow::anyhow!("image dimensions overflow"))?;
     anyhow::ensure!(bgra.len() >= expected, "BGRA buffer truncated");
     let (x, y, w, h) = clamp_crop_bounds(src_w, src_h, rect)?;
-    let mut out = RgbaImage::new(w, h);
-    let out_raw = out.as_mut();
     let row_bytes = (w as usize) * 4;
+    let total_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow::anyhow!("crop buffer size overflow"))?;
     let src_stride = (src_w as usize) * 4;
     let x_bytes = (x as usize) * 4;
-    for row in 0..h {
-        let src_start = ((y as usize) + (row as usize)) * src_stride + x_bytes;
-        let dst_start = (row as usize) * row_bytes;
-        let dst_slice = &mut out_raw[dst_start..dst_start + row_bytes];
-        dst_slice.copy_from_slice(&bgra[src_start..src_start + row_bytes]);
-        swap_rb_slice(dst_slice);
+    let y_start = y as usize;
+
+    let mut out_vec: Vec<u8> = Vec::with_capacity(total_bytes);
+    let spare = &mut out_vec.spare_capacity_mut()[..total_bytes];
+
+    let rows = h as usize;
+    let threads = if total_bytes >= PARALLEL_THRESHOLD_BYTES && rows >= 8 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    if threads > 1 {
+        let rows_per_chunk = rows.div_ceil(threads);
+        let chunk_bytes = rows_per_chunk * row_bytes;
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in spare.chunks_mut(chunk_bytes).enumerate() {
+                let row_begin = chunk_idx * rows_per_chunk;
+                let chunk_rows = dst_chunk.len() / row_bytes;
+                scope.spawn(move || {
+                    // SAFETY: each row slice inside `dst_chunk` is written completely before `set_len`.
+                    let dst_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            dst_chunk.as_mut_ptr().cast::<u8>(),
+                            dst_chunk.len(),
+                        )
+                    };
+                    for local_r in 0..chunk_rows {
+                        let src_row = y_start + row_begin + local_r;
+                        let src_start = src_row * src_stride + x_bytes;
+                        let dst_start = local_r * row_bytes;
+                        dst_bytes[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&bgra[src_start..src_start + row_bytes]);
+                    }
+                });
+            }
+        });
+    } else {
+        // SAFETY: `spare` covers `0..total_bytes` and every row is written completely.
+        let dst_bytes =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), total_bytes) };
+        for row in 0..rows {
+            let src_start = (y_start + row) * src_stride + x_bytes;
+            let dst_start = row * row_bytes;
+            dst_bytes[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&bgra[src_start..src_start + row_bytes]);
+        }
     }
+
+    // SAFETY: all `total_bytes` bytes were initialized above.
+    unsafe {
+        out_vec.set_len(total_bytes);
+    }
+    let out = RgbaImage::from_raw(w, h, out_vec)
+        .ok_or_else(|| anyhow::anyhow!("cropped BGRA output dimensions mismatch"))?;
+    Ok((out, x, y))
+}
+
+/// Crops a BGRA8 buffer to `rect` and converts only the cropped region back to straight RGBA8
+/// in a single copy+swizzle pass (multi-threaded for >= 1 MP crops to accelerate 4K exports).
+pub fn crop_bgra_to_rgba_with_origin(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rect: Rect2D,
+) -> Result<(RgbaImage, u32, u32)> {
+    const PARALLEL_THRESHOLD_BYTES: usize = 1024 * 1024 * 4;
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("image dimensions overflow"))?;
+    anyhow::ensure!(bgra.len() >= expected, "BGRA buffer truncated");
+    let (x, y, w, h) = clamp_crop_bounds(src_w, src_h, rect)?;
+    let row_bytes = (w as usize) * 4;
+    let total_bytes = row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow::anyhow!("crop buffer size overflow"))?;
+    let src_stride = (src_w as usize) * 4;
+    let x_bytes = (x as usize) * 4;
+    let y_start = y as usize;
+
+    let mut out_vec: Vec<u8> = Vec::with_capacity(total_bytes);
+    let spare = &mut out_vec.spare_capacity_mut()[..total_bytes];
+
+    let rows = h as usize;
+    let threads = if total_bytes >= PARALLEL_THRESHOLD_BYTES && rows >= 8 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    if threads > 1 {
+        let rows_per_chunk = rows.div_ceil(threads);
+        let chunk_bytes = rows_per_chunk * row_bytes;
+        std::thread::scope(|scope| {
+            for (chunk_idx, dst_chunk) in spare.chunks_mut(chunk_bytes).enumerate() {
+                let row_begin = chunk_idx * rows_per_chunk;
+                let chunk_rows = dst_chunk.len() / row_bytes;
+                scope.spawn(move || {
+                    // SAFETY: each row slice inside `dst_chunk` is written completely before `set_len`.
+                    let dst_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            dst_chunk.as_mut_ptr().cast::<u8>(),
+                            dst_chunk.len(),
+                        )
+                    };
+                    for local_r in 0..chunk_rows {
+                        let src_row = y_start + row_begin + local_r;
+                        let src_start = src_row * src_stride + x_bytes;
+                        let dst_start = local_r * row_bytes;
+                        swap_rb_copy_slice(
+                            &bgra[src_start..src_start + row_bytes],
+                            &mut dst_bytes[dst_start..dst_start + row_bytes],
+                        );
+                    }
+                });
+            }
+        });
+    } else {
+        // SAFETY: `spare` covers `0..total_bytes` and every row is written completely.
+        let dst_bytes =
+            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), total_bytes) };
+        for row in 0..rows {
+            let src_start = (y_start + row) * src_stride + x_bytes;
+            let dst_start = row * row_bytes;
+            swap_rb_copy_slice(
+                &bgra[src_start..src_start + row_bytes],
+                &mut dst_bytes[dst_start..dst_start + row_bytes],
+            );
+        }
+    }
+
+    // SAFETY: all `total_bytes` bytes were initialized above.
+    unsafe {
+        out_vec.set_len(total_bytes);
+    }
+    let out = RgbaImage::from_raw(w, h, out_vec)
+        .ok_or_else(|| anyhow::anyhow!("cropped RGBA output dimensions mismatch"))?;
     Ok((out, x, y))
 }
 
@@ -869,6 +1115,88 @@ mod tests {
         img.put_pixel(0, 0, image::Rgba([0x12, 0x34, 0x56, 0xFF]));
         let bgra = rgba_to_bgra(&img);
         assert_eq!(bgra.get_pixel(0, 0).0, [0x56, 0x34, 0x12, 0xFF]);
+    }
+
+    #[test]
+    fn parallel_single_pass_bgra_copy_and_crop_match_scalar() {
+        let (w, h) = (1027u32, 1025u32);
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for i in 0..(w * h) {
+            raw.push((i & 0xFF) as u8);
+            raw.push(((i >> 8) & 0xFF) as u8);
+            raw.push(((i.wrapping_mul(37)) & 0xFF) as u8);
+            raw.push(255);
+        }
+        let src = RgbaImage::from_raw(w, h, raw).unwrap();
+        let bgra = rgba_to_bgra(&src);
+        let rect = Rect2D {
+            x: 13.0,
+            y: 7.0,
+            w: 1010.0,
+            h: 1012.0,
+        };
+        let (rgba_crop, rx, ry) = crop_rgba_with_origin(&src, rect).unwrap();
+        let (bgra_crop, bx, by) = crop_bgra_to_rgba_with_origin(bgra.as_raw(), w, h, rect).unwrap();
+        assert_eq!((rx, ry), (bx, by));
+        assert_eq!(rgba_crop.as_raw(), bgra_crop.as_raw());
+    }
+
+    #[test]
+    fn snap_expansion_hysteresis_defers_only_enclosing_large_fallbacks() {
+        let small = Rect2D {
+            x: 100.0,
+            y: 100.0,
+            w: 200.0,
+            h: 120.0,
+        };
+        let enclosing_large = Rect2D {
+            x: 0.0,
+            y: 0.0,
+            w: 1200.0,
+            h: 800.0,
+        };
+        assert!(should_defer_snap_expansion(small, enclosing_large));
+        // Moving from large to small snaps immediately.
+        assert!(!should_defer_snap_expansion(enclosing_large, small));
+        // Moving to a non-overlapping larger sibling snaps immediately.
+        let sibling_large = Rect2D {
+            x: 400.0,
+            y: 0.0,
+            w: 900.0,
+            h: 800.0,
+        };
+        assert!(!should_defer_snap_expansion(small, sibling_large));
+    }
+
+    #[test]
+    fn annotation_stack_revision_tracks_all_mutations() {
+        let mut stack = AnnotationStack::new();
+        assert_eq!(stack.revision(), 0);
+        stack.push(Annotation {
+            kind: AnnotationKind::Rect {
+                rect: Rect2D {
+                    x: 1.0,
+                    y: 2.0,
+                    w: 10.0,
+                    h: 10.0,
+                },
+            },
+            color: ColorRgba::WHITE,
+            stroke_width: 2.0,
+        });
+        let r1 = stack.revision();
+        assert!(r1 > 0);
+        assert!(stack.undo());
+        let r2 = stack.revision();
+        assert!(r2 > r1);
+        assert!(stack.redo());
+        let r3 = stack.revision();
+        assert!(r3 > r2);
+        stack.clear();
+        assert!(stack.revision() > r3);
+        let r4 = stack.revision();
+        stack.clear(); // No-op clear does not bump revision.
+        assert_eq!(stack.revision(), r4);
     }
 
     #[test]
@@ -1132,5 +1460,28 @@ mod tests {
             decode_qr(&white_transparent_tight).as_deref(),
             Some("01234567")
         );
+    }
+
+    #[test]
+    fn crop_bgra_and_bgra_bytes_to_rgba_preserve_pixels_without_double_swizzle() {
+        let bgra_src = RgbaImage::from_fn(12, 10, |x, y| {
+            // Stored in BGRA order: [B, G, R, A]
+            image::Rgba([(x * 10) as u8, (y * 20) as u8, 200, 255])
+        });
+        let rect = Rect2D {
+            x: 2.0,
+            y: 3.0,
+            w: 5.0,
+            h: 4.0,
+        };
+        let (cropped_bgra, ox, oy) =
+            crop_bgra_with_origin(bgra_src.as_raw(), 12, 10, rect).unwrap();
+        assert_eq!((ox, oy), (2, 3));
+        assert_eq!(cropped_bgra.dimensions(), (5, 4));
+        assert_eq!(cropped_bgra.get_pixel(0, 0).0, [20, 60, 200, 255]);
+
+        let rgba = bgra_bytes_to_rgba(cropped_bgra.as_raw(), 5, 4).unwrap();
+        assert_eq!(rgba.get_pixel(0, 0).0, [200, 60, 20, 255]);
+        assert!(bgra_bytes_to_rgba(&[0u8; 4], 5, 4).is_err());
     }
 }

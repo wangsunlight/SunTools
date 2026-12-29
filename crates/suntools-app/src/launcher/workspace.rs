@@ -10,6 +10,7 @@ enum ToolSlot {
     Json,
     Crypto,
     Timestamp,
+    Cron,
     Ip,
     Curl,
     Qr,
@@ -71,6 +72,22 @@ impl LauncherView {
                     let entity = cx
                         .new(|cx| views::timestamp::TimestampView::new(initial, true, window, cx));
                     self.tool_cache.timestamp = Some(entity.clone());
+                    entity.into()
+                }
+            }
+            ActiveTool::Cron { initial } => {
+                if let Some(existing) = &self.tool_cache.cron {
+                    existing.update(cx, |c, cx| {
+                        if let Some(val) = initial {
+                            c.set_expression(&val, window, cx);
+                        } else {
+                            c.focus_input(window, cx);
+                        }
+                    });
+                    existing.clone().into()
+                } else {
+                    let entity = cx.new(|cx| views::cron::CronView::new(initial, true, window, cx));
+                    self.tool_cache.cron = Some(entity.clone());
                     entity.into()
                 }
             }
@@ -137,6 +154,11 @@ impl LauncherView {
             ActiveTool::Timestamp { .. } => {
                 if let Some(e) = &self.tool_cache.timestamp {
                     e.update(cx, |t, cx| t.focus_input(window, cx));
+                }
+            }
+            ActiveTool::Cron { .. } => {
+                if let Some(e) = &self.tool_cache.cron {
+                    e.update(cx, |c, cx| c.focus_input(window, cx));
                 }
             }
             ActiveTool::Qr { .. } => {
@@ -252,6 +274,16 @@ impl LauncherView {
                     self.tool_cache.timestamp = None;
                 }
             }
+            ToolSlot::Cron => {
+                if self
+                    .tool_cache
+                    .cron
+                    .as_ref()
+                    .is_some_and(|e| e.entity_id() == id)
+                {
+                    self.tool_cache.cron = None;
+                }
+            }
             ToolSlot::Qr => {
                 if self
                     .tool_cache
@@ -329,6 +361,11 @@ impl LauncherView {
                 .timestamp
                 .as_ref()
                 .map(|e| (ToolSlot::Timestamp, e.read(cx).detach(cx))),
+            ActiveTool::Cron { .. } => self
+                .tool_cache
+                .cron
+                .as_ref()
+                .map(|e| (ToolSlot::Cron, e.read(cx).detach(cx))),
             ActiveTool::Qr { .. } => self
                 .tool_cache
                 .qr
@@ -393,6 +430,11 @@ impl LauncherView {
                 .timestamp
                 .as_ref()
                 .map(|e| (ToolSlot::Timestamp, e.entity_id(), e.read(cx).detach(cx))),
+            ActiveTool::Cron { initial: None } => self
+                .tool_cache
+                .cron
+                .as_ref()
+                .map(|e| (ToolSlot::Cron, e.entity_id(), e.read(cx).detach(cx))),
             ActiveTool::Ip { initial: None } => self
                 .tool_cache
                 .ip
@@ -430,6 +472,7 @@ impl LauncherView {
             ActiveTool::Crypto { initial_tab: 2, .. } => "cipher",
             ActiveTool::Crypto { .. } => "jwt",
             ActiveTool::Timestamp { .. } => "timestamp",
+            ActiveTool::Cron { .. } => "cron",
             ActiveTool::Ip { .. } => "ip",
             ActiveTool::Curl { .. } => "curl",
             ActiveTool::Qr { .. } => "qr",
@@ -459,7 +502,7 @@ impl LauncherView {
                 .accessibility_label(label)
                 .aria_selected(active)
                 .w_full()
-                .h(px(32.))
+                .h(px(29.))
                 .px(px(10.))
                 .rounded(px(6.))
                 .when(active, |el| el.bg(p.sidebar_active))
@@ -669,6 +712,22 @@ impl LauncherView {
                                 })),
                             )
                             .child(
+                                nav_item(
+                                    "nav-cron",
+                                    "cron",
+                                    "Cron 表达式",
+                                    LucideIcon::CalendarClock,
+                                    "calendar-clock",
+                                    None,
+                                )
+                                .on_click(cx.listener(move |t, _, w, cx| {
+                                    if active_key != "cron" {
+                                        record_route_use(ToolRoute::Cron, cx);
+                                        t.open_tool(ActiveTool::Cron { initial: None }, w, cx);
+                                    }
+                                })),
+                            )
+                            .child(
                                 nav_item("nav-qr", "qr", "二维码", LucideIcon::QrCode, "qr-code", None)
                                     .on_click(cx.listener(move |t, _, w, cx| {
                                         if active_key != "qr" {
@@ -704,7 +763,7 @@ impl LauncherView {
                                         }
                                     })),
                             )
-                            .child(section("加解密", 14.0))
+                            .child(section("加解密", 10.0))
                             .child(
                                 nav_item(
                                     "nav-enc",

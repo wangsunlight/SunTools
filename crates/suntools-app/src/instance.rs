@@ -27,6 +27,7 @@ pub enum LaunchAction {
     Cipher = b'c',
     Jwt = b'w',
     Timestamp = b't',
+    Cron = b'n',
     Qr = b'q',
     Password = b'p',
     Ip = b'i',
@@ -34,7 +35,7 @@ pub enum LaunchAction {
 }
 
 impl LaunchAction {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Show,
         Self::Settings,
         Self::Screenshot,
@@ -45,6 +46,7 @@ impl LaunchAction {
         Self::Cipher,
         Self::Jwt,
         Self::Timestamp,
+        Self::Cron,
         Self::Qr,
         Self::Password,
         Self::Ip,
@@ -76,6 +78,7 @@ impl LaunchAction {
             Self::Cipher => ToolRoute::Cipher,
             Self::Jwt => ToolRoute::Jwt,
             Self::Timestamp => ToolRoute::Timestamp,
+            Self::Cron => ToolRoute::Cron,
             Self::Qr => ToolRoute::Qr,
             Self::Password => ToolRoute::Password,
             Self::Ip => ToolRoute::Ip,

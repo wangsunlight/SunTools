@@ -158,12 +158,97 @@ pub fn configure_launcher_window(handle: RawWindowHandle) {
     let _ = handle;
 }
 
+/// Result of a bounded native clipboard text read that rejects oversized payloads before
+/// copying or transcoding them into heap memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedClipboardText {
+    Text(String),
+    Empty,
+    TooLarge,
+}
+
+/// Scans a UTF-16 slice (stopping at the first NUL terminator) and rejects payloads whose UTF-8
+/// byte length exceeds `max_bytes` before allocating or transcoding the string.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn scan_utf16_bounded(units: &[u16], max_bytes: usize) -> BoundedClipboardText {
+    let mut utf8_bytes = 0usize;
+    let mut has_non_ws = false;
+    let mut i = 0usize;
+    let mut end = units.len();
+    while i < units.len() {
+        let u = units[i];
+        if u == 0 {
+            end = i;
+            break;
+        }
+        let (char_utf8_len, step, is_ws) = if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            // Valid UTF-16 surrogate pair -> 4-byte UTF-8 astral scalar (none are whitespace).
+            (4usize, 2usize, false)
+        } else if u < 0x80 {
+            (1usize, 1usize, (u as u8 as char).is_whitespace())
+        } else if u <= 0x7FF {
+            (
+                2usize,
+                1usize,
+                char::from_u32(u as u32).is_some_and(char::is_whitespace),
+            )
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            // Lone surrogate decodes via `String::from_utf16_lossy` to U+FFFD (3 UTF-8 bytes).
+            (3usize, 1usize, false)
+        } else {
+            (
+                3usize,
+                1usize,
+                char::from_u32(u as u32).is_some_and(char::is_whitespace),
+            )
+        };
+        utf8_bytes = utf8_bytes.saturating_add(char_utf8_len);
+        if utf8_bytes > max_bytes {
+            return BoundedClipboardText::TooLarge;
+        }
+        if !is_ws {
+            has_non_ws = true;
+        }
+        i += step;
+    }
+    if !has_non_ws {
+        return BoundedClipboardText::Empty;
+    }
+    BoundedClipboardText::Text(String::from_utf16_lossy(&units[..end]))
+}
+
+/// Attempts a native bounded clipboard text read that avoids copying oversized payloads.
+/// Returns `None` when the platform has no native precheck or the clipboard is transiently busy,
+/// allowing callers to fall back cleanly to `arboard`.
+pub fn read_clipboard_text_bounded_native(max_bytes: usize) -> Option<BoundedClipboardText> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::read_clipboard_text_bounded(max_bytes)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = max_bytes;
+        None
+    }
+}
+
 /// Applies native dark-mode titlebar and Windows 11 DWM rounded corners (no-op on macOS).
 pub fn apply_window_chrome(handle: RawWindowHandle, is_dark: bool, round_corners: bool) {
     #[cfg(target_os = "windows")]
     windows::apply_window_chrome(handle, is_dark, round_corners);
     #[cfg(not(target_os = "windows"))]
     let _ = (handle, is_dark, round_corners);
+}
+
+/// Applies the embedded application icon to a native window once on creation (no-op on macOS).
+pub fn apply_window_icon(handle: RawWindowHandle) {
+    #[cfg(target_os = "windows")]
+    windows::apply_window_icon(handle);
+    #[cfg(not(target_os = "windows"))]
+    let _ = handle;
 }
 
 /// Configures a window as an always-on-top pin window or fullscreen screenshot overlay.
@@ -303,6 +388,21 @@ pub fn capture_previous_foreground() {
     windows::capture_previous_foreground();
     #[cfg(target_os = "macos")]
     macos::capture_previous_foreground();
+}
+
+/// Removes custom OS properties added to overlay/pin windows before destroying them.
+pub fn clear_overlay_window_props(handle: RawWindowHandle) {
+    #[cfg(target_os = "windows")]
+    windows::clear_overlay_window_props(handle);
+    #[cfg(not(target_os = "windows"))]
+    let _ = handle;
+}
+
+/// Releases idle physical working-set pages on cold paths (e.g. shortly after a screenshot session
+/// closes). No-op on platforms that manage resident memory automatically.
+pub fn trim_working_set_cold() {
+    #[cfg(target_os = "windows")]
+    windows::trim_working_set_cold();
 }
 
 /// Returns a deterministic per-user identifier for isolating Windows IPC named pipes.
@@ -477,7 +577,50 @@ pub fn open_screen_recording_settings() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_url_scheme, parse_apple_show_all_files, recognize_text};
+    use super::{
+        BoundedClipboardText, has_url_scheme, parse_apple_show_all_files, recognize_text,
+        scan_utf16_bounded,
+    };
+
+    #[test]
+    fn scan_utf16_bounded_rejects_oversized_without_allocating_and_handles_unicode() {
+        let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+        assert_eq!(scan_utf16_bounded(&[], 16), BoundedClipboardText::Empty);
+        assert_eq!(scan_utf16_bounded(&[0], 16), BoundedClipboardText::Empty);
+        assert_eq!(
+            scan_utf16_bounded(&to_u16("  \t\r\n\u{3000} "), 16),
+            BoundedClipboardText::Empty
+        );
+
+        // Exact UTF-8 boundary with ASCII (1B), Latin (2B), CJK (3B), Emoji surrogate pair (4B).
+        let mixed = "aé中🚀";
+        assert_eq!(mixed.len(), 1 + 2 + 3 + 4);
+        assert_eq!(
+            scan_utf16_bounded(&to_u16(mixed), mixed.len()),
+            BoundedClipboardText::Text(mixed.to_owned())
+        );
+        assert_eq!(
+            scan_utf16_bounded(&to_u16(mixed), mixed.len() - 1),
+            BoundedClipboardText::TooLarge
+        );
+
+        // Trailing garbage after NUL terminator must be ignored.
+        let mut with_tail = to_u16("ok");
+        with_tail.extend(std::iter::repeat_n(b'x' as u16, 1024));
+        assert_eq!(
+            scan_utf16_bounded(&with_tail, 4),
+            BoundedClipboardText::Text("ok".into())
+        );
+
+        // Lone surrogate counts as U+FFFD (3 UTF-8 bytes) and stays consistent with from_utf16_lossy.
+        let lone = [0xD800u16, 0];
+        assert_eq!(
+            scan_utf16_bounded(&lone, 3),
+            BoundedClipboardText::Text("\u{FFFD}".into())
+        );
+        assert_eq!(scan_utf16_bounded(&lone, 2), BoundedClipboardText::TooLarge);
+    }
 
     #[test]
     fn recognize_text_rejects_overflow_and_invalid_dimensions() {

@@ -265,7 +265,7 @@ impl CryptoView {
                                                     .px(px(2.))
                                                     .children(j.times.iter().map(|(label, field)| {
                                                         div().flex().items_center().gap(px(4.))
-                                                            .text_size(px(TEXT_2XS + 0.5))
+                                                            .text_size(px(TEXT_2XS))
                                                             .text_color(p.text_muted)
                                                             .child(*label)
                                                             .child(div().id(*label).test_support().w(px(186.))

@@ -1,4 +1,5 @@
 pub mod calculator;
+pub mod cron;
 pub mod crypto_tool;
 pub mod curl_tool;
 pub mod generator;
